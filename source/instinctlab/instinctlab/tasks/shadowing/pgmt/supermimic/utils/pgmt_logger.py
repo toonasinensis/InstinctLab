@@ -100,6 +100,25 @@ class PGMTLogger(Logger):
             result["Episode/mean_episode_length"] = float(lengths.mean())
             result["Episode/median_episode_length"] = float(lengths.median())
         command = self.command
+        if "terrain_sample_fault" in replay.data:
+            result["Terrain/isolated_transitions"] = int(replay.data["terrain_sample_fault"][rows].sum())
+            result["Terrain/raster_recoveries_total"] = command.terrain.raster_recoveries
+        if "standing_top_bounds" in replay.data:
+            standing = replay.data["motion"][rows] >= command.walking_clip_count
+            ended = standing & done
+            failed = replay.data["failure"][rows].bool()
+            lengths = replay.data["episode_step"][rows] + 1
+            groups = {"Standing": ended}
+            if "standing_bottom" in replay.data:
+                bottom = replay.data["standing_bottom"][rows]
+                groups.update({"Standing/top": ended & ~bottom, "Standing/bottom": ended & bottom})
+            held = ~failed & (lengths >= round(10 / self.native.step_dt))
+            for prefix, mask in groups.items():
+                result[f"{prefix}/episodes"] = int(mask.sum())
+                result[f"{prefix}/failures"] = int((mask & failed).sum())
+                result[f"{prefix}/held_10s"] = int((mask & held).sum())
+                if mask.any():
+                    result[f"{prefix}/mean_duration_s"] = float(lengths[mask].float().mean() * self.native.step_dt)
         levels = command.terrain.level
         result["Terrain/mean_level"] = float(levels.float().mean())
         away = (command.robot_anchor_pos_w[:, :2] - self.native.scene.env_origins[:, :2]).abs().amax(

@@ -8,9 +8,12 @@ from isaaclab.managers import CommandTerm, CommandTermCfg
 from isaaclab.utils import configclass
 from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_from_euler_xyz, quat_inv, quat_mul, yaw_quat
 
+from ..selection import TERRAIN_FAMILIES
+from ..stair_lane_terrain import LANE_NAMES, stair_lane_position
+from ..tensor_math import yaw_angle
 from .platform_spawn import platform_half_extents, sample_platform_offsets
 from .terrain_contacts import TerrainContacts
-from .terrain_context import TerrainContext
+from .terrain_context import TerrainContext, TerrainSupportMiss
 from .terrain_math import corrected_planar_velocity
 
 
@@ -77,7 +80,9 @@ class TerrainMotion(CommandTerm):
         self.terrain = TerrainContext(self)
         self._foothold_planner = None
         self._foothold_cache = None
-        self.stair_directions = ("stairs_up", "stairs_down")
+        self.stair_directions = ("stairs_up", "stairs_down") + tuple(
+            name for name in LANE_NAMES if name in self.terrain.column_names
+        )
         self.stair_columns = torch.tensor(
             [[name == direction for name in self.terrain.column_names] for direction in self.stair_directions],
             device=self.device,
@@ -89,14 +94,16 @@ class TerrainMotion(CommandTerm):
         if cfg.randomize_platform_spawn:
             if env.scene.terrain.cfg.terrain_type != "generator" or cfg.spawn_platform_margin <= 0:
                 raise ValueError("Random platform spawning requires generated terrain and positive edge margin")
-            self.spawn_half_extents = torch.tensor(
-                platform_half_extents(
+            if cfg.flat_transition_terrain is not None:
+                half = cfg.spawn_center_region_width / 2
+                extents = [(half, half)] * len(self.terrain.column_names)
+            else:
+                extents = platform_half_extents(
                     env.scene.terrain.cfg.terrain_generator,
                     self.terrain.column_names,
                     cfg.spawn_center_region_width,
-                ),
-                device=self.device,
-            )
+                )
+            self.spawn_half_extents = torch.tensor(extents, device=self.device)
             self.spawn_offsets = torch.zeros(self.num_envs, 2, device=self.device)
             self.spawn_lift = torch.zeros(self.num_envs, device=self.device)
         self.sampling_contract = dict(
@@ -108,6 +115,25 @@ class TerrainMotion(CommandTerm):
             enable_terrain_curriculum=cfg.enable_terrain_curriculum,
             terrain_curriculum_version="max_level_resample_v1",
         )
+        self._configure_motion_pools()
+        probability = cfg.stair_top_standing_probability
+        if not 0 <= probability <= 1:
+            raise ValueError("Stair-top standing probability must be in [0,1]")
+        if not 0 <= cfg.standing_bottom_fraction <= 1 or (cfg.standing_bottom_fraction and not probability):
+            raise ValueError("Bottom landing fraction requires standing and must be in [0,1]")
+        self.walking_clip_count = getattr(self.motion, "walking_clip_count", self.num_motions)
+        if probability:
+            if not self.terrain.has_stair_lanes or self.walking_clip_count == self.num_motions:
+                raise ValueError("Stair-top standing requires lanes and static reference clips")
+            self.standing_top_bounds = torch.zeros(self.num_envs, 2, device=self.device)
+            self.sampling_contract["stair_top_standing"] = dict(probability=probability, frames=511)
+            self.metrics["stair_top_standing"] = torch.zeros(self.num_envs, device=self.device)
+            if cfg.standing_bottom_fraction:
+                self.sampling_contract["stair_top_standing"]["bottom_fraction"] = cfg.standing_bottom_fraction
+                self.standing_bottom = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+                self.metrics["stair_bottom_standing"] = torch.zeros(self.num_envs, device=self.device)
+        if cfg.flat_transition_terrain is not None:
+            self.sampling_contract["flat_transition_terrain"] = dict(cfg.flat_transition_terrain)
         if any(direction in self.terrain.column_names for direction in self.stair_directions):
             self.sampling_contract["stair_names_from_center"] = True
         if minimum != 0:
@@ -136,6 +162,50 @@ class TerrainMotion(CommandTerm):
             print(f"[PGMT] Loaded {self.num_motions} H5 clips with data key {data_key}")
         for name in ("error_body_pos", "error_joint_pos", "terrain_level", "terrain_gate"):
             self.metrics[name] = torch.zeros(self.num_envs, device=self.device)
+
+    def _configure_motion_pools(self):
+        pools = getattr(self.motion, "terrain_motion_pools", None)
+        limits = self.cfg.near_flat_motion_max_levels
+        self._motion_pools = None
+        if pools is None:
+            if limits:
+                raise ValueError("Near-flat motion levels require a separate non-flat motion pool")
+            return
+        if (
+            not isinstance(limits, dict)
+            or set(limits) - TERRAIN_FAMILIES.keys()
+            or any(type(value) is not int or not 0 <= value <= 9 for value in limits.values())
+        ):
+            raise ValueError("Near-flat motion levels must map PGMT sub-terrain names to integer levels in [0, 9]")
+        self._motion_pools = tuple(torch.tensor(pool, device=self.device, dtype=torch.long) for pool in pools)
+        self._flat_motion_max_levels = torch.tensor(
+            [9 if name == "flat" else limits.get(name, -1) for name in self.terrain.column_names],
+            device=self.device,
+            dtype=torch.long,
+        )
+        self.sampling_contract["terrain_motion_routing"] = dict(near_flat_max_levels=dict(limits))
+
+    def _sample_motion_distribution(self, failure):
+        weights = 1 + failure
+        uniform = self.cfg.motion_uniform_fraction
+        weights = (1 - uniform) * weights / weights.sum(-1, keepdim=True) + uniform / weights.shape[-1]
+        return torch.multinomial(weights, 1).squeeze(-1)
+
+    def _sample_terrain_motions(self, family, level, columns):
+        if self._motion_pools is None:
+            return self._sample_motion_distribution(self.stratum_failure[family, level, : self.walking_clip_count])
+        nonflat = (
+            level > self._flat_motion_max_levels[columns]
+            if columns is not None
+            else torch.zeros_like(level, dtype=torch.bool)
+        )
+        selected = torch.empty_like(family)
+        for nonflat_pool, pool in zip((False, True), self._motion_pools, strict=True):
+            rows = (nonflat == nonflat_pool).nonzero().flatten()
+            if len(rows):
+                failure = self.stratum_failure[family[rows, None], level[rows, None], pool]
+                selected[rows] = pool[self._sample_motion_distribution(failure)]
+        return selected
 
     def _load_contacts(self):
         """按动作文件名加载离线接触标签，并统一身体顺序。"""
@@ -218,6 +288,12 @@ class TerrainMotion(CommandTerm):
         pass  # 由 advance() 在终止判断和奖励计算前统一更新，不在这里隐式重置动作。
 
     def _update_metrics(self):
+        if self.cfg.stair_top_standing_probability:
+            standing = self.motion_ids >= self.walking_clip_count
+            if self.cfg.standing_bottom_fraction:
+                self.metrics["stair_bottom_standing"].copy_(self.standing_bottom)
+                standing = standing & ~self.standing_bottom
+            self.metrics["stair_top_standing"].copy_(standing)
         self.metrics["error_body_pos"][:] = (self.body_pos_relative_w - self.robot_body_pos_w).norm(dim=-1).mean(-1)
         self.metrics["error_joint_pos"][:] = (self.joint_pos - self.robot_joint_pos).abs().mean(-1)
         self.metrics["terrain_level"][:] = self.terrain.level
@@ -359,7 +435,27 @@ class TerrainMotion(CommandTerm):
 
     def advance(self):
         # 每个控制步先更新地形支撑高度，再采样接触事件及实际/参考加速度，供终止和奖励使用。
-        self.terrain.update()
+        self.terrain.sample_fault.zero_()
+        try:
+            self.terrain.update()
+        except TerrainSupportMiss as exc:
+            if not self.terrain.has_stair_lanes:
+                raise
+            ids = exc.ids
+            print(f"[PGMT] Isolating step {self.env.common_step_counter}: {exc}", flush=True)
+            self.terrain.sample_fault[ids] = True
+            state = self.robot.data.default_root_state.torch[ids].clone()
+            state[:, :3] += self.env.scene.env_origins[ids]
+            columns = self.env.scene.terrain.terrain_types[ids]
+            state[:, 0] += self.terrain.stair_lane_columns[columns] * self.terrain.stair_lane_spawn_x
+            self.robot.write_root_state_to_sim(state, env_ids=ids)
+            self.robot.write_joint_state_to_sim(
+                self.robot.data.default_joint_pos.torch[ids], self.robot.data.default_joint_vel.torch[ids], env_ids=ids
+            )
+            self.env.sim.forward()
+            self.env.scene["contact_forces"].reset(ids)
+            self.contacts.reset(ids)
+            self.terrain.update()
         self._foothold_cache = None
         self.contacts.update()
 
@@ -373,7 +469,13 @@ class TerrainMotion(CommandTerm):
             if minimum is not None:
                 elapsed = self.env.episode_length_buf[ids] * self.env.step_dt
                 motion_end = motion_end & (elapsed >= minimum)
-        success = (time_out | motion_end) & ~failed & ~self.terrain.outside[ids]
+        success = (time_out | motion_end) & ~self.terrain.outside[ids]
+        if self.terrain.has_stair_lanes:
+            _, finished = stair_lane_position(
+                self.robot_anchor_pos_w[ids, :2], *self.terrain.stair_lane_parameters(ids)
+            )
+            success |= finished
+        success &= ~failed
         success &= (self.terrain.off_platform_steps[ids] > self.cfg.curriculum_off_platform_steps) | (family == 0)
         assigned_levels = terrain.terrain_levels[ids]
         at_max = assigned_levels == terrain.max_terrain_level - 1
@@ -395,7 +497,7 @@ class TerrainMotion(CommandTerm):
         """结算上一轮、采样参考片段，并将机器人放置到所分配地形块的出生位置。"""
         if isinstance(ids, slice):
             ids = torch.arange(self.num_envs, device=self.device)[ids]
-        old = ids[self.started[ids]]
+        old = ids[self.started[ids] & ~self.terrain.sample_fault[ids]]
         t = self.env.scene.terrain
         if len(old):
             # 首次出生不结算；后续按上一轮实际所在的地形类别、难度和动作累积失败统计。
@@ -408,7 +510,11 @@ class TerrainMotion(CommandTerm):
             decay = self.cfg.motion_failure_decay
             self.stratum_failure.mul_(decay).add_(counts.reshape_as(self.stratum_failure), alpha=1 - decay)
             if self.cfg.enable_terrain_curriculum and t.cfg.terrain_type == "generator":
-                self._update_terrain_curriculum(old, t, family, failed)
+                if self.cfg.stair_top_standing_probability:
+                    walking = self.motion_ids[old] < self.walking_clip_count
+                    old, family, failed = old[walking], family[walking], failed[walking]
+                if len(old):
+                    self._update_terrain_curriculum(old, t, family, failed)
         if self.cfg.randomize_terrain_on_reset:
             # Sample every terrain column and difficulty independently on each reset.
             # Account for the previous episode above before changing its assignment.
@@ -416,17 +522,26 @@ class TerrainMotion(CommandTerm):
             t.terrain_levels[ids] = torch.randint(t.terrain_origins.shape[0], (len(ids),), device=self.device)
             t.env_origins[ids] = t.terrain_origins[t.terrain_levels[ids], t.terrain_types[ids]]
         if t.cfg.terrain_type == "generator":
-            family, level = self.terrain.column_families[t.terrain_types[ids]], t.terrain_levels[ids]
+            columns = t.terrain_types[ids]
+            family, level = self.terrain.column_families[columns], t.terrain_levels[ids]
         else:
+            columns = None
             family = level = torch.zeros_like(ids)
-        # 当前地形下失败较多的动作获得更高采样权重，同时保留 20% 均匀采样。
-        weights = 1 + self.stratum_failure[family, level]
-        uniform = self.cfg.motion_uniform_fraction
-        weights = (1 - uniform) * weights / weights.sum(-1, keepdim=True) + uniform / self.num_motions
-        selected = torch.multinomial(weights, 1).squeeze(-1)
+        selected = self._sample_terrain_motions(family, level, columns)
+        standing = None
+        if self.cfg.stair_top_standing_probability:
+            standing = self.terrain.stair_lane_columns[columns] & (
+                torch.rand(len(ids), device=self.device) < self.cfg.stair_top_standing_probability
+            )
+            static_ids = torch.randint(self.walking_clip_count, self.num_motions, selected.shape, device=self.device)
+            selected = torch.where(standing, static_ids, selected)
         self.motion._assigned_env_motion_selection[ids] = selected
         # 均匀采样源动作起始帧，预留完整的 11 帧未来窗口；50 Hz 帧索引换算为秒。
         available = self.label_lengths[selected] - 11
+        if self.terrain.has_stair_lanes:
+            in_lane = self.terrain.stair_lane_columns[columns]
+            lane_frames = round((self.env.max_episode_length_s + 0.2) * 50)
+            available = torch.where(in_lane, (self.label_lengths[selected] - lane_frames).clamp_min(0), available)
         self.motion._motion_buffer_start_time_s[ids] = (
             torch.rand(len(ids), device=self.device) * available
         ).long() / 50
@@ -435,21 +550,40 @@ class TerrainMotion(CommandTerm):
         raw = self.reference.get_init_reference_state(ids)
         # 仅随机 yaw；设置 XY 偏移，使选中起始帧的根部落在地形块原点。
         yaw = torch.empty(len(ids), device=self.device).uniform_(-torch.pi, torch.pi)
+        if self.terrain.has_stair_lanes:
+            yaw = torch.where(in_lane, -yaw_angle(raw.base_quat_w), yaw)
         self.rotation[ids] = quat_from_euler_xyz(yaw * 0, yaw * 0, yaw)
-        local = raw.base_pos_w - self.env.scene.env_origins[ids]
-        self.offset[ids] = self.env.scene.env_origins[ids]
+        spawn_origins = self.env.scene.env_origins[ids]
+        local = raw.base_pos_w - spawn_origins
+        if self.terrain.has_stair_lanes:
+            spawn_origins[:, 0] += in_lane * self.terrain.stair_lane_spawn_x
+        if standing is not None:
+            cycles = (torch.rand(len(ids), device=self.device) * self.terrain.stair_cycle_counts[columns]).long()
+            bottom = torch.zeros_like(standing)
+            if self.cfg.standing_bottom_fraction:
+                bottom = standing & (torch.rand(len(ids), device=self.device) < self.cfg.standing_bottom_fraction)
+                self.standing_bottom[ids] = bottom
+            bounds = self.terrain.stair_landing_edges[columns, level, cycles, bottom.long()]
+            bounds = bounds + self.env.scene.env_origins[ids, :1]
+            self.standing_top_bounds[ids] = torch.where(standing[:, None], bounds, bounds.new_tensor([-1e6, 1e6]))
+            spawn_origins[:, 0] = torch.where(standing, bounds.mean(-1), spawn_origins[:, 0])
+        self.offset[ids] = spawn_origins
         self.offset[ids, :2] -= quat_apply(self.rotation[ids], local)[:, :2]
         # 出生先以地形原点高度为基准，之后由 TerrainContext 查询局部地面并更新参考支撑高度。
         self.terrain.support_z[ids] = self.env.scene.env_origins[ids, 2]
         bottom = self.label_bottom[self.frame_ids[ids]].nan_to_num(nan=0).amin(-1)
         spawn_lift = (0.075 - bottom).clamp_min(0)
         if self.cfg.randomize_platform_spawn:
-            relative_xy = self.body_pos_w[ids, :, :2] - self.env.scene.env_origins[ids, None, :2]
+            relative_xy = self.body_pos_w[ids, :, :2] - spawn_origins[:, None, :2]
             delta = sample_platform_offsets(
                 relative_xy[:, :0] if self.cfg.spawn_root_only else relative_xy,
                 self.spawn_half_extents[t.terrain_types[ids]],
                 self.cfg.spawn_platform_margin,
             )
+            if self.terrain.has_stair_lanes:
+                delta[:, 1].masked_fill_(in_lane, 0)
+            if standing is not None:
+                delta[standing] = 0
             self.spawn_offsets[ids] = delta
             self.offset[ids, :2] += delta
             body_xy = self.body_pos_w[ids, :, :2]
@@ -520,6 +654,8 @@ class TerrainMotionCfg(CommandTermCfg):
     curriculum_motion_end_min_s: float | None = 0.0
     motion_uniform_fraction: float = 0.2
     motion_failure_decay: float = 0.99
+    near_flat_motion_max_levels: dict[str, int] = {}
+    flat_transition_terrain: dict | None = None
     enable_contact_objectives: bool = True
     enable_tolerance: bool = True
     tolerance_alpha: float = 1.0
@@ -528,6 +664,8 @@ class TerrainMotionCfg(CommandTermCfg):
     tolerance_joint_rad: float = 0.25
     support_filter_seconds: float = 0.10  # 支撑高度的一阶平滑时间常数，单位为秒。
     foothold_adaptation: bool = False
+    stair_top_standing_probability: float = 0.0
+    standing_bottom_fraction: float = 0.0
 
 
 def reset_on_terrain(env, env_ids):

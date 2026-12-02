@@ -1,12 +1,21 @@
 import os
 from dataclasses import asdict
+from pathlib import Path
 
+from isaaclab.managers import TerminationTermCfg
 from isaaclab.utils import configclass
 
 from instinctlab.assets.t3_27 import T3_27_ACTION_SCALE, T3_27_CFG, T3_27_JOINT_NAMES, T3_27_TRACKED_BODIES
+from instinctlab.tasks.shadowing.pgmt import flat_transition_terrain
 from instinctlab.tasks.shadowing.pgmt.mdp.motion import PGMTGroupedH5MotionCfg
 from instinctlab.tasks.shadowing.pgmt.mdp.terrain_observations import foothold_joint_reference
+from instinctlab.tasks.shadowing.pgmt.mdp.terrain_terminations import (
+    stair_lane_exit,
+    stair_lane_time_out,
+    terrain_sample_fault,
+)
 from instinctlab.tasks.shadowing.pgmt.pgmt_env_cfg import PGMTSceneCfg
+from instinctlab.tasks.shadowing.pgmt.stair_lane_terrain import CLEAN_LANE_NAME, LANE_NAME, StairLaneTerrainCfg
 from instinctlab.tasks.shadowing.pgmt.supermimic.config import ContactRewardCfg
 
 from ..g1.pgmt_scan187_cfg import G1PGMTScan187EnvCfg
@@ -16,6 +25,13 @@ from ..g1.pgmt_supermimic_cfg import G1PGMTSuperMimicCfg, HeightScanActorCfg
 T3_27_MOTION_H5 = os.environ.get(
     "PGMT_T3_27_MOTION_H5",
     "~/project_2026/supermimic/data/motions/T3_27/soma_0.6/moving_upright_middlespeed.h5",
+)
+T3_27_FORWARD_MOTION_H5 = os.environ.get(
+    "PGMT_T3_27_SHARED_MOTION_H5",
+    str(
+        Path(__file__).resolve().parents[9]
+        / "InstinctLab-local/datasets/motion_matching/6cd00dcc286f/motion_matching_10h.h5"
+    ),
 )
 
 
@@ -55,12 +71,109 @@ class T3_27HeightScanActorCfg(HeightScanActorCfg):
 
 
 @configclass
+class T3_27PGMTFlatTransitionEnvCfg(T3_27PGMTHeightScanEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        motion = self.commands.motion
+        motion.flat_transition_terrain = flat_transition_terrain.configure(self.scene.terrain.terrain_generator)
+        motion.spawn_center_region_width = flat_transition_terrain.CENTER_WIDTH_M
+        motion.off_platform_half_width = motion.spawn_center_region_width / 2
+
+
+@configclass
+class T3_27PGMTFlatTransitionBoxesEnvCfg(T3_27PGMTFlatTransitionEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        terrains = self.scene.terrain.terrain_generator.sub_terrains
+        boxes = flat_transition_terrain.DiscreteLowBoxesTerrainCfg(proportion=0.1, active_width=12.4)
+        terrains["boxes"] = boxes
+        terrains["rough"].proportion -= boxes.proportion
+        for name in ("stairs_up", "stairs_down"):
+            terrains[name].step_height_range = (0.02, 0.25)
+        self.commands.motion.flat_transition_terrain["boxes"] = dict(
+            active_width_m=boxes.active_width,
+            height_base_m=boxes.height_base,
+            height_gain_m=boxes.height_gain,
+            obstacle_size_range_m=boxes.obstacle_size_range,
+            num_obstacles=boxes.num_obstacles,
+            horizontal_scale_m=boxes.horizontal_scale,
+            vertical_scale_m=boxes.vertical_scale,
+        )
+
+
+@configclass
+class T3_27PGMTFlatTransitionStairLaneEnvCfg(T3_27PGMTFlatTransitionBoxesEnvCfg):
+    stair_lane_episode_length_s: float = 30.0
+
+    def __post_init__(self):
+        super().__post_init__()
+        generator = self.scene.terrain.terrain_generator
+        lane = StairLaneTerrainCfg(proportion=1 / generator.num_cols)
+        generator.sub_terrains[LANE_NAME] = lane
+        generator.sub_terrains[CLEAN_LANE_NAME] = lane.replace(clutter_enabled=False)
+        generator.num_cols += 2
+        motion = self.commands.motion
+        motion.flat_warmup = False
+        motion.flat_transition_terrain[LANE_NAME] = dict(
+            tread_depth_m=lane.tread_depth,
+            riser_range_m=lane.riser_range,
+            width_range_m=lane.width_range,
+            cycles=lane.cycles,
+            steps_per_flight=lane.steps_per_flight,
+            landing_jitter_m=lane.landing_jitter,
+            clear_width_m=lane.clear_width,
+            clutter_half_width_m=lane.clutter_half_width,
+            clutter_piece_size_m=lane.clutter_piece_size,
+            clutter_height_range_m=lane.clutter_height_range,
+            episode_length_s=self.stair_lane_episode_length_s,
+            clutter_enabled=lane.clutter_enabled,
+        )
+        motion.flat_transition_terrain[CLEAN_LANE_NAME] = {
+            **motion.flat_transition_terrain[LANE_NAME],
+            "clutter_enabled": False,
+        }
+        buffer = self.scene.motion_reference.motion_buffers["SOMA"]
+        buffer.path = T3_27_FORWARD_MOTION_H5
+        buffer.motion_name_prefixes = ("forward_constant_", "forward_variable_")
+        self.terminations.terrain_sample_fault = TerminationTermCfg(func=terrain_sample_fault)
+        self.terminations.stair_lane_exit = TerminationTermCfg(func=stair_lane_exit)
+        self.terminations.time_out = TerminationTermCfg(
+            func=stair_lane_time_out, time_out=True, params={"ordinary_s": self.episode_length_s}
+        )
+        self.episode_length_s = self.stair_lane_episode_length_s
+
+
+@configclass
+class T3_27PGMTStairTopStandingEnvCfg(T3_27PGMTFlatTransitionStairLaneEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        self.commands.motion.stair_top_standing_probability = 0.25
+        self.scene.motion_reference.motion_buffers["SOMA"].standing_first_frames = (
+            "forward_constant_049",
+            "forward_constant_096",
+            "forward_variable_069",
+            "forward_variable_172",
+            "forward_variable_227",
+        )
+
+
+@configclass
 class T3_27PGMTSuperMimicCfg(G1PGMTSuperMimicCfg):
     policy: T3_27HeightScanActorCfg = T3_27HeightScanActorCfg()
     actor_height_scan_hz: float | None = None
     actor_height_scan_noise_std_m: float = 0.0
     actor_height_scan_random_phase: bool = False
     actor_height_scan_flat_zero_probability: float = 0.0
+    actor_height_scan_delay_range_ms: tuple[float, float] | None = None
+    resume_with_flat_transition_terrain: bool = False
+    actor_elevation_map: dict = dict(
+        enabled=False,
+        vertical_offset_m=0.0,
+        vertical_noise_m=0.0,
+        roll_pitch_tilt_m=0.0,
+        yaw_rotation_rad=0.0,
+        repeat_probability=0.0,
+    )
     foot_contact: dict = dict(asdict(ContactRewardCfg()), max_foot_vertices=32)
     experiment_name: str = "t3_27_pgmt_supermimic"
     run_name: str = "T3_27HeightScan"

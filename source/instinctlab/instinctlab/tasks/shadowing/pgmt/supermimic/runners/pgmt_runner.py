@@ -13,9 +13,9 @@ from isaaclab.utils import string_to_callable
 from instinctlab.tasks.shadowing.pgmt.analytic_foot_rewards import AnalyticFootRewards
 from instinctlab.tasks.shadowing.pgmt.foot_rewards import FootContactRewards
 from instinctlab.tasks.shadowing.pgmt.heightfield import HeightField
-from instinctlab.tasks.shadowing.pgmt.tensor_math import yaw_angle
 
-from ..actor_height_scan import ActorHeightScan
+from ..actor_elevation_map import ActorElevationMap
+from ..actor_height_scan import ActorHeightScan, actor_scan_pose
 from ..config import from_dict
 from ..envs.pgmt_world_model_env import PGMTWorldModelEnv
 from ..layouts import RobotLayout
@@ -52,6 +52,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         self._actor_scan = self._actor_scan_pose = None
         self._actor_scan_phase = self._actor_scan_noise = None
         self._actor_scan_zero_mask = None
+        self._actor_scan_delay = None
+        self._actor_elevation_offset = None
         cfg = SuperMimicRunnerCfg(
             max_iterations=train_cfg["max_iterations"],
             save_interval=train_cfg["save_interval"],
@@ -167,8 +169,11 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         scan_noise = cfg.get("actor_height_scan_noise_std_m", 0.0)
         random_scan_phase = cfg.get("actor_height_scan_random_phase", False)
         flat_zero_probability = cfg.get("actor_height_scan_flat_zero_probability", 0.0)
+        scan_delay = cfg.get("actor_height_scan_delay_range_ms")
+        elevation_cfg = cfg.get("actor_elevation_map", {})
+        elevation_enabled = elevation_cfg.get("enabled", False)
         randomized_scan = scan_noise or random_scan_phase or flat_zero_probability
-        if scan_hz is None and randomized_scan:
+        if scan_hz is None and (randomized_scan or scan_delay is not None or elevation_enabled):
             raise ValueError("Actor heightscan randomization requires a refresh frequency")
         self.actor_height_scan = (
             ActorHeightScan(
@@ -178,12 +183,16 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
                 scan_noise,
                 random_scan_phase,
                 flat_zero_probability,
+                scan_delay,
             )
             if scan_hz is not None
             else None
         )
         if self.actor_height_scan is not None and mdp.observation_terms["terrain"].noise is not None:
             raise ValueError("Actor heightscan replay requires a deterministic terrain observation")
+        self.actor_elevation_map = (
+            ActorElevationMap(mdp, elevation_cfg, options.execution.compile != "none") if elevation_enabled else None
+        )
         self.wm_env = self.imagination_type(
             dynamics,
             mdp,
@@ -198,6 +207,15 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         if randomized_scan:
             self.generators["actor_height_scan"] = torch.Generator(device=device).manual_seed(cfg["seed"] + 1_000_000)
             self.wm_env.actor_scan_generator = self.generators["actor_height_scan"]
+        if scan_delay is not None:
+            self.generators["actor_height_scan_delay"] = torch.Generator(device=device).manual_seed(
+                cfg["seed"] + 1_000_001
+            )
+            self.wm_env.actor_scan_delay_generator = self.generators["actor_height_scan_delay"]
+        if elevation_enabled:
+            self.generators["actor_elevation_map"] = torch.Generator(device=device).manual_seed(cfg["seed"] + 1_000_002)
+            self.wm_env.actor_elevation_map = self.actor_elevation_map
+            self.wm_env.actor_elevation_generator = self.generators["actor_elevation_map"]
         self.policy_learner = self.policy_learner_type(
             policy,
             value,
@@ -228,6 +246,10 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
                 contract["actor_height_scan_random_phase"] = True
             if self.actor_height_scan.flat_zero_probability:
                 contract["actor_height_scan_flat_zero_probability"] = self.actor_height_scan.flat_zero_probability
+            if self.actor_height_scan.delay_range_ms is not None:
+                contract["actor_height_scan_delay_range_ms"] = self.actor_height_scan.delay_range_ms
+            if self.actor_elevation_map is not None:
+                contract["actor_elevation_map"] = dict(self.train_cfg["actor_elevation_map"])
         return contract
 
     def _build_logger(self, **kwargs):
@@ -249,6 +271,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         return rewards
 
     def _post_step_fields(self, dones, extras):
+        if self.command.terrain.has_stair_lanes:
+            self.terminal["terrain_sample_fault"] = ordinary(self.command.terrain.sample_fault)
         return dict(
             self.terminal, done=ordinary(dones.bool()), failure=ordinary(self.env.unwrapped.reset_terminated.bool())
         )
@@ -257,10 +281,12 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         sampler = self.actor_height_scan
         if sampler is None:
             return self.observation
-        layout = self.mdp.state_layout
-        pose = torch.cat((state[:, layout["position"]], yaw_angle(state[:, layout["rotation"]])[:, None]), dim=-1)
+        pose = actor_scan_pose(state, self.mdp.state_layout)
         step = record["episode_step"]
         scan = self.observation[:, sampler.section]
+        accept = True
+        if self.actor_elevation_map is not None:
+            scan, pose, accept = self._collect_actor_elevation_map(pose, step, record)
         phase, noise = 0, None
         if sampler.random_phase:
             draw = torch.randint(
@@ -273,23 +299,58 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             record["actor_scan_phase"] = ordinary(phase.to(torch.int32))
         if sampler.noise_std_m:
             noise = sampler.draw_noise(scan.shape, scan.device, self.generators["actor_height_scan"])
-            self._actor_scan_noise = (
-                noise if self._actor_scan_noise is None else sampler.hold(self._actor_scan_noise, noise, step, phase)
-            )
-            record["actor_scan_noise"] = ordinary(self._actor_scan_noise)
-        scan = sampler.add_noise(scan, noise)
-        if self._actor_scan is None:
-            self._actor_scan, self._actor_scan_pose = scan, pose
+        if sampler.delay_range_ms is not None:
+            self._actor_scan = self._collect_delayed_actor_scan(sampler, scan, pose, noise, step, phase, accept, record)
         else:
-            self._actor_scan = sampler.hold(self._actor_scan, scan, step, phase)
-            self._actor_scan_pose = sampler.hold(self._actor_scan_pose, pose, step, phase)
-        record["actor_scan_pose"] = ordinary(self._actor_scan_pose)
+            if noise is not None:
+                self._actor_scan_noise = (
+                    noise
+                    if self._actor_scan_noise is None
+                    else sampler.hold(self._actor_scan_noise, noise, step, phase, accept)
+                )
+                record["actor_scan_noise"] = ordinary(self._actor_scan_noise)
+            scan = sampler.add_noise(scan, noise)
+            if self._actor_scan is None:
+                self._actor_scan, self._actor_scan_pose = scan, pose
+            else:
+                self._actor_scan = sampler.hold(self._actor_scan, scan, step, phase, accept)
+                self._actor_scan_pose = sampler.hold(self._actor_scan_pose, pose, step, phase, accept)
+            record["actor_scan_pose"] = ordinary(self._actor_scan_pose)
         if sampler.flat_zero_probability:
             self._actor_scan_zero_mask = sampler.flat_zero_mask(
                 self._actor_scan_zero_mask, record["family"], step, self.generators["actor_height_scan"]
             )
             record["actor_scan_zero_mask"] = ordinary(self._actor_scan_zero_mask)
         return sampler.observation(self.observation, self._actor_scan, self._actor_scan_zero_mask)
+
+    def _collect_actor_elevation_map(self, pose, step, record):
+        elevation = self.actor_elevation_map
+        generator = self.generators["actor_elevation_map"]
+        offset = elevation.draw_offset(step.shape, step.device, generator)
+        self._actor_elevation_offset = (
+            offset
+            if self._actor_elevation_offset is None
+            else torch.where(step == 0, offset, self._actor_elevation_offset)
+        )
+        record["actor_elevation_offset"] = ordinary(self._actor_elevation_offset)
+        seed = elevation.draw_seed(step.shape, step.device, generator)
+        pose = torch.cat((pose, seed[:, None]), dim=-1)
+        scan, _ = elevation.sample(pose, self._actor_elevation_offset)
+        return scan, pose, elevation.accept(seed)
+
+    def _collect_delayed_actor_scan(self, sampler, scan, pose, noise, step, phase, accept, record):
+        delay = sampler.draw_delay(step.shape, step.device, self.generators["actor_height_scan_delay"])
+        frame = torch.cat((pose, scan) if noise is None else (pose, scan, noise), dim=-1)
+        self._actor_scan_delay = sampler.advance_delay(self._actor_scan_delay, frame, step, delay, phase, accept)
+        frames, arrivals = self._actor_scan_delay
+        pose_width = pose.shape[-1]
+        record["actor_scan_delay_poses"] = ordinary(frames[..., :pose_width])
+        record["actor_scan_arrivals"] = ordinary(arrivals)
+        end = pose_width + scan.shape[-1]
+        if noise is not None:
+            record["actor_scan_delay_noise"] = ordinary(frames[..., end:].to(noise.dtype))
+            noise = frames[:, 0, end:]
+        return sampler.add_noise(frames[:, 0, pose_width:end], noise)
 
     @torch.inference_mode()
     def step(self):

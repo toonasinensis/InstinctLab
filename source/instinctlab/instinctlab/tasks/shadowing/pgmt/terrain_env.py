@@ -4,6 +4,9 @@ import torch
 
 from instinctlab.envs.manager_based_rl_env import InstinctRlEnv
 
+from .selection import terrain_column_names
+from .stair_lane_terrain import LANE_NAMES, stair_lane_spawn_x
+
 
 class PGMTTerrainEnv(InstinctRlEnv):
     def load_managers(self):
@@ -11,6 +14,12 @@ class PGMTTerrainEnv(InstinctRlEnv):
         robot = self.scene["robot"]
         state = robot.data.default_root_state.torch.clone()
         state[:, :3] += self.scene.env_origins
+        terrain = self.scene.terrain
+        generator = terrain.cfg.terrain_generator if terrain is not None else None
+        if generator is not None and any(name in generator.sub_terrains for name in LANE_NAMES):
+            names = terrain_column_names(generator.sub_terrains, generator.num_cols)
+            lane_columns = torch.tensor([name in LANE_NAMES for name in names], device=state.device)
+            state[:, 0] += lane_columns[terrain.terrain_types] * stair_lane_spawn_x(generator.size[0] / 2)
         robot.write_root_state_to_sim(state)
         self.sim.forward()
         self.scene.update(self.physics_dt)

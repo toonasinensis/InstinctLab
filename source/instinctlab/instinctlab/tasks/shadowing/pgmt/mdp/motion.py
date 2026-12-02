@@ -7,6 +7,7 @@ import json
 import numpy as np
 import torch
 import xml.etree.ElementTree as ET
+from itertools import accumulate
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -20,7 +21,7 @@ from instinctlab.utils.math import quat_angular_velocity
 from instinctlab.utils.torch import ConcatBatchTensor
 
 from ..selection import select_motion_files
-from .contact_labels import collision_vertices, labels_from_pose
+from .contact_labels import collision_vertices, labels_from_bottom, labels_from_pose
 
 if TYPE_CHECKING:
     from instinctlab.motion_reference.motion_reference_manager import MotionReferenceManagerBase
@@ -136,14 +137,37 @@ class PGMTGroupedH5Motion(LafanNamedMotion):
     def _refresh_motion_file_list(self):
         from instinctlab.motion_reference.motion_files.grouped_h5 import read_grouped_motion_index
 
-        self._source = Path(self.cfg.path).expanduser().resolve()
-        names, lengths = read_grouped_motion_index(
-            self._source, 50.0, self.isaac_joint_names, motion_names=self.cfg.motion_names
-        )
-        for name, length in zip(names, lengths, strict=True):
-            if length < 11:
-                raise ValueError(f"PGMT requires at least 11 frames in H5 group {name!r}")
-        self._all_motion_files = list(names)
+        flat_paths, nonflat_paths = self.cfg.flat_motion_paths, self.cfg.nonflat_motion_paths
+        for paths in (flat_paths, nonflat_paths):
+            if not isinstance(paths, (list, tuple)) or any(not isinstance(path, str) or not path for path in paths):
+                raise ValueError("Motion pool sources must be lists of nonempty grouped H5 paths")
+        if flat_paths and not nonflat_paths:
+            raise ValueError("Configure nonflat_motion_paths when adding flat-only motion sources")
+        flat_paths = [Path(path).expanduser().resolve() for path in (self.cfg.path, *flat_paths)]
+        nonflat_paths = [Path(path).expanduser().resolve() for path in nonflat_paths]
+        paths = list(dict.fromkeys(flat_paths + nonflat_paths))
+        self._motion_sources = []
+        self._motion_clips = {}
+        for source_id, path in enumerate(paths):
+            selection = self.cfg.motion_names if source_id == 0 else None
+            self._motion_sources.append((path, selection, path in flat_paths, path in nonflat_paths))
+            names, lengths = read_grouped_motion_index(path, 50.0, self.isaac_joint_names, motion_names=selection)
+            prefixes = tuple(self.cfg.motion_name_prefixes) if source_id == 0 else ()
+            if prefixes and not any(name.startswith(prefixes) for name in names):
+                raise ValueError(f"Motion prefixes {prefixes!r} matched no groups in {path}")
+            for name, length in zip(names, lengths, strict=True):
+                if prefixes and not name.startswith(prefixes):
+                    continue
+                if length < 11:
+                    raise ValueError(f"PGMT requires at least 11 frames in H5 group {name!r} from {path}")
+                clip = f"{source_id}/{name}" if len(paths) > 1 else name
+                self._motion_clips[clip] = source_id, name, length
+        self._all_motion_files = list(self._motion_clips)
+        self.walking_clip_count = len(self._all_motion_files)
+        for name in self.cfg.standing_first_frames:
+            if name not in self._motion_clips:
+                raise ValueError(f"Missing source motion for standing reference: {name}")
+            self._all_motion_files.append(f"standing_frame0/{name}")
         self._init_motion_weights()
 
     @torch.no_grad()
@@ -161,6 +185,34 @@ class PGMTGroupedH5Motion(LafanNamedMotion):
             if self.cfg.cache_dir is not None
             else Path(__file__).resolve().parents[8] / "InstinctLab-local" / "motion_cache"
         )
+        clips = list(self._motion_clips.values())
+        lengths = [length for _, _, length in clips] + [511] * len(self.cfg.standing_first_frames)
+        targets = [0, *accumulate(lengths)]
+        by_source = [[] for _ in self._motion_sources]
+        for index, (source_id, name, length) in enumerate(clips):
+            by_source[source_id].append((index, name, length))
+        self.terrain_motion_pools = None
+        if self.cfg.nonflat_motion_paths:
+            flat, nonflat = [], []
+            for index, (source_id, _, _) in enumerate(clips):
+                _, _, in_flat, in_nonflat = self._motion_sources[source_id]
+                if in_flat:
+                    flat.append(index)
+                if in_nonflat:
+                    nonflat.append(index)
+            if not flat or not nonflat:
+                raise ValueError("Motion selection must retain clips in both terrain motion pools")
+            self.terrain_motion_pools = flat, nonflat
+
+        packed = MotionSequence.make_emtpy_concat_batch(
+            lengths, self.articulation_access.max_dofs, len(body_names), self.buffer_device
+        )
+        packed.framerate.fill_(50.0)
+        shape = (targets[-1], len(body_names))
+        contact = torch.empty(shape, device=self.buffer_device, dtype=torch.bool)
+        valid = torch.empty_like(contact)
+        bottom = torch.empty(shape, device=self.buffer_device, dtype=torch.float32)
+        asset_identity = _asset_identity(urdf)
         vertices = None
 
         def preprocess(root_pos, root_wxyz, joint_pos, fps):
@@ -169,55 +221,68 @@ class PGMTGroupedH5Motion(LafanNamedMotion):
                 vertices = collision_vertices(urdf)
             return self._preprocess_clip(root_pos, root_wxyz, joint_pos, fps, root_index, vertices)
 
-        with open_grouped_motion_cache(
-            self._source,
-            cache_dir,
-            self.isaac_joint_names,
-            body_names,
-            50.0,
-            _asset_identity(urdf),
-            preprocess,
-            motion_names=self._all_motion_files if self.cfg.motion_names is not None else None,
-        ) as cache:
-            self.motion_data_key = str(cache.attrs["data_key"])
-            slices = zip(cache["starts"][:], cache["lengths"][:], strict=True)
-            offsets = dict(zip(cache["motion_names"].asstr()[:], slices, strict=True))
-            lengths = [int(offsets[name][1]) for name in self._all_motion_files]
-            packed = MotionSequence.make_emtpy_concat_batch(
-                lengths, self.articulation_access.max_dofs, len(body_names), self.buffer_device
-            )
-            packed.framerate.fill_(50.0)
-            shape = (sum(lengths), len(body_names))
-            contact = torch.empty(shape, device=self.buffer_device, dtype=torch.bool)
-            valid = torch.empty_like(contact)
-            bottom = torch.empty(shape, device=self.buffer_device, dtype=torch.float32)
-            target = 0
-            for index, name in enumerate(self._all_motion_files):
-                start, count = offsets[name]
-                rows = slice(start, start + count)
+        data_keys = []
+        for (source, selection, flat, nonflat), entries in zip(self._motion_sources, by_source, strict=True):
+            if not entries:
+                continue
+            with open_grouped_motion_cache(
+                source,
+                cache_dir,
+                self.isaac_joint_names,
+                body_names,
+                50.0,
+                asset_identity,
+                preprocess,
+                motion_names=[name for _, name, _ in entries] if selection is not None else None,
+            ) as cache:
+                data_keys.append((str(cache.attrs["data_key"]), flat, nonflat))
+                slices = zip(cache["starts"][:], cache["lengths"][:], strict=True)
+                offsets = dict(zip(cache["motion_names"].asstr()[:], slices, strict=True))
+                for index, name, length in entries:
+                    start, count = offsets[name]
+                    if count != length:
+                        raise RuntimeError(f"Motion length changed after indexing H5 group {name!r} from {source}")
+                    rows = slice(start, start + count)
 
-                def tensor(key):
-                    return torch.as_tensor(cache[key][rows], device=self.buffer_device)
+                    def tensor(key):
+                        return torch.as_tensor(cache[key][rows], device=self.buffer_device)
 
-                bodies = (
-                    tensor("body_pos_w"),
-                    convert_quat(tensor("body_quat_w"), to="xyzw"),
-                    tensor("body_lin_vel_w"),
-                    tensor("body_ang_vel_w"),
-                )
-                motion = _named_motion_sequence(
-                    tensor("joint_pos"),
-                    tensor("joint_vel"),
-                    bodies,
-                    tuple(value[:, root_index] for value in bodies),
-                    50.0,
-                )
-                for attr in MotionSequence.attrs_with_frame_dim:
-                    getattr(packed, attr)[index] = getattr(motion, attr)
-                destination = slice(target, target + count)
-                for store, key in ((contact, "contact"), (valid, "valid"), (bottom, "bottom")):
-                    store[destination] = tensor(key)
-                target += count
+                    bodies = (
+                        tensor("body_pos_w"),
+                        convert_quat(tensor("body_quat_w"), to="xyzw"),
+                        tensor("body_lin_vel_w"),
+                        tensor("body_ang_vel_w"),
+                    )
+                    motion = _named_motion_sequence(
+                        tensor("joint_pos"),
+                        tensor("joint_vel"),
+                        bodies,
+                        tuple(value[:, root_index] for value in bodies),
+                        50.0,
+                    )
+                    for attr in MotionSequence.attrs_with_frame_dim:
+                        getattr(packed, attr)[index] = getattr(motion, attr)
+                    destination = slice(targets[index], targets[index + 1])
+                    for store, key in ((contact, "contact"), (valid, "valid"), (bottom, "bottom")):
+                        store[destination] = tensor(key)
+        self.motion_data_key = (
+            data_keys[0][0]
+            if self.terrain_motion_pools is None
+            else hashlib.sha256(json.dumps(data_keys).encode("utf-8")).hexdigest()
+        )
+        for index, name in enumerate(self.cfg.standing_first_frames, start=self.walking_clip_count):
+            source_index = self._all_motion_files.index(name)
+            for attr in MotionSequence.attrs_with_frame_dim:
+                field = getattr(packed, attr)
+                if "vel" in attr:
+                    field[index].zero_()
+                else:
+                    field[index].copy_(field[source_index][0].expand_as(field[index]))
+            source_bottom = bottom[targets[source_index]].cpu().numpy()
+            labels = labels_from_bottom(source_bottom, np.zeros_like(source_bottom))
+            rows = slice(targets[index], targets[index + 1])
+            for store, key in ((contact, "contact"), (valid, "valid"), (bottom, "bottom")):
+                store[rows] = torch.as_tensor(labels[key], device=self.buffer_device)
         self._all_motion_sequences = packed
         self.reference_contact_labels = contact, valid, bottom
 
@@ -276,3 +341,7 @@ def _asset_identity(urdf):
 class PGMTGroupedH5MotionCfg(LafanNamedMotionCfg):
     class_type: type | str = "{DIR}.motion:PGMTGroupedH5Motion"
     cache_dir: str | None = None
+    motion_name_prefixes: tuple[str, ...] = ()
+    standing_first_frames: tuple[str, ...] = ()
+    flat_motion_paths: list[str] = []
+    nonflat_motion_paths: list[str] = []

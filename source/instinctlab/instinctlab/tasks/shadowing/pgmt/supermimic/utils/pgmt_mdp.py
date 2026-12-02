@@ -9,12 +9,15 @@ from isaaclab.utils.noise import UniformNoiseCfg
 
 from instinctlab.tasks.shadowing.pgmt.mdp.terrain_math import corrected_planar_velocity, tolerance_error
 from instinctlab.tasks.shadowing.pgmt.models.cross_attention import unpack_terms
+from instinctlab.tasks.shadowing.pgmt.stair_lane_terrain import stair_lane_position, stair_top_exit_margin
 from instinctlab.tasks.shadowing.pgmt.tensor_math import quat_apply, quat_apply_inverse, yaw_angle
 
 from ..layouts import TensorLayout
 from ..pgmt_sim_context import ordinary
 from .pgmt_progress import StairProgressReward
 from .pgmt_terrain import TERRAIN_FAMILIES
+
+STAIR_LANE_FIELDS = ("stair_lane_origin", "stair_lane_sections", "stair_lane_enabled")
 
 
 class PGMTMDP:
@@ -105,7 +108,7 @@ class PGMTMDP:
 
     def placement(self):
         c = self.command
-        return dict(
+        values = dict(
             motion=c.motion_ids.clone(),
             frame=(c.frame_ids - c.label_starts[c.motion_ids]).clone(),
             placement_position=c.offset.clone(),
@@ -113,6 +116,13 @@ class PGMTMDP:
             level=c.terrain.level.clone(),
             family=c.terrain.family.clone(),
         )
+        if c.terrain.has_stair_lanes:
+            values.update(zip(STAIR_LANE_FIELDS, c.terrain.stair_lane_parameters(), strict=True))
+            if c.cfg.stair_top_standing_probability:
+                values["standing_top_bounds"] = c.standing_top_bounds.clone()
+                if c.cfg.standing_bottom_fraction:
+                    values["standing_bottom"] = c.standing_bottom.clone()
+        return values
 
     def foothold_window(self, start, count):
         return self.command.foothold_window(
@@ -157,7 +167,7 @@ class PGMTMDP:
             joint_velocity = joint_velocity + dqd[:, window]
         offset = torch.cat((start["placement_position"][:, :2], p.new_zeros(len(ids), 1)), -1)
         labels = self.command.label_starts[motion] + frames[:, 0]
-        return dict(
+        values = dict(
             ref_position=quat_apply(placement, p[:, 0]) + offset,
             ref_rotation=quat_mul(placement, q[:, 0]),
             ref_body_position=body_position,
@@ -184,6 +194,11 @@ class PGMTMDP:
             family=start["family"],
             phase=frames[:, 0].float() / lengths[:, 0],
         )
+        if "stair_lane_enabled" in start:
+            values.update({key: start[key] for key in STAIR_LANE_FIELDS})
+            if "standing_top_bounds" in start:
+                values["standing_top_bounds"] = start["standing_top_bounds"]
+        return values
 
     def proprioception(self, state, previous_action, ids, generator=None):
         gravity = self.gravity.expand(len(state), -1)
@@ -279,6 +294,11 @@ class PGMTMDP:
         height_error = (target_root[:, 2] - state[:, 2]).abs()
         alive = torch.sigmoid((self.thresholds["root_height"] - height_error) / self.softness["height_m"])
         alive = alive * torch.sigmoid((tilt_cos - math.cos(self.thresholds["root_tilt"])) / self.softness["tilt_cos"])
+        if "stair_lane_enabled" in context:
+            margin, _ = stair_lane_position(state[:, :2], *(context[key] for key in STAIR_LANE_FIELDS))
+            if "standing_top_bounds" in context:
+                margin = torch.maximum(margin, stair_top_exit_margin(state[:, 0], context["standing_top_bounds"]))
+            alive = alive * torch.sigmoid(-margin / self.softness["body_m"])
         return alive * torch.sigmoid((self.thresholds["body_error"] - errors.amax(-1)) / self.softness["body_m"])
 
     def pack_history(self, history):

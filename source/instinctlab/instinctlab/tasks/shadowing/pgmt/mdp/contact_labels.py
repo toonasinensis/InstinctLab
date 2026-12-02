@@ -103,6 +103,10 @@ def labels_from_pose(position, rotation, velocity, names, vertices):
         row = np.stack((2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)), -1)
         bottom[:, index] = (row @ vertices[name].T).min(-1) + position[:, index, 2]
     speed = np.linalg.norm(velocity, axis=-1)
+    return labels_from_bottom(bottom, speed)
+
+
+def labels_from_bottom(bottom, speed):
     contact = (bottom < 0.04) & (speed < 0.4)
     valid = np.isfinite(bottom) & np.isfinite(speed) & (bottom >= -0.05)
     valid &= (np.abs(bottom - 0.04) > 0.01) & (np.abs(speed - 0.4) > 0.1)

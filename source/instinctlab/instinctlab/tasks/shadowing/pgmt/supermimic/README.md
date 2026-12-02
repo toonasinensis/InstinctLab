@@ -166,7 +166,7 @@ current level at each training update, including separate curves for the two ram
 and stair directions. A terrain with no matching environment has no sample for
 that update. Level 9 on this curve means at least one environment is on level 9.
 
-Use the default T3_27 training script for the configuration from DLC job 34984.
+Use the default T3_27 training script for the configuration from DLC job 36572.
 
 ```bash
 bash "$PROJECT_DIR/train_release_scripts/release_model_T3_27.sh"
@@ -184,14 +184,16 @@ checkout and writes logs to the sibling `InstinctLab-local` directory by
 default. Set `PGMT_T3_27_MOTION_H5` to use a different grouped 50 Hz T3 dataset.
 `INSTINCTLAB_PYTHON`, `MAX_ITERATIONS`, `SEED`, and `LOGROOT` are optional overrides.
 
-Use `$PROJECT_DIR/train_release_scripts/release_model_T3_27_actor10hz.sh` for
-the 10 Hz actor heightscan release recipe. The actor still acts at 50 Hz and
-gets a fresh scan on the first step after a reset and every five steps after
-that. Proprioception and reference inputs update each step. The critic and
-world model receive the current scan at every step. Imagination starts with
-the real collection scan and episode phase from replay, then uses the same
-five-step refresh rule. Deployment inputs should follow the same cadence, as
-recorded in the checkpoint contract.
+The default release actor acts at 50 Hz and samples its heightscan at 10 Hz.
+It refreshes the scan on reset and every five control steps. Each flat episode,
+including flat warmup, independently has a 50% probability of using a zeroed
+actor heightscan for the whole episode. Proprioception and reference inputs
+update each step. The critic and world model receive the current scan at every
+step. Imagination uses the held scan, episode phase, and zeroing choice from
+replay. Deployment inputs follow the cadence recorded in the checkpoint contract.
+
+`$PROJECT_DIR/train_release_scripts/release_model_T3_27_actor10hz.sh` reproduces
+DLC job 35237 with a 10 Hz actor scan and a zeroing probability of 0.
 
 Set `agent.actor_height_scan_noise_std_m` for independent Gaussian height
 noise on each actor scan and `agent.actor_height_scan_random_phase=true` for
@@ -203,11 +205,108 @@ the refresh phase and the noise applied to the held scan so imagination starts
 with the same input. Critic and world model consume the current unperturbed
 scan at each step.
 
-Set `agent.actor_height_scan_flat_zero_probability=0.5` to zero the entire
-actor heightscan for half of flat episodes in expectation. This includes the
-flat warmup. Each flat environment draws once at reset and keeps that choice
-for the episode. Replay stores the choice for imagination. The current scan
-still goes to the critic and world model on every step.
+`agent.actor_height_scan_flat_zero_probability` sets the zeroing probability
+when launching the task directly.
+
+Set `agent.actor_height_scan_delay_range_ms=[80,120]` to sample a uniform
+delivery delay per actor scan. At 50 Hz the possible delays are 4, 5, or 6
+control steps. Scan capture stays on its configured schedule. Actor input
+holds the latest delivered frame and starts at zero on episode reset until
+the first frame arrives. Imagination starts with the same held frame and
+pending deliveries from replay. Critic and world model use the current scan.
+
+The optional `agent.actor_elevation_map` settings perturb the actor's local
+map. The vertical bias is sampled once per episode. Each captured frame
+resamples yaw on the terrain raster, adds a linear height tilt across each
+map axis, and adds independent uniform height noise to each cell. At a
+scheduled refresh, `repeat_probability` can retain the previous map with
+all its perturbations. The first frame is always captured on reset. Replay
+stores its seed, pose, and the episode bias so imagination can reconstruct
+the same map from the terrain raster.
+
+The T3_27 `Instinct-PGMT-SuperMimic-T3_27-Newton-FlatTransition-v0` task
+keeps the release atlas and its difficulty levels. Each active uneven tile
+has a 2.4 m square central platform, a terrain band ending at the edge of a
+7.8 m square, and flat ground extending to the tile boundary. The rough band
+blends to the platforms over 0.3 m. Use
+`agent.resume_with_flat_transition_terrain=true` to explicitly carry a
+checkpoint from the original atlas into this task. Model, optimizer and
+curriculum state continue. Episodes and replay start on the new geometry.
+
+The `Instinct-PGMT-SuperMimic-T3_27-Newton-FlatTransitionBoxes-v0` variant
+adds one `boxes` column in place of one rough column in the transition atlas
+and uses the 25 cm stair limit from run 37987. It follows the legged_gym
+discrete obstacle layout. Twenty rectangular writes sample each dimension
+from 1.0, 1.4, and 1.8 m and sample starts on a 0.4 m grid. Later rectangles
+overwrite earlier ones where they overlap. The nominal height amplitude at
+row `L` is `0.05 + 0.20 * (L / 10)` m, from 5 cm at L0 to 23 cm at L9.
+The original integer truncation on the 5 mm height grid gives an L6
+amplitude of 16.5 cm. Rectangles sample both signs of the full and half
+amplitude. The 2.4 m central platform is cleared after sampling, and the
+outer floor starts at the edge of the 12.4 m active square, leaving a
+4.0 m flat border on each side of the 20.4 m tile. The `-Play-v0` variant
+uses the same terrain. When resuming a checkpoint from the release atlas
+with `agent.resume_with_flat_transition_terrain=true`, environments in the
+column reassigned to boxes start at L0. Other columns retain their levels.
+
+The `Instinct-PGMT-SuperMimic-T3_27-Newton-FlatTransitionStairLane-v0`
+variant adds two stair lane columns to the boxes atlas. The 2.4 m spawn
+platform sits at the negative X edge of each tile. The stair lane covers
+the remaining 18.0 m to the positive X edge. Its five sections each have
+four 30 cm ascent treads, a top landing, four descent treads and a
+ground-level landing. Riser heights span 2–25 cm across L0–L9. Each section
+samples a width of 1.0–1.4 m, and both landing lengths vary by
+level and terrain seed within the available lane length. Across the two
+landing types, each continuous flat stretch averages 0.90 m including
+the adjacent step at the same elevation.
+
+At each level both columns use the same stair and landing layout. The
+`stairs_lane_clean` column has level ground at 0 m on both sides across
+the full tile. The `stairs_lane` column retains a 0.78 m clear strip.
+Randomized blocks, raised
+ridges and recesses extend from the stair shoulders to 3.4 m on each side
+of the centerline. Their height perturbations range up to 28 cm on L0 and
+95 cm on L9 relative to the local surface. The native 1.0 m wide height
+scan covers the clutter on both shoulders even along the centerline.
+
+Lane robots spawn on the centerline facing +X. The new task loads only the
+`forward_constant_` and `forward_variable_` groups of the 10-hour H5 used
+by the motion-routing experiment. Set `PGMT_T3_27_SHARED_MOTION_H5` to the
+locally available copy. Passing a lane edge laterally after entering the
+stairs triggers failure in simulation and reduces survival in imagined
+rollouts. Reaching the forward tile edge within the lane counts as
+completion for the terrain curriculum. Lane episodes have up to 30 seconds,
+and reset sampling reserves enough reference frames for that horizon when
+the selected clip is long enough. The other terrain columns use the base
+task time limit.
+
+Stair lane tasks recover a missed support ray from the validated height raster
+when the point and its normal stencil lie inside the raster. If support is
+still undefined during a physics step, the affected environments end their
+episodes. The console records the environment IDs, tiles, root and foot XY.
+The learner excludes these transitions from world-model targets and running
+statistics, actor rollout starts and terrain curriculum updates. TensorBoard
+records `Terrain/raster_recoveries_total` and `Terrain/isolated_transitions`.
+Map construction and spawn validation still require valid terrain support.
+
+The `Instinct-PGMT-SuperMimic-T3_27-Newton-StairTopStanding-v0` variant
+samples a standing episode on 25% of resets in each stair lane. It selects
+one of five crests uniformly and spawns at the midpoint of its full top
+surface facing +X. Five double-support poses come from frame zero of the
+configured forward clips. Each static reference holds all poses and sets
+all velocities to zero over 511 frames at 50 Hz, including the lookahead
+window. Static contact labels use the source collision heights and zero
+speed. The real environment and imagined rollouts use the same motion bank
+and crest boundaries. Standing episodes finish after about 10 seconds or
+end early upon failure. Walking episodes control the terrain curriculum.
+The `Standing/` TensorBoard series report completed episodes, failures,
+10-second holds and mean duration. Set
+`env.commands.motion.standing_bottom_fraction=0.5` to split the standing
+resets equally between crests and ground-level landings following each
+descent. All five ground-level landings are eligible, including the last
+one before the tile edge. Both modes use the selected landing boundaries
+in simulation and imagined rollouts. Per-location outcomes appear under
+`Standing/top/` and `Standing/bottom/`.
 
 When launching `scripts/instinct_rl/train.py` directly with the task ID, the
 motion path can also be set with
@@ -216,6 +315,20 @@ motion path can also be set with
 group names for a smaller run. The optional `cache_dir` in the same motion buffer
 sets the cache location. By default the cache is written to the sibling
 `InstinctLab-local/motion_cache/` directory.
+
+To route reference clips by assigned terrain, set
+`env.scene.motion_reference.motion_buffers.SOMA.flat_motion_paths` to a list
+of additional grouped H5 sources and `nonflat_motion_paths` on the same
+buffer to the non-flat sources. The existing `path` is part of the flat pool.
+Each source uses the same 50 Hz grouped H5 format and has its own cache. A
+path listed in both pools uses one cache and one set of clip IDs. The
+optional `env.commands.motion.near_flat_motion_max_levels` maps sub-terrain
+names to their highest inclusive flat-pool level. For example,
+`{"slope_up": 1, "slope_down": 1}` routes ramps at L0 and L1 to the flat pool.
+In command-line overrides, quote the dictionary keys and each H5 path in the lists.
+All flat terrain and flat warmup use the flat pool. Each reset samples from the
+eligible pool after the curriculum assigns the next tile and level. Replay uses
+the sampled clip's ID from the same motion buffer.
 
 The first load validates the named joint columns and computes velocities and
 world-frame body targets for each clip. Position and angle differences use a

@@ -46,7 +46,9 @@ class TerrainCurriculumTests(unittest.TestCase):
             env=env,
             cfg=SimpleNamespace(curriculum_motion_end_min_s=5.0, curriculum_off_platform_steps=50),
             terrain=SimpleNamespace(
-                outside=ids == 4, off_platform_steps=torch.tensor([51, 51, 50, 51, 51, 51, 51, 51, 51, 0, 51])
+                has_stair_lanes=False,
+                outside=ids == 4,
+                off_platform_steps=torch.tensor([51, 51, 50, 51, 51, 51, 51, 51, 51, 0, 51]),
             ),
             stair_columns=torch.tensor([[True, False, False], [False, True, False]]),
             stair_counts=torch.zeros(2, 5),
@@ -133,6 +135,21 @@ class RepresentationTests(unittest.TestCase):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_terrain_fault_excludes_only_the_broken_terminal_sample(self):
+        replay = ReplayBuffer(capacity=4, history_length=1)
+        for step in range(4):
+            replay.insert(
+                dict(
+                    state=torch.zeros(2, 1),
+                    done=torch.tensor([step == 2, step == 2]),
+                    terrain_sample_fault=torch.tensor([step == 2, False]),
+                )
+            )
+        batch = replay.sequences(
+            torch.arange(2), 4, torch.Generator(), history=False, ages=torch.zeros(2, dtype=torch.long)
+        )
+        torch.testing.assert_close(batch["mask"], torch.tensor([[1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 0.0]]))
+
     def test_terminal_step_reset_history_and_ring_wrap(self):
         replay = ReplayBuffer(capacity=5, history_length=3)
         histories = []

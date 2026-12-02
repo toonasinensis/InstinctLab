@@ -89,6 +89,8 @@ class PGMTReplayBuffer(ReplayBuffer):
             data["history"] = self.histories(age[:, None] + torch.arange(horizon, device=device), env_ids[:, None])
         alive = (~data["done"]).float().cumprod(1)
         data["mask"] = torch.cat((torch.ones_like(alive[:, :1]), alive[:, :-1]), 1)
+        if "terrain_sample_fault" in data:
+            data["mask"] *= ~data["terrain_sample_fault"]
         data["env_id"] = env_ids
         data["replay_age"] = age
         return data

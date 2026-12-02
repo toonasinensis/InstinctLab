@@ -1,9 +1,12 @@
 """Reference-aware failure rules. No recovery window or environment exemptions."""
 
+import math
 import torch
 
 from isaaclab.managers import ManagerTermBase
 from isaaclab.utils.math import quat_apply_inverse
+
+from ..stair_lane_terrain import stair_lane_position, stair_top_exit_margin
 
 
 class InitialTimeOut(ManagerTermBase):
@@ -36,6 +39,27 @@ def motion_end(env):
 
 def tile_exit(env):
     return env.command_manager.get_term("motion").terrain.outside
+
+
+def terrain_sample_fault(env):
+    return env.command_manager.get_term("motion").terrain.sample_fault
+
+
+def stair_lane_exit(env):
+    command = env.command_manager.get_term("motion")
+    margin, _ = stair_lane_position(command.robot_anchor_pos_w[:, :2], *command.terrain.stair_lane_parameters())
+    if command.cfg.stair_top_standing_probability:
+        margin = torch.maximum(
+            margin, stair_top_exit_margin(command.robot_anchor_pos_w[:, 0], command.standing_top_bounds)
+        )
+    return margin > 0
+
+
+def stair_lane_time_out(env, ordinary_s):
+    command = env.command_manager.get_term("motion")
+    in_lane = command.terrain.stair_lane_columns[env.scene.terrain.terrain_types]
+    limits = torch.where(in_lane, env.max_episode_length, math.ceil(ordinary_s / env.step_dt))
+    return env.episode_length_buf >= limits
 
 
 def height_failure(env, threshold=0.4):

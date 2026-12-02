@@ -8,11 +8,15 @@ an actual environment reward.
 import torch
 from tensordict import TensorDict
 
+from ..actor_height_scan import actor_scan_pose
 from ..learners.pgmt_learner_utils import compile_function
+from ..utils.pgmt_mdp import STAIR_LANE_FIELDS
 from .motion_tracking_env import MotionTrackingEnv
 
 
 class PGMTWorldModelEnv(MotionTrackingEnv):
+    actor_elevation_map = None
+
     def __init__(self, dynamics, mdp, context, replay, foot_rewards, analytic_foot, options, actor_height_scan=None):
         self.dynamics, self.mdp, self.xi, self.replay_buffer = dynamics, mdp, context, replay
         self.representation = dynamics.representation
@@ -32,6 +36,10 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
     @staticmethod
     def start(data):
         names = ("motion", "frame", "placement_position", "placement_rotation", "level", "family")
+        if "stair_lane_enabled" in data:
+            names += STAIR_LANE_FIELDS
+        if "standing_top_bounds" in data:
+            names += ("standing_top_bounds",)
         return {key: data[key][:, 0] for key in names} | {"env_id": data["env_id"]}
 
     def prepare(self, data, generator):
@@ -61,6 +69,14 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         if sampler is not None and sampler.noise_std_m:
             inputs["actor_scan_rollout_noise"] = sampler.draw_noise(
                 (self.horizon, batch, self.mdp.observation_widths["terrain"]), self.device, self.actor_scan_generator
+            )
+        if sampler is not None and sampler.delay_range_ms is not None:
+            inputs["actor_scan_rollout_delay"] = sampler.draw_delay(
+                (self.horizon, batch), self.device, self.actor_scan_delay_generator
+            )
+        if self.actor_elevation_map is not None:
+            inputs["actor_elevation_rollout_seeds"] = self.actor_elevation_map.draw_seed(
+                (self.horizon, batch), self.device, self.actor_elevation_generator
             )
         return inputs
 
@@ -129,20 +145,52 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         self._rollout_step = 0
         sampler = self.actor_height_scan
         if sampler is not None:
-            pose = data["actor_scan_pose"][:, 0]
-            held_scan, valid = self.mdp.heightfield.local(pose[:, :3], pose[:, 3])
-            self.valid = self.valid & valid
             self._initial_episode_step = data["episode_step"][:, 0]
             self._actor_scan_phase = data["actor_scan_phase"][:, 0] if sampler.random_phase else 0
             self._actor_scan_zero_mask = data["actor_scan_zero_mask"][:, 0] if sampler.flat_zero_probability else None
             self._actor_scan_rollout_noise = inputs.get("actor_scan_rollout_noise")
-            noise = data["actor_scan_noise"][:, 0] if sampler.noise_std_m else None
-            self._actor_scan = sampler.hold(
-                sampler.add_noise(self.mdp.process_observation(held_scan, "terrain"), noise),
-                sampler.add_noise(self.observation[:, sampler.section], noise),
-                self._initial_episode_step,
-                self._actor_scan_phase,
-            )
+            self._actor_elevation_offset = None
+            if self.actor_elevation_map is not None:
+                self._actor_elevation_offset = data["actor_elevation_offset"][:, 0]
+                self._actor_elevation_seeds = inputs["actor_elevation_rollout_seeds"]
+            if sampler.delay_range_ms is not None:
+                self._actor_scan_rollout_delay = inputs["actor_scan_rollout_delay"]
+                self._reset_actor_scan_delay(data, sampler)
+            else:
+                pose = data["actor_scan_pose"][:, 0]
+                held_scan, valid = self._sample_actor_scan(pose, self._actor_elevation_offset)
+                self.valid = self.valid & valid
+                noise = data["actor_scan_noise"][:, 0] if sampler.noise_std_m else None
+                self._actor_scan = sampler.add_noise(held_scan, noise)
+                if self.actor_elevation_map is None:
+                    self._actor_scan = sampler.hold(
+                        self._actor_scan,
+                        sampler.add_noise(self.observation[:, sampler.section], noise),
+                        self._initial_episode_step,
+                        self._actor_scan_phase,
+                    )
+
+    def _sample_actor_scan(self, pose, offset):
+        if self.actor_elevation_map is not None:
+            return self.actor_elevation_map.sample(pose, offset)
+        scan, valid = self.mdp.heightfield.local(pose[:, :3], pose[:, 3])
+        return self.mdp.process_observation(scan, "terrain"), valid
+
+    def _reset_actor_scan_delay(self, data, sampler):
+        poses = data["actor_scan_delay_poses"][:, 0]
+        arrivals = data["actor_scan_arrivals"][:, 0]
+        offset = self._actor_elevation_offset
+        if offset is not None:
+            offset = offset[:, None].expand_as(arrivals).flatten()
+        scans, valid = self._sample_actor_scan(poses.flatten(0, 1), offset)
+        valid = valid.reshape_as(arrivals)
+        active = arrivals >= 0
+        self.valid = self.valid & (valid | ~active).all(dim=1)
+        scans = scans.reshape(*arrivals.shape, -1)
+        noise = data["actor_scan_delay_noise"][:, 0] if sampler.noise_std_m else None
+        frames = sampler.add_noise(scans, noise).masked_fill(~active[..., None], 0)
+        self._actor_scan_delay = frames, arrivals
+        self._actor_scan = frames[:, 0]
 
     def _unpack_initial_states(self, inputs):
         state = inputs["data", "state"][:, 0].contiguous()
@@ -163,12 +211,24 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         sampler = self.actor_height_scan
         if sampler is not None:
             noise = self._actor_scan_rollout_noise[self._rollout_step - 1] if sampler.noise_std_m else None
-            self._actor_scan = sampler.hold(
-                self._actor_scan,
-                sampler.add_noise(self.observation[:, sampler.section], noise),
-                self._initial_episode_step + self._rollout_step,
-                self._actor_scan_phase,
-            )
+            fresh = self.observation[:, sampler.section]
+            accept = True
+            if self.actor_elevation_map is not None:
+                seed = self._actor_elevation_seeds[self._rollout_step - 1]
+                pose = actor_scan_pose(self.state, self.mdp.state_layout)
+                pose = torch.cat((pose, seed[:, None]), dim=-1)
+                fresh, _ = self._sample_actor_scan(pose, self._actor_elevation_offset)
+                accept = self.actor_elevation_map.accept(seed)
+            fresh = sampler.add_noise(fresh, noise)
+            step = self._initial_episode_step + self._rollout_step
+            if sampler.delay_range_ms is not None:
+                delay = self._actor_scan_rollout_delay[self._rollout_step - 1]
+                self._actor_scan_delay = sampler.advance_delay(
+                    self._actor_scan_delay, fresh, step, delay, self._actor_scan_phase, accept
+                )
+                self._actor_scan = self._actor_scan_delay[0][:, 0]
+            else:
+                self._actor_scan = sampler.hold(self._actor_scan, fresh, step, self._actor_scan_phase, accept)
 
     def _step_extras(self):
         return {"deferred_rewards": True}
@@ -227,6 +287,10 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             "level",
             "family",
         )
+        if "stair_lane_enabled" in self.contexts[0]:
+            reward_keys += STAIR_LANE_FIELDS
+        if "standing_top_bounds" in self.contexts[0]:
+            reward_keys += ("standing_top_bounds",)
         context = {key: torch.stack([row[key] for row in self.contexts[1:]], 1).flatten(0, 1) for key in reward_keys}
         if self.analytic_foot is not None:
             context["foot_acceleration_memory"] = self.data["foot_acceleration_memory"][:, 0]
@@ -347,6 +411,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             rows = self.replay_buffer.rows(ages)
             frame, motion = (self.replay_buffer.data[key][rows, ids] for key in ("frame", "motion"))
             valid = frame + horizon + self.mdp.reference_frames < command.label_lengths[motion]
+            if "terrain_sample_fault" in self.replay_buffer.data:
+                valid &= ~self.replay_buffer.data["terrain_sample_fault"][rows, ids]
             selected = valid.nonzero().flatten()[: cfg.batch_size - total]
             pieces.append((ids[selected], ages[selected]))
             total += len(selected)

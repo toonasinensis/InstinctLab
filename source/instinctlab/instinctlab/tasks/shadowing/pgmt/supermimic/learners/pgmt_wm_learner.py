@@ -158,6 +158,8 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
                 data["state"][:, rep.layout.state["position"]],
                 yaw_angle(data["state"][:, rep.layout.state["rotation"]]),
             )
+            if "terrain_sample_fault" in replay.data:
+                valid = valid & ~replay.data["terrain_sample_fault"][row, ids]
             inputs.append(
                 model.inputs(data["state"], data["action"], data["previous_action"], heights, self.context[ids])[valid]
             )

@@ -4,7 +4,7 @@ import torch
 from dataclasses import asdict
 from pathlib import Path
 
-from instinctlab.tasks.shadowing.pgmt.selection import rename_legacy_stair_columns
+from instinctlab.tasks.shadowing.pgmt.selection import TERRAIN_FAMILIES, rename_legacy_stair_columns
 
 SCHEMA = "pgmt-supermimic-upstream-v2"
 
@@ -24,15 +24,22 @@ def environment_state(runner):
     )
 
 
-def restore_environment(runner, state):
+def restore_environment(runner, state, *, restart_box_levels=False):
     c, terrain = runner.command, runner.env.unwrapped.scene.terrain
     c.stratum_failure.copy_(state["failures"])
     c.stratum_visits.copy_(state["visits"])
     terrain.terrain_levels.copy_(state["levels"])
     terrain.terrain_types.copy_(state["types"])
-    terrain.env_origins.copy_(terrain.terrain_origins[terrain.terrain_levels, terrain.terrain_types])
     c.original_types.copy_(state["original_types"])
     c.original_levels.copy_(state["original_levels"])
+    if restart_box_levels:
+        column = c.terrain.column_names.index("boxes")
+        terrain.terrain_levels[terrain.terrain_types == column] = 0
+        c.original_levels[c.original_types == column] = 0
+        family = TERRAIN_FAMILIES["boxes"]
+        c.stratum_failure[family].zero_()
+        c.stratum_visits[family].zero_()
+    terrain.env_origins.copy_(terrain.terrain_origins[terrain.terrain_levels, terrain.terrain_types])
     for name in ("original_curriculum", "original_randomize", "flat_warmup_active"):
         setattr(c, name, state[name])
     c.cfg.enable_terrain_curriculum = c.original_curriculum and not c.flat_warmup_active
@@ -107,18 +114,48 @@ def save(runner, path):
     temporary.replace(path)
 
 
-def load(runner, path):
-    payload = torch.load(path, map_location=runner.device, weights_only=True)["supermimic"]
-    saved, current = payload["contract"], contract(runner)
-    saved = {**saved, "sampling": rename_legacy_stair_columns(saved["sampling"], current["sampling"])}
+def validate_resume_contract(saved, current, *, allow_flat_transition=False, both_in_flat_warmup=False):
+    original = rename_legacy_stair_columns(saved["sampling"], current["sampling"])
+    source, target = dict(original), dict(current["sampling"])
+    transition = (
+        allow_flat_transition and "flat_transition_terrain" in target and "flat_transition_terrain" not in source
+    )
+    if transition:
+        layout = target.pop("flat_transition_terrain")
+        if "boxes" in layout:
+            old_columns, new_columns = source["terrain_columns"], target["terrain_columns"]
+            if "boxes" not in old_columns and new_columns.count("boxes") == 1:
+                previous_columns = ["rough" if name == "boxes" else name for name in new_columns]
+                if previous_columns == old_columns:
+                    target["terrain_columns"] = old_columns
+        for sampling in (source, target):
+            sampling.pop("off_platform_half_width", None)
+            sampling["platform_spawn"] = {
+                key: value for key, value in sampling["platform_spawn"].items() if key != "center_region_width"
+            }
+    if both_in_flat_warmup:
+        source.pop("curriculum_motion_end_min_s", None)
+        target.pop("curriculum_motion_end_min_s", None)
+    saved = {**saved, "sampling": source}
+    current = {**current, "sampling": target}
     if "zero_height_scan" in current["policy"]:
         saved["policy"] = {"zero_height_scan": False, **saved["policy"]}
-    if payload["environment"]["flat_warmup_active"] and runner.command.flat_warmup_active:
-        field = "curriculum_motion_end_min_s"
-        saved = {**saved, "sampling": {key: value for key, value in saved["sampling"].items() if key != field}}
-        current["sampling"] = {key: value for key, value in current["sampling"].items() if key != field}
-    if payload["schema"] != SCHEMA or saved != current:
+    if saved != current:
         raise ValueError("Resume configuration differs; use explicit weight initialization for a changed experiment")
+    return transition
+
+
+def load(runner, path):
+    payload = torch.load(path, map_location=runner.device, weights_only=True)["supermimic"]
+    if payload["schema"] != SCHEMA:
+        raise ValueError("Unsupported PGMT SuperMimic checkpoint schema")
+    saved, current = payload["contract"], contract(runner)
+    transition = validate_resume_contract(
+        saved,
+        current,
+        allow_flat_transition=runner.train_cfg.get("resume_with_flat_transition_terrain", False),
+        both_in_flat_warmup=payload["environment"]["flat_warmup_active"] and runner.command.flat_warmup_active,
+    )
     runner.policy_learner.load_state_dict(payload["policy"])
     runner.world_model_learner.load_state_dict(payload["world_model"])
     for name, state in payload["normalizers"].items():
@@ -133,7 +170,16 @@ def load(runner, path):
     runner.collection_steps = payload["collection_steps"]
     runner.step_accumulator = payload["step_accumulator"]
     runner.normalize_during_warmup = payload["normalize_during_warmup"]
-    restore_environment(runner, payload["environment"])
+    restart_box_levels = (
+        transition
+        and "boxes" in current["sampling"]["terrain_columns"]
+        and "boxes" not in saved["sampling"]["terrain_columns"]
+    )
+    restore_environment(runner, payload["environment"], restart_box_levels=restart_box_levels)
+    if transition:
+        print(
+            f"[PGMT] Resumed on flat-transition terrain from iteration {runner.current_learning_iteration}", flush=True
+        )
     # Simulator episodes/replay restart; model, optimizer, clocks and curriculum continue.
 
 

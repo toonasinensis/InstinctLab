@@ -3,7 +3,17 @@
 import math
 from pathlib import Path
 
-TERRAIN_FAMILIES = {"flat": 0, "slope_up": 1, "slope_down": 1, "stairs_up": 2, "stairs_down": 2, "boxes": 3, "rough": 4}
+TERRAIN_FAMILIES = {
+    "flat": 0,
+    "slope_up": 1,
+    "slope_down": 1,
+    "stairs_up": 2,
+    "stairs_down": 2,
+    "stairs_lane": 2,
+    "stairs_lane_clean": 2,
+    "boxes": 3,
+    "rough": 4,
+}
 LEGACY_STAIR_NAMES = {"stairs_up": "stairs_down", "stairs_down": "stairs_up"}
 
 
