@@ -30,3 +30,9 @@ python -m instinctlab.tasks.shadowing.pgmt.offline_mm.generate \
 ## 转身摆动脚净空实验
 
 `Instinct-PGMT-SuperMimic-T3_27-Newton-OfflineMM-TurnClearance-v0` 继承离线转身任务。仅在平地转身片段从推转向杆至松杆之前，选取参考足底离地超过 8 毫米、且比对侧足底高超过 5 毫米的脚。以部署参考窗口当前帧的 URDF 碰撞几何最低点为目标。实际足底高度使用同一几何和地面支撑高程。设缺口为参考净空减实际净空、下限取零。每只摆动脚的代价为 `1 - exp(-缺口 / 0.02 m)`，奖励权重为 −1，按控制步长积分。物理仿真和世界模型使用相同的目标与代价函数。
+
+## 转身摆腿净空与 SSR v3
+
+`Instinct-PGMT-SuperMimic-T3_27-Newton-OfflineMM-TurnClearance-SSR-v0` 在相同 MM 数据、地形和净空目标上增加落脚支撑奖励。实现移植自 `feat/pgmt-ssr-stepping-stones` 的 `b0750e5`。预测器每 10 轮从最近 200 个仿真步提取摆腿到首次触地的标签。至少完成 20 次监督更新且留出环境的平均落点误差小于 0.12 m 时，启用权重 2.0 的惩罚。每次刷新重新判断门槛。
+
+摆腿时按预测的落点分布计算支撑，支撑时用实际或想象的脚掌位姿计算支撑。判据使用 2.5 cm 地形栅格和 T3_27 的脚掌碰撞几何。脚掌完全受支撑时惩罚为零，斜坡豁免。训练指标包括 `SSR/active`、`SSR/validation_distance_m`、`RealReward/ssr_foothold`、`ImaginedReward/ssr_foothold`。楼梯上触地时，`Foothold/stairs_safe75` 记录脚底支撑比例达到 75% 的次数占比。

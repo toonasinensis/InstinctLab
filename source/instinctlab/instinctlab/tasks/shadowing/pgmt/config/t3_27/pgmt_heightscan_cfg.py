@@ -226,3 +226,27 @@ class T3_27PGMTTurnClearanceEnvCfg(T3_27PGMTPacketEnvCfg):
 @configclass
 class T3_27PGMTPacketRunnerCfg(T3_27PGMTSuperMimicCfg):
     runner_class_name: str = "instinctlab.tasks.shadowing.pgmt.offline_mm.runner:PacketRunner"
+
+
+@configclass
+class T3_27PGMTSSRPacketRunnerCfg(T3_27PGMTPacketRunnerCfg):
+    runner_class_name: str = "instinctlab.tasks.shadowing.pgmt.ssr_v3.runner:SSRPacketRunner"
+    ssr_imagination_batch_size: int = 8192
+    ssr: dict = dict(
+        weight=2.0,
+        refresh_interval=10,
+        updates_per_refresh=20,
+        batch_size=1024,
+        label_steps=200,
+        max_contact_steps=100,
+        min_updates=20,
+        max_validation_error=0.12,
+        learning_rate=5e-4,
+        reward_variance=0.0625,
+        height_tolerance=0.02,
+        support_resolution=0.025,
+        gaussian_radius_cells=4,
+        swing_smoothing=0.02,
+        yaw_bins=16,
+        stance_radius_cells=3,
+    )

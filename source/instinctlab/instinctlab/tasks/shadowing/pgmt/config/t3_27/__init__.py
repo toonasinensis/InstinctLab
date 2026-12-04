@@ -11,8 +11,12 @@ for variant, env_cfg in (
     ("-FlatTransitionStairLane", "T3_27PGMTFlatTransitionStairLaneEnvCfg"),
     ("-OfflineMM", "T3_27PGMTPacketEnvCfg"),
     ("-OfflineMM-TurnClearance", "T3_27PGMTTurnClearanceEnvCfg"),
+    ("-OfflineMM-TurnClearance-SSR", "T3_27PGMTTurnClearanceEnvCfg"),
     ("-StairTopStanding", "T3_27PGMTStairTopStandingEnvCfg"),
 ):
+    runner = "T3_27PGMTSuperMimicCfg"
+    if variant.startswith("-OfflineMM"):
+        runner = "T3_27PGMTSSRPacketRunnerCfg" if variant.endswith("-SSR") else "T3_27PGMTPacketRunnerCfg"
     for suffix in ("", "-Play"):
         gym.register(
             id=f"Instinct-PGMT-SuperMimic-T3_27-Newton{variant}{suffix}-v0",
@@ -20,10 +24,6 @@ for variant, env_cfg in (
             disable_env_checker=True,
             kwargs={
                 "env_cfg_entry_point": backend_entry_point(f"{task_cfg}:{env_cfg}", "newton"),
-                "instinct_rl_cfg_entry_point": (
-                    f"{task_cfg}:T3_27PGMTPacketRunnerCfg"
-                    if variant in ("-OfflineMM", "-OfflineMM-TurnClearance")
-                    else f"{task_cfg}:T3_27PGMTSuperMimicCfg"
-                ),
+                "instinct_rl_cfg_entry_point": f"{task_cfg}:{runner}",
             },
         )

@@ -67,7 +67,7 @@ def contract(runner):
     )
 
 
-def save(runner, path):
+def save(runner, path, **extra):
     path = Path(path)
     payload = dict(
         schema=SCHEMA,
@@ -89,6 +89,7 @@ def save(runner, path):
     # Existing evaluation/play readers can extract the raw or EMA actor as before.
     output = dict(
         supermimic=payload,
+        **extra,
         iter=runner.current_learning_iteration,
         model_state_dict={"actor." + key: value for key, value in runner.actor.state_dict().items()},
         **{key + "_normalizer_state_dict": normalizer.state_dict() for key, normalizer in runner.normalizers.items()},
