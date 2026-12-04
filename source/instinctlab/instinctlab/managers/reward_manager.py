@@ -114,7 +114,7 @@ class MultiRewardManager(RewardManager):
         # return logged information
         return extras
 
-    def compute(self, dt: float) -> dict[str, torch.Tensor]:
+    def compute(self, dt: float, *, skip_env_ids: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         """
         Returns:
             A dict or reward signal with shape (num_envs,) for each reward group.
@@ -136,6 +136,8 @@ class MultiRewardManager(RewardManager):
                     continue
                 # compute the term's value
                 value = term_cfg.func(self._env, **term_cfg.params) * term_cfg.weight
+                if skip_env_ids is not None:
+                    value[skip_env_ids] = 0.0
                 # update the reward buffer
                 if term_combine_method == "sum":
                     self._reward_buf[group_name] += value * dt

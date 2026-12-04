@@ -111,8 +111,20 @@ class VideoRecorder:
         self.next_time = None
 
     def capture(self, clock, sim, viewer, overlay, result, show_scan, show_ghost, reference_display):
+        self.capture_frame(
+            clock, lambda: self.render_frame(sim, viewer, overlay, result, show_scan, show_ghost, reference_display)
+        )
+
+    def capture_frame(self, clock, render):
         if not self.active or (self.next_time is not None and clock + 1e-8 < self.next_time):
             return
+        self.process.stdin.write(render())
+        self.frames += 1
+        self.next_time = (clock if self.next_time is None else self.next_time) + 1 / self.fps
+        if self.next_time <= clock:
+            self.next_time = clock + 1 / self.fps
+
+    def render_frame(self, sim, viewer, overlay, result, show_scan, show_ghost, reference_display):
         if self.renderer is None or self.renderer.model is not sim.model:
             self.close_renderer()
             sizes = sim.model.vis.global_
@@ -132,11 +144,7 @@ class VideoRecorder:
             option.geomgroup[3] = 0
         self.renderer.update_scene(sim.data, camera=camera, scene_option=option)
         overlay.draw(self.renderer.scene, result, show_scan, show_ghost, reference_display, append=True)
-        self.process.stdin.write(self.renderer.render().tobytes())
-        self.frames += 1
-        self.next_time = (clock if self.next_time is None else self.next_time) + 1 / self.fps
-        if self.next_time <= clock:
-            self.next_time = clock + 1 / self.fps
+        return self.renderer.render().tobytes()
 
     def close_renderer(self):
         if self.renderer is not None:

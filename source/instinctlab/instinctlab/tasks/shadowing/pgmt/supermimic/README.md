@@ -423,6 +423,11 @@ python "$PROJECT_DIR/scripts/pgmt/export_policy.py" \
   motor IDs, encoder calibration and hardware limits belong to the robot
   runtime.
 
+For checkpoints trained with full domain randomization, the bundle uses the
+nominal joint offsets and ordered observation sources. The training simulator
+applies the randomized offsets, actuator delay and observation perturbations
+outside the policy graph.
+
 The runtime supplies proprioception, the reference motion window, root pose
 for reference velocity correction, and the local height grid. Build the input
 in metadata order and apply the recorded term clipping and scale. Use

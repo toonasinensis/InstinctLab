@@ -43,6 +43,7 @@ class TerrainTerminationsCfg:
     tile_exit = TerminationTermCfg(func=done.tile_exit, time_out=True)
     terrain_sample_fault: TerminationTermCfg | None = None
     stair_lane_exit: TerminationTermCfg | None = None
+    terrain_ray_miss = TerminationTermCfg(func=done.terrain_ray_miss)
     root_height = TerminationTermCfg(func=done.height_failure, params={"threshold": 0.4})
     root_tilt = TerminationTermCfg(func=done.tilt_failure, params={"threshold": 1.0})
     body_error = TerminationTermCfg(func=done.body_failure, params={"threshold": 0.65})

@@ -21,6 +21,19 @@ from .runners.pgmt_checkpoint import SCHEMA
 
 T3_SCHEMA = "pgmt-t3-27-heightscan-v1"
 ACTOR_CLASS = "instinctlab.tasks.shadowing.pgmt.models.terrain_cnn:TerrainCNNActor"
+DR_MODULE = "instinctlab.tasks.shadowing.pgmt.supermimic.domain_randomization"
+RANDOMIZED_ACTION = f"{DR_MODULE}:RandomizedJointPositionAction"
+RANDOMIZED_OBSERVATION = f"{DR_MODULE}:randomized_actor_term"
+RANDOMIZED_TERMS = {
+    "projected_gravity",
+    "base_ang_vel",
+    "joint_pos",
+    "joint_vel",
+    "joint_pos_ref",
+    "joint_vel_ref",
+    "motion_orientation",
+    "motion_height",
+}
 MODEL_NAME = "policy.onnx"
 OPSET = 18
 
@@ -38,13 +51,16 @@ def joint_values(config, names, default=None):
 def robot_metadata(env):
     robot = env["scene"]["robot"]
     action = env["actions"]["joint_pos"]
+    action_type = action["class_type"]
+    randomized = action_type == RANDOMIZED_ACTION
     names = list(action["joint_names"])
     if len(names) != 27 or len(set(names)) != 27 or names != list(robot["joint_ordering"]):
         raise ValueError("The saved action order must explicitly match the 27 robot joints")
     if (
-        action["class_type"].rsplit(":", 1)[-1] != "JointPositionAction"
+        (action_type.rsplit(":", 1)[-1] != "JointPositionAction" and not randomized)
         or action["asset_name"] != "robot"
         or not action["preserve_order"]
+        or (randomized and not action["use_default_offset"])
         or any(term is not None for name, term in env["actions"].items() if name != "joint_pos")
     ):
         raise ValueError("Expected one ordered joint position action term")
@@ -165,27 +181,37 @@ def observation_metadata(env, names, scan_shape, non_terrain_width, step_s):
         "corrected_velocity": ("velocity",),
         "terrain": ("bilinear_elevation",),
     }
+    sources = {}
     for index, name in enumerate(terms):
         term = policy[name]
+        func, params = term["func"], term["params"]
+        if func == RANDOMIZED_OBSERVATION:
+            if (
+                env["actions"]["joint_pos"]["class_type"] != RANDOMIZED_ACTION
+                or name not in RANDOMIZED_TERMS
+                or params.get("name") != name
+            ):
+                raise ValueError(f"Unsupported randomized observation definition for {name}")
+            func, params = params["source"], params["source_params"]
         if (
-            term["func"].rsplit(":", 1)[-1] not in functions.get(name, (name,))
+            func.rsplit(":", 1)[-1] not in functions.get(name, (name,))
             or term.get("modifiers")
             or term.get("delay_max_lag", 0)
             or term["history_length"] != (history if index < 5 else 0)
         ):
             raise ValueError(f"Unsupported saved observation definition for {name}")
+        sources[name] = (func, params)
     for name in ("joint_pos", "joint_vel"):
-        asset = policy[name]["params"]["asset_cfg"]
+        asset = sources[name][1]["asset_cfg"]
         if asset["name"] != "robot" or list(asset["joint_names"]) != names or not asset["preserve_order"]:
             raise ValueError(f"Unexpected joint order for {name}")
     for name in ("joint_pos_ref", "joint_vel_ref"):
-        command_name = policy[name]["params"]["command_name"]
+        func, params = sources[name]
+        command_name = params["command_name"]
         command = env["commands"][command_name]
         if command_name != name + "_command" or command["current_state_command"]:
             raise ValueError(f"Unexpected motion reference command for {name}")
-        if policy[name]["func"].endswith(":foothold_joint_reference") and policy[name]["params"].get(
-            "derivative", False
-        ) != (name == "joint_vel_ref"):
+        if func.endswith(":foothold_joint_reference") and params.get("derivative", False) != (name == "joint_vel_ref"):
             raise ValueError(f"Unexpected reference derivative for {name}")
         asset = command["asset_cfg"]
         if asset["name"] != "robot" or list(asset["joint_names"]) != names or not asset["preserve_order"]:

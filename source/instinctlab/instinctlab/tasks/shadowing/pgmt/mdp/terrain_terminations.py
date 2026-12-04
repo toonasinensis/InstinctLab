@@ -62,6 +62,10 @@ def stair_lane_time_out(env, ordinary_s):
     return env.episode_length_buf >= limits
 
 
+def terrain_ray_miss(env):
+    return env.command_manager.get_term("motion").terrain.ray_missed
+
+
 def height_failure(env, threshold=0.4):
     c = env.command_manager.get_term("motion")
     return (c.anchor_pos_w[:, 2] - c.robot_anchor_pos_w[:, 2]).abs() > threshold

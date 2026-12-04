@@ -32,15 +32,27 @@ class PGMTTerrainEnv(InstinctRlEnv):
         reward = self.reward_manager.compute
 
         def compute_termination():
-            self.command_manager.get_term("motion").advance()
-            return termination()
+            motion = self.command_manager.get_term("motion")
+            motion.advance()
+            reset = termination()
+            if motion.terrain.ray_miss_ids is not None:
+                self.termination_manager.time_outs[motion.terrain.ray_miss_ids] = False
+            return reset
 
         def compute_reward(dt):
-            values = reward(dt)
             c = self.command_manager.get_term("motion")
+            missed = c.terrain.ray_miss_ids
+            values = reward(dt, skip_env_ids=missed)
+
+            def valid_rows(value):
+                return value if missed is None else value.index_fill(0, missed, 0)
+
+            def mean(value):
+                return valid_rows(value).mean()
+
             self.extras["step"] = {
-                "PGMT/body_position_error_m": (c.body_pos_relative_w - c.robot_body_pos_w).norm(dim=-1).mean(),
-                "PGMT/joint_position_error_rad": (c.joint_pos - c.robot_joint_pos).abs().mean(),
+                "PGMT/body_position_error_m": mean((c.body_pos_relative_w - c.robot_body_pos_w).norm(dim=-1)),
+                "PGMT/joint_position_error_rad": mean((c.joint_pos - c.robot_joint_pos).abs()),
                 "PGMT/terrain_level": c.terrain.level.float().mean(),
                 "PGMT/terrain_gate": c.metrics["terrain_gate"].mean(),
                 "PGMT/failures": self.reset_terminated.float().sum(),
@@ -54,8 +66,8 @@ class PGMTTerrainEnv(InstinctRlEnv):
                     (self.termination_manager.get_term("initial_time_out") & ~self.reset_terminated).float().sum()
                 )
             for key, (raw, effective) in c.reward_errors.items():
-                self.extras["step"]["PGMT/raw/" + key] = raw.mean()
-                self.extras["step"]["PGMT/effective/" + key] = effective.mean()
+                self.extras["step"]["PGMT/raw/" + key] = mean(raw)
+                self.extras["step"]["PGMT/effective/" + key] = mean(effective)
             self.extras["bootstrap_time_outs"] = (self.reset_time_outs & ~self.reset_terminated).clone()
             self.extras.pop("terminal_observations", None)
             if self.extras["bootstrap_time_outs"].any():
@@ -74,7 +86,7 @@ class PGMTTerrainEnv(InstinctRlEnv):
                 try:
                     terminal = self.observation_manager.compute(update_history=True)
                     self.extras["terminal_observations"] = {
-                        key: (
+                        key: valid_rows(
                             torch.cat([v.reshape(self.num_envs, -1) for v in value.values()], -1).clone()
                             if isinstance(value, dict)
                             else value.clone()

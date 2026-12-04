@@ -463,7 +463,7 @@ class TerrainMotion(CommandTerm):
         # 每个控制步先更新地形支撑高度，再采样接触事件及实际/参考加速度，供终止和奖励使用。
         self.terrain.sample_fault.zero_()
         try:
-            self.terrain.update()
+            self.terrain.update(isolate_stair_lanes=self.terrain.has_stair_lanes)
         except TerrainSupportMiss as exc:
             if not self.terrain.has_stair_lanes:
                 raise
@@ -482,6 +482,9 @@ class TerrainMotion(CommandTerm):
             self.env.scene["contact_forces"].reset(ids)
             self.contacts.reset(ids)
             self.terrain.update()
+            self.terrain.ray_missed[ids] = True
+            self.terrain.ray_miss_ids = self.terrain.ray_missed.nonzero(as_tuple=True)[0]
+        self.terrain.sample_fault.copy_(self.terrain.ray_missed)
         self._foothold_cache = None
         self.contacts.update()
 

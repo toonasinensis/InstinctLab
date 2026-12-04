@@ -35,9 +35,11 @@ def foothold_joint_reference(env, command_name, derivative=False):
 def elevation(env):
     robot = env.scene["robot"]
     hits = env.scene["height_scanner"].data.ray_hits_w.torch
-    if not torch.isfinite(hits).all():
+    missed = env.command_manager.get_term("motion").terrain.ray_missed
+    if not (torch.isfinite(hits).all(dim=(-2, -1)) | missed).all():
         raise FloatingPointError("PGMT elevation scan missed terrain")
-    return (hits[..., 2] - robot.data.root_pos_w.torch[:, None, 2]).clamp(-5, 5)
+    heights = (hits[..., 2] - robot.data.root_pos_w.torch[:, None, 2]).clamp(-5, 5)
+    return heights.masked_fill(missed[:, None], 0.0)
 
 
 def critic_state(env):
@@ -63,6 +65,7 @@ def bilinear_elevation(env):
         )
     robot = env.scene["robot"].data
     heights, valid = env.pgmt_heightfield.local(robot.root_pos_w.torch, yaw_angle(robot.root_quat_w.torch))
-    if not valid.all():
+    missed = env.command_manager.get_term("motion").terrain.ray_missed
+    if not (valid | missed).all():
         raise ValueError("Real heightscan left the terrain height field")
-    return heights
+    return heights.masked_fill(missed[:, None], 0.0)

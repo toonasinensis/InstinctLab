@@ -11,11 +11,15 @@ from pathlib import Path
 
 import mujoco
 
+from . import pgmt_visualization
+from .dashboard import Dashboard
+from .file_motion import FileMotionCatalog
+from .file_terrain import TerrainFiles, add_terrain_file_args
 from .pgmt_recording import VideoRecorder
 from .pgmt_runtime import REFERENCE_DISPLAYS, PGMTMuJoCo, validate_reset_seconds
 from .pgmt_scene import TERRAINS, SceneCatalog, ViewerWindow
 from .pgmt_terrain import build_scene
-from .pgmt_visualization import Dashboard, SceneOverlay, make_snapshot, reference_display_snapshot
+from .pgmt_visualization import SceneOverlay, make_snapshot, reference_display_snapshot
 from .policy import TerrainPolicy
 
 REPO = Path(__file__).resolve().parents[7]
@@ -28,10 +32,12 @@ def parser():
         "--motion", type=Path, default=REPO / "artifacts/pgmt_lafan_native_play/data/named/walk2_subject1.named.npz"
     )
     p.add_argument("--contacts", type=Path, default=REPO / "artifacts/pgmt_lafan_native_play/data/contacts")
-    p.add_argument("--terrain", choices=list(TERRAINS), default="box_test")
+    p.add_argument("--terrain", choices=list(TERRAINS), default="box_test" if "box_test" in TERRAINS else "flat")
+    add_terrain_file_args(p)
+    p.add_argument("--playback-dir", type=Path, help="T3_27 msic-flat adapter directory")
     p.add_argument("--level", type=int, choices=range(10), default=9)
     p.add_argument("--start-frame", type=int, default=1500)
-    p.add_argument("--start-xy", type=float, nargs=2, default=(0.0, 0.0))
+    p.add_argument("--start-xy", type=float, nargs=2)
     p.add_argument("--heading-deg", type=float, default=0.0)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--port", type=int, default=6020)
@@ -55,24 +61,49 @@ def main():
         raise ValueError("Speed must be positive and steps nonnegative")
     torch.set_num_threads(1)
     policy = TerrainPolicy(args.checkpoint)
-    model, _, info = build_scene(args.terrain, args.level, args.seed, policy.env_cfg["sim"]["dt"])
-    sim = PGMTMuJoCo(
-        model,
-        policy.env_cfg,
-        args.motion,
-        args.contacts,
-        info,
-        args.start_frame,
-        np.deg2rad(args.heading_deg),
-        args.start_xy,
-        absolute_heading=True,
-        surface_placement=True,
-        reset_seconds=args.reset_seconds,
+    files = TerrainFiles(args.terrain_file, args.terrain_dir)
+    catalog = (
+        FileMotionCatalog(args.motion.parent, args.contacts, args.seed, files)
+        if files.paths
+        else SceneCatalog(args.motion.parent, args.contacts, args.seed)
     )
-    catalog = SceneCatalog(args.motion.parent, args.contacts, args.seed)
+    if files.initial:
+        sim, _, _ = catalog.open_file(
+            files.initial,
+            policy.env_cfg,
+            args.motion,
+            args.start_frame,
+            args.start_xy,
+            args.heading_deg,
+            args.reset_seconds,
+        )
+        model = sim.model
+    else:
+        level = 0 if args.terrain == "flat" else args.level
+        model, _, info = build_scene(args.terrain, level, args.seed, policy.env_cfg["sim"]["dt"])
+        sim = PGMTMuJoCo(
+            model,
+            policy.env_cfg,
+            args.motion,
+            args.contacts,
+            info,
+            args.start_frame,
+            np.deg2rad(args.heading_deg),
+            args.start_xy or (0.0, 0.0),
+            absolute_heading=True,
+            surface_placement=True,
+            reset_seconds=args.reset_seconds,
+        )
     directory = args.recordings_dir or (REPO.with_name(REPO.name + "-local") / "recordings" / policy.path.parent.name)
     recorder = VideoRecorder(directory)
-    dashboard = Dashboard(args.port, catalog, recordings=recorder.directory)
+    assets = Path(pgmt_visualization.__file__).parent
+    dashboard = Dashboard(
+        args.port,
+        catalog,
+        recordings=recorder.directory,
+        assets=assets,
+        controls_file=Path(__file__).with_name("pgmt_controls.js"),
+    )
     print(f"[POLICY] Native PGMT checkpoint {policy.update}: {policy.path}", flush=True)
     print(f"[DASHBOARD] {dashboard.url} · click the map to choose a spawn point", flush=True)
     print("[VIEWER] Single robot; free camera; G reference, H scan, Space pause, R reset", flush=True)
@@ -161,6 +192,11 @@ def main():
                         )
                         print(f"[PLACEMENT] {scene_settings}", flush=True)
                     elif kind == "reset_time":
+                        if sim.terrain_info["kind"] in files:
+                            timer_status = dict(
+                                request_id=command["request_id"], status="error", message="文件地形仅手动复位"
+                            )
+                            continue
                         sim.reset_seconds = command["seconds"]
                         timer_status = dict(
                             request_id=command["request_id"],
@@ -197,10 +233,11 @@ def main():
                 elif command in ("reset", "real", "flat", "off", "shuffled"):
                     if command != "reset":
                         mode = command
-                    sim.reset()
+                    if command == "reset" or sim.terrain_info["kind"] not in files:
+                        sim.reset()
+                        metrics = sim.metrics()
+                        last_reset = None
                     needs_observation = True
-                    metrics = sim.metrics()
-                    last_reset = None
             if needs_observation:
                 obs = sim.observations()
                 result = policy.evaluate(obs, sim.flat_height, sim.action_scale, mode=mode)
@@ -214,6 +251,7 @@ def main():
                 last_reset=last_reset,
                 reference_display_status=reference_status,
                 reset_seconds=sim.reset_seconds,
+                automatic_reset=sim.terrain_info["kind"] not in files,
             )
             snapshot.update(reference_display_snapshot(sim, reference_display, show_ghost))
             if viewer:
@@ -234,7 +272,7 @@ def main():
                 metrics = sim.step(result["actions"])
                 step += 1
                 needs_observation = True
-                if metrics["failures"] or metrics["timeouts"]:
+                if sim.terrain_info["kind"] not in files and (metrics["failures"] or metrics["timeouts"]):
                     last_reset = dict(
                         step=step,
                         episode=sim.episodes,
