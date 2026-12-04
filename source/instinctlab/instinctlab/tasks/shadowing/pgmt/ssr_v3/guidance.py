@@ -2,6 +2,7 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from isaaclab.utils.math import matrix_from_quat, yaw_quat
 
@@ -119,6 +120,12 @@ class GuidanceV3(nn.Module):
         return self.footprint_deficiency(world_mean, sigma, yaw, self.cells, self.cfg["gaussian_radius_cells"])
 
     def footprint_deficiency(self, world_mean, sigma, yaw, cells, radius):
+        args = (world_mean, sigma, yaw, cells, radius)
+        if torch.is_grad_enabled():
+            return checkpoint(self._footprint_deficiency, *args, use_reentrant=False, preserve_rng_state=False)
+        return self._footprint_deficiency(*args)
+
+    def _footprint_deficiency(self, world_mean, sigma, yaw, cells, radius):
         """Terrain-only edge measure from the precomputed table, yaw linearly interpolated.
 
         Independent of foot pitch (heel strike on flat ground is fully supported). Only the

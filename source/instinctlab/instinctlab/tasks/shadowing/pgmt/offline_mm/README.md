@@ -36,3 +36,5 @@ python -m instinctlab.tasks.shadowing.pgmt.offline_mm.generate \
 `Instinct-PGMT-SuperMimic-T3_27-Newton-OfflineMM-TurnClearance-SSR-v0` 在相同 MM 数据、地形和净空目标上增加落脚支撑奖励。实现移植自 `feat/pgmt-ssr-stepping-stones` 的 `b0750e5`。预测器每 10 轮从最近 200 个仿真步提取摆腿到首次触地的标签。至少完成 20 次监督更新且留出环境的平均落点误差小于 0.12 m 时，启用权重 2.0 的惩罚。每次刷新重新判断门槛。
 
 摆腿时按预测的落点分布计算支撑，支撑时用实际或想象的脚掌位姿计算支撑。判据使用 2.5 cm 地形栅格和 T3_27 的脚掌碰撞几何。脚掌完全受支撑时惩罚为零，斜坡豁免。训练指标包括 `SSR/active`、`SSR/validation_distance_m`、`RealReward/ssr_foothold`、`ImaginedReward/ssr_foothold`。楼梯上触地时，`Foothold/stairs_safe75` 记录脚底支撑比例达到 75% 的次数占比。
+
+4096 环境的 RTX4090 配方按 8192 个想象时间步样本分块计算 SSR，反向传播时重算块内激活。actor 更新使用常规执行，critic 和世界模型沿用原配方的 CUDA Graph。

@@ -8,9 +8,17 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.utils.pgmt_logger import PGMTLo
 
 from ..heightfield import HeightField
 from ..offline_mm.runner import PacketRunner, PacketWorldModelEnv
+from ..supermimic.learners.pgmt_policy_learner import PGMTActorCriticPolicyLearner
 from ..supermimic.runners import pgmt_checkpoint
 from .guidance import GuidanceV3
 from .labels import first_contact_labels
+
+
+class SSRPolicyLearner(PGMTActorCriticPolicyLearner):
+    def _capture(self, fn, state):
+        if fn == self._update_from:
+            return fn
+        return super()._capture(fn, state)
 
 
 class SSRWorldModelEnv(PacketWorldModelEnv):
@@ -72,6 +80,7 @@ class SSRLogger(PGMTLogger):
 
 class SSRPacketRunner(PacketRunner):
     imagination_type = SSRWorldModelEnv
+    policy_learner_type = SSRPolicyLearner
 
     def _init_policy(self):
         super()._init_policy()
