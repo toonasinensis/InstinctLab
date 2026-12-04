@@ -7,11 +7,12 @@ launch a simulator.
 
 from __future__ import annotations
 
+import numpy as np
 import trimesh
 
 import pytest
 
-from instinctlab.utils.mesh import load_mesh_file
+from instinctlab.utils.mesh import limit_triangle_edge_length, load_mesh_file
 
 TRIANGLE_OBJ = """v 0 0 0
 v 1 0 0
@@ -95,3 +96,38 @@ def test_non_triangle_file_is_rejected(tmp_path):
 def test_non_mesh_file_is_rejected(tmp_path):
     with pytest.raises(TypeError, match="Expected a triangle mesh"):
         load_mesh_file(_write(tmp_path, "empty.obj", ""))
+
+
+def test_subdivision_preserves_large_triangle_surface_and_winding():
+    mesh = trimesh.Trimesh(
+        vertices=[(0, 0, 0), (0, 450, 0), (25, 450, 0)],
+        faces=[(0, 2, 1)],
+        process=False,
+        metadata={"heightfield": np.array([[0, 1], [2, 3]], dtype=np.int16)},
+    )
+    refined = limit_triangle_edge_length(mesh, 5.0)
+    assert refined.edges_unique_length.max() <= 5.0
+    assert np.allclose(refined.bounds, mesh.bounds)
+    assert np.isclose(refined.area, mesh.area, rtol=1e-12)
+    assert np.allclose(refined.face_normals, mesh.face_normals[0])
+    assert np.array_equal(refined.metadata["heightfield"], mesh.metadata["heightfield"])
+    assert len(mesh.faces) == 1  # The caller's original mesh is not modified.
+
+
+def test_subdivision_retains_vertical_walls():
+    mesh = trimesh.creation.box(extents=(8.0, 6.0, 0.2))
+    refined = limit_triangle_edge_length(mesh, 2.0)
+    assert np.allclose(refined.bounds, mesh.bounds)
+    assert np.isclose(refined.area, mesh.area, rtol=1e-12)
+    assert np.all(np.isclose(np.abs(refined.face_normals).sum(axis=1), 1.0))
+
+
+def test_subdivision_keeps_an_already_small_mesh():
+    mesh = trimesh.creation.box()
+    assert limit_triangle_edge_length(mesh, 2.0) is mesh
+
+
+@pytest.mark.parametrize("max_edge", [0.0, -1.0, float("inf"), float("nan")])
+def test_subdivision_rejects_invalid_edge_limits(max_edge):
+    with pytest.raises(ValueError, match="positive and finite"):
+        limit_triangle_edge_length(trimesh.creation.box(), max_edge)

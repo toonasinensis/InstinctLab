@@ -57,6 +57,30 @@ def level_rough(difficulty, cfg):
     return hf_terrains.random_uniform_terrain(difficulty, local_cfg)
 
 
+def with_stepping_stones(generator, proportion: float = 0.1):
+    """Copy a terrain recipe, reserving a share for TGI stones without changing the caller's recipe.
+
+    Put stones first so the native column assignment gives exactly the requested
+    share when ``proportion * num_cols`` is integral. Other columns remain subject
+    to the native generator's discrete allocation.
+    """
+    from instinctlab.terrains.trimesh.stepping_stones import MeshSteppingStonesTerrainCfg
+
+    if not 0 < proportion < 1:
+        raise ValueError("Stepping-stone proportion must be between zero and one")
+    cfg = generator.copy()
+    if "stepping_stones" in cfg.sub_terrains:
+        raise ValueError("Recipe already contains stepping stones")
+    total = sum(terrain.proportion for terrain in cfg.sub_terrains.values())
+    for terrain in cfg.sub_terrains.values():
+        terrain.proportion *= (1 - proportion) / total
+    cfg.sub_terrains = {
+        "stepping_stones": MeshSteppingStonesTerrainCfg(proportion=proportion),
+        **cfg.sub_terrains,
+    }
+    return cfg
+
+
 def make_pgmt_terrain_cfg(seed: int = 42):
     """100 tiles: 10 levels x 10 columns, each of five families has 20%."""
     return terrain_gen.TerrainGeneratorCfg(

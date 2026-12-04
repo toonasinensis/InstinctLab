@@ -17,6 +17,13 @@ class TerrainImporterCfg(TerrainImporterCfgBase):
     virtual_obstacles: dict[str, VirtualObstacleCfg] = {}
     """The virtual obstacles to use for the terrain importer."""
 
+    collision_mesh_max_edge: float | None = None
+    """Maximum triangle edge length in metres, or None to retain the generated mesh.
+
+    Subdivision preserves the surface and runs once after virtual-obstacle
+    generation, before importing collision geometry into the simulator.
+    """
+
     terrain_type: Literal["generator", "plane", "usd", "hacked_generator"] = "generator"
     """The type of terrain to generate. Defaults to "generator".
 

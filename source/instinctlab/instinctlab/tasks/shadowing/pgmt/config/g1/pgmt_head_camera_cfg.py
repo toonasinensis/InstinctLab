@@ -38,7 +38,7 @@ class G1CameraReference:
     optical_convention: str = "opengl"
 
 
-def head_camera_mount(asset_path):
+def head_camera_mount(asset_path):  #TODO： ISAACLAB没有专用的配置吗
     """Preserve the official head-relative camera pose on the local G1 asset."""
     reference = G1CameraReference()
     joint = ET.parse(asset_path).getroot().find("joint[@name='head_joint']")

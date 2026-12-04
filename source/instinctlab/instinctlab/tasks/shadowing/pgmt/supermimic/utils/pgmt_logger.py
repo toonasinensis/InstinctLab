@@ -99,7 +99,7 @@ class PGMTLogger(Logger):
             -1
         ) > command.cfg.off_platform_half_width
         result["Terrain/off_platform_fraction"] = float(away.float().mean())
-        for family in {name.split("_")[0] for name in command.terrain.column_names}:
+        for family in {name.removesuffix("_up").removesuffix("_down") for name in command.terrain.column_names}:
             columns = [i for i, name in enumerate(command.terrain.column_names) if name.startswith(family)]
             selected = torch.stack([self.native.scene.terrain.terrain_types == i for i in columns]).any(0)
             if selected.any():

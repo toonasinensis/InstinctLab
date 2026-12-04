@@ -127,7 +127,10 @@ class ContactEvaluation:
         nonfoot = torch.stack([force[:, ids].norm(dim=-1).amax(-1) for ids in self.groups.values()], -1)
         reference = c.reference_contacts[:, c.foot_ids]
         reference_valid = c.reference_contact_valid[:, c.foot_ids]
-        # T,N,15 float32; reference/valid/active are exact 0/1 in this trace.
+        off_platform = (c.robot_anchor_pos_w[:, :2] - self.env.scene.env_origins[:, :2]).abs().amax(
+            -1
+        ) > c.cfg.off_platform_half_width
+        # T,N,16 float32; reference/valid/active/off-platform are exact 0/1.
         values = torch.cat(
             (
                 magnitude,
@@ -137,6 +140,7 @@ class ContactEvaluation:
                 reference.float(),
                 reference_valid.float(),
                 (~self.finished)[:, None].float(),
+                off_platform[:, None].float(),
             ),
             -1,
         )
@@ -172,12 +176,18 @@ class ContactEvaluation:
                 "left_reference_valid",
                 "right_reference_valid",
                 "active",
+                "off_platform",
             ],
             initial_contacts="Landing requires at least 40ms observed flight before contact",
             landing_window_s=self.cfg.landing_window_s,
             minimum_flight_s=self.cfg.minimum_flight_s,
             landing_censoring="Terminal-truncated event peaks retained and explicitly counted",
             overhang="5x3 rotated foot collision AABB sole grid; true terrain rays; subtract 9mm terrain margin",
+            edge_support_frame="A terrain-loaded foot frame with at least one valid sole ray overhanging by >10cm",
+            edge_denominator=(
+                "Finite overhang-query frames among hysteresis terrain contacts; both feet counted separately"
+            ),
+            off_platform_half_width_m=self.command.cfg.off_platform_half_width,
         )
         assert trace.shape[-1] == len(metadata["fields"])
         np.savez_compressed(
@@ -202,6 +212,7 @@ def analyze_contacts(trace, cases, body_weight, dt, cfg=ContactEvaluationCfg()):
         trace[..., 12:14].astype(bool),
         trace[..., 14].astype(bool),
     )
+    off_platform = trace[..., 15].astype(bool) if trace.shape[-1] > 15 else None
     contact = hysteresis(force, active, cfg.force_on_n, cfg.force_off_n)
     starts = np.zeros_like(contact)
     flight = np.zeros(contact.shape[1:], dtype=np.int32)
@@ -211,6 +222,7 @@ def analyze_contacts(trace, cases, body_weight, dt, cfg=ContactEvaluationCfg()):
         flight = np.where(contact[t], 0, flight + 1)
         flight[~active[t]] = 0
     events, per_episode_peaks = [], [[] for _ in cases]
+    per_episode_edges = [[] for _ in cases]
     window = int(round(cfg.landing_window_s / dt))
     for i in range(len(cases)):
         episode_end = int(active[:, i].sum())
@@ -230,9 +242,13 @@ def analyze_contacts(trace, cases, body_weight, dt, cfg=ContactEvaluationCfg()):
                     peak_body_weight=peak,
                     observed_window_s=(end - int(t)) * dt,
                     right_censored=censored,
+                    overhang_fraction=float(overhang[t, i, foot]) if np.isfinite(overhang[t, i, foot]) else None,
+                    edge_contact=bool(overhang[t, i, foot] > 0) if np.isfinite(overhang[t, i, foot]) else None,
                 )
                 events.append(event)
                 per_episode_peaks[i].append(peak)
+                if event["edge_contact"] is not None:
+                    per_episode_edges[i].append(100 * float(event["edge_contact"]))
     rows = []
     for i, case in enumerate(cases):
         mask = contact[:, i]
@@ -245,12 +261,24 @@ def analyze_contacts(trace, cases, body_weight, dt, cfg=ContactEvaluationCfg()):
             reference_swing_foot_seconds=float((v & ~ref).sum() * dt),
         )
         over = overhang[:, i][mask]
+        finite_over = over[np.isfinite(over)]
+        away = off_platform[:, i] if off_platform is not None else None
+        away_over = overhang[:, i][mask & away[:, None]] if away is not None else np.empty(0)
+        away_finite = away_over[np.isfinite(away_over)]
         row = dict(
             **case,
             **counts,
             slip_mean_cm_s=mean_valid(speed[:, i][mask] * 100),
             slip_p95_cm_s=percentile(speed[:, i][mask] * 100, 95),
             overhang_percent=mean_valid(over * 100),
+            edge_support_frame_percent=mean_valid((finite_over > 0).astype(float) * 100),
+            valid_support_foot_frames=int(len(finite_over)),
+            edge_support_foot_frames=int((finite_over > 0).sum()),
+            edge_landing_percent=mean_valid(per_episode_edges[i]),
+            off_platform_edge_support_frame_percent=mean_valid((away_finite > 0).astype(float) * 100),
+            off_platform_overhang_percent=mean_valid(away_finite * 100),
+            off_platform_support_foot_seconds=(float((mask & away[:, None]).sum() * dt) if away is not None else None),
+            off_platform_time_percent=100 * float(away[active[:, i]].mean()) if away is not None else None,
             overhang_query_valid_percent=100 * float(np.isfinite(over).mean()) if len(over) else None,
             landing_peak_bw_mean=mean_valid(per_episode_peaks[i]),
             nonfoot_episode_percent=100 * float((nonfoot[:, i, 0][active[:, i]] > cfg.nonfoot_force_n).any()),
@@ -295,6 +323,9 @@ def analyze_contacts(trace, cases, body_weight, dt, cfg=ContactEvaluationCfg()):
             support_foot_seconds=float(mask.sum() * dt),
             pooled_slip_cm_s=mean_valid(speed[mask] * 100),
             pooled_overhang_percent=mean_valid(overhang[mask] * 100),
+            pooled_edge_support_frame_percent=mean_valid(
+                (overhang[mask][np.isfinite(overhang[mask])] > 0).astype(float) * 100
+            ),
         )
     return dict(
         macro=macro,

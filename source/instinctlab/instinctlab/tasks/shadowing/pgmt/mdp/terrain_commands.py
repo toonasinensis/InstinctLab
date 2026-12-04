@@ -8,10 +8,10 @@ from isaaclab.managers import CommandTerm, CommandTermCfg
 from isaaclab.utils import configclass
 from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_from_euler_xyz, quat_inv, quat_mul, yaw_quat
 
-from .platform_spawn import platform_half_extents, sample_platform_offsets
+from .platform_spawn import platform_half_extents, sample_off_platform_offsets, sample_platform_offsets
 from .terrain_contacts import TerrainContacts
 from .terrain_context import TerrainContext
-from .terrain_math import corrected_planar_velocity
+from .terrain_math import FAMILIES, corrected_planar_velocity
 
 
 def set_newton_terrain_margin(env, env_ids, margin: float):
@@ -41,6 +41,10 @@ class TerrainMotion(CommandTerm):
             raise ValueError("Motion uniform fraction must be in [0,1] and failure decay in [0,1)")
         if cfg.curriculum_off_platform_steps < 0:
             raise ValueError("curriculum_off_platform_steps must be nonnegative")
+        if not 0 <= cfg.off_platform_spawn_probability <= 1:
+            raise ValueError("off_platform_spawn_probability must be in [0,1]")
+        if cfg.off_platform_spawn_probability and not (cfg.randomize_platform_spawn and cfg.spawn_root_only):
+            raise ValueError("Mixed off-platform spawning requires randomized root-only spawning")
         self.env = env
         self.robot = env.scene["robot"]
         self.reference = env.scene["motion_reference"]
@@ -68,10 +72,15 @@ class TerrainMotion(CommandTerm):
         self.motion_ids = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         # 类别ID保持稳定，动作轴按实际选中的manifest子集建立。
         self.num_motions = len(self.motion._all_motion_files)
-        self.stratum_failure = torch.zeros(5, 10, self.num_motions, device=self.device)
-        self.stratum_visits = torch.zeros_like(self.stratum_failure)
         self._load_contacts()
         self.terrain = TerrainContext(self)
+        family_count = (
+            max(len(FAMILIES), 1 + int(self.terrain.column_families.max()))
+            if self.terrain.column_names
+            else len(FAMILIES)
+        )
+        self.stratum_failure = torch.zeros(family_count, 10, self.num_motions, device=self.device)
+        self.stratum_visits = torch.zeros_like(self.stratum_failure)
         self.contacts = TerrainContacts(self)
         if cfg.randomize_platform_spawn:
             if env.scene.terrain.cfg.terrain_type != "generator" or cfg.spawn_platform_margin <= 0:
@@ -93,7 +102,7 @@ class TerrainMotion(CommandTerm):
             motion_failure_decay=cfg.motion_failure_decay,
             curriculum_off_platform_steps=cfg.curriculum_off_platform_steps,
             enable_terrain_curriculum=cfg.enable_terrain_curriculum,
-            terrain_curriculum_version="max_level_resample_v1",
+            terrain_curriculum_version="max_level_resample_motion_end_v2",
         )
         self.sampling_contract["platform_spawn"] = dict(
             enabled=cfg.randomize_platform_spawn,
@@ -108,6 +117,17 @@ class TerrainMotion(CommandTerm):
         if cfg.spawn_root_only or cfg.off_platform_half_width != 1.1:
             self.sampling_contract["platform_spawn"]["root_only"] = cfg.spawn_root_only
             self.sampling_contract["off_platform_half_width"] = cfg.off_platform_half_width
+        if cfg.off_platform_spawn_probability:
+            safe_half_width = min(env.scene.terrain.cfg.terrain_generator.size) / 2 - cfg.spawn_platform_margin
+            if not 0 < cfg.off_platform_spawn_half_width < safe_half_width:
+                raise ValueError("Off-platform spawn range must stay inside the terrain patch")
+            self.sampling_contract["platform_spawn"]["off_platform"] = dict(
+                probability=cfg.off_platform_spawn_probability,
+                outer_half_width=cfg.off_platform_spawn_half_width,
+                exclusion_margin=cfg.spawn_platform_margin,
+            )
+            self.metrics["spawn_off_platform"] = torch.zeros(self.num_envs, device=self.device)
+            self.spawn_off_platform = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         print(f"[PGMT] Sampling contract: {self.sampling_contract}")
         for name in ("error_body_pos", "error_joint_pos", "terrain_level", "terrain_gate"):
             self.metrics[name] = torch.zeros(self.num_envs, device=self.device)
@@ -156,6 +176,8 @@ class TerrainMotion(CommandTerm):
         pass  # 由 advance() 在终止判断和奖励计算前统一更新，不在这里隐式重置动作。
 
     def _update_metrics(self):
+        if self.cfg.off_platform_spawn_probability:
+            self.metrics["spawn_off_platform"][:] = self.spawn_off_platform
         self.metrics["error_body_pos"][:] = (self.body_pos_relative_w - self.robot_body_pos_w).norm(dim=-1).mean(-1)
         self.metrics["error_joint_pos"][:] = (self.joint_pos - self.robot_joint_pos).abs().mean(-1)
         self.metrics["terrain_level"][:] = self.terrain.level
@@ -306,9 +328,13 @@ class TerrainMotion(CommandTerm):
             decay = self.cfg.motion_failure_decay
             self.stratum_failure.mul_(decay).add_(counts.reshape_as(self.stratum_failure), alpha=1 - decay)
             if self.cfg.enable_terrain_curriculum and t.cfg.terrain_type == "generator":
-                # 无失败且未越界地跑满时长才算成功；非平地还需累计超过 50 步离开中心平台。
+                # 跑满时长或参考动作正常结束，且无失败、未越界才算成功；非平地仍需离开中心平台。
                 # 成功升一级、失败降一级；通过最高等级后随机分配等级，并同步出生原点。
-                success = self.env.termination_manager.get_term("time_out")[old] & ~failed & ~self.terrain.outside[old]
+                completed = (
+                    self.env.termination_manager.get_term("time_out")[old]
+                    | self.env.termination_manager.get_term("motion_end")[old]
+                )
+                success = completed & ~failed & ~self.terrain.outside[old]
                 success &= (self.terrain.off_platform_steps[old] > self.cfg.curriculum_off_platform_steps) | (
                     family == 0
                 )
@@ -354,6 +380,15 @@ class TerrainMotion(CommandTerm):
                 self.spawn_half_extents[t.terrain_types[ids]],
                 self.cfg.spawn_platform_margin,
             )
+            if self.cfg.off_platform_spawn_probability:
+                outside = torch.rand(len(ids), device=self.device) < self.cfg.off_platform_spawn_probability
+                extents = self.spawn_half_extents[t.terrain_types[ids[outside]]].clamp_min(
+                    self.cfg.off_platform_half_width
+                )
+                delta[outside] = sample_off_platform_offsets(
+                    extents, self.cfg.off_platform_spawn_half_width, self.cfg.spawn_platform_margin
+                )
+                self.spawn_off_platform[ids] = outside
             self.spawn_offsets[ids] = delta
             self.offset[ids, :2] += delta
             body_xy = self.body_pos_w[ids, :, :2]
@@ -414,6 +449,8 @@ class TerrainMotionCfg(CommandTermCfg):
     off_platform_half_width: float = 1.1
     spawn_platform_margin: float = 0.2
     spawn_center_region_width: float = 2.0
+    off_platform_spawn_probability: float = 0.0
+    off_platform_spawn_half_width: float = 3.0
     curriculum_off_platform_steps: int = 50
     motion_uniform_fraction: float = 0.2
     motion_failure_decay: float = 0.99

@@ -9,6 +9,8 @@ from isaaclab.terrains import SubTerrainBaseCfg, TerrainGenerator
 from isaaclab.terrains import TerrainImporter as TerrainImporterBase
 from isaaclab.utils.timer import Timer
 
+from instinctlab.utils.mesh import limit_triangle_edge_length
+
 if TYPE_CHECKING:
     from .terrain_importer_cfg import TerrainImporterCfg
     from .virtual_obstacle import VirtualObstacleBase
@@ -66,6 +68,15 @@ class TerrainImporter(TerrainImporterBase):
         for name, virtual_obstacle in self._virtual_obstacles.items():
             with Timer(f"Generate virtual obstacle {name}"):
                 virtual_obstacle.generate(mesh, device=self.device)
+
+        if self.cfg.collision_mesh_max_edge is not None:
+            before = len(mesh.faces)
+            with Timer("Subdivide terrain collision triangles"):
+                mesh = limit_triangle_edge_length(mesh, self.cfg.collision_mesh_max_edge)
+            print(
+                f"[INFO]: Terrain collision mesh: {before} -> {len(mesh.faces)} triangles; "
+                f"maximum edge {self.cfg.collision_mesh_max_edge} m."
+            )
 
         super().import_mesh(name, mesh)
 

@@ -13,7 +13,6 @@ from instinctlab.tasks.shadowing.pgmt.tensor_math import quat_apply, quat_apply_
 
 from ..layouts import TensorLayout
 from ..pgmt_sim_context import ordinary
-from .pgmt_terrain import TERRAIN_FAMILIES
 
 
 class PGMTMDP:
@@ -34,7 +33,7 @@ class PGMTMDP:
         self.reference_joint_width = self.layout.joints * reference_frames
         self.proprio_size = sum(self.proprio_widths.values()) * history_length
         self.max_level = c.env.scene.terrain.cfg.terrain_generator.num_rows - 1
-        self.family_count = len(TERRAIN_FAMILIES)
+        self.family_count = c.stratum_failure.shape[0]
         self.bank = c.motion._all_motion_sequences
         self.heightfield = rewards.heightfield
         self.default_q = c.robot.data.default_joint_pos.torch.clone()

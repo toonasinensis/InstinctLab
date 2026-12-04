@@ -79,7 +79,7 @@ class RobotKinematics:
             root_offset = (rotations[0] @ root_com[..., None]).squeeze(-1)
             linear = [state[:, 7:10] - cross(state[:, 10:13], root_offset, dim=-1)]
             angular = [state[:, 10:13]]
-        q, qd = state[:, 13:42], state[:, 42:71]
+        q, qd = state[:, 13:].chunk(2, dim=-1)
         for index in range(1, len(self.names)):
             parent, joint = self.parents[index], self.joint_ids[index]
             offset = (rotations[parent] @ self.offset[index, :, None]).squeeze(-1)

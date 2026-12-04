@@ -209,7 +209,12 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             bodies,
             torch.stack(self.logits, 1).flatten(0, 1) if self.logits else None,
         )
-        return dict(features=features, rewards=reward, survival=survival, valid=self.valid, reward_means=means)
+        result = dict(features=features, rewards=reward, survival=survival, valid=self.valid, reward_means=means)
+        return self.augment_trajectory(result, all_states, bodies)
+
+    def augment_trajectory(self, result, states, bodies):
+        """Extend rewards outside the compiled evaluator, reusing differentiable trajectory FK."""
+        return result
 
     def evaluate_rewards(
         self,
