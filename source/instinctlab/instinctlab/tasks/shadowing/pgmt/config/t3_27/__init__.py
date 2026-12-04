@@ -9,6 +9,8 @@ for variant, env_cfg in (
     ("-FlatTransition", "T3_27PGMTFlatTransitionEnvCfg"),
     ("-FlatTransitionBoxes", "T3_27PGMTFlatTransitionBoxesEnvCfg"),
     ("-FlatTransitionStairLane", "T3_27PGMTFlatTransitionStairLaneEnvCfg"),
+    ("-OfflineMM", "T3_27PGMTPacketEnvCfg"),
+    ("-OfflineMM-TurnClearance", "T3_27PGMTTurnClearanceEnvCfg"),
     ("-StairTopStanding", "T3_27PGMTStairTopStandingEnvCfg"),
 ):
     for suffix in ("", "-Play"):
@@ -18,6 +20,10 @@ for variant, env_cfg in (
             disable_env_checker=True,
             kwargs={
                 "env_cfg_entry_point": backend_entry_point(f"{task_cfg}:{env_cfg}", "newton"),
-                "instinct_rl_cfg_entry_point": f"{task_cfg}:T3_27PGMTSuperMimicCfg",
+                "instinct_rl_cfg_entry_point": (
+                    f"{task_cfg}:T3_27PGMTPacketRunnerCfg"
+                    if variant in ("-OfflineMM", "-OfflineMM-TurnClearance")
+                    else f"{task_cfg}:T3_27PGMTSuperMimicCfg"
+                ),
             },
         )

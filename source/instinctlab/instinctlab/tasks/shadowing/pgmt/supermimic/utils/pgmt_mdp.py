@@ -194,6 +194,12 @@ class PGMTMDP:
             family=start["family"],
             phase=frames[:, 0].float() / lengths[:, 0],
         )
+        if "auxiliary/turn_swing_clearance" in self.rewards.terms:
+            values["turn_swing_target"] = self.command.turn_swing_target(motion, frames[:, 0], start["family"])
+        if hasattr(self.command, "stable_reference"):
+            values["stable_reference"] = self.command.stable_reference(motion, frames[:, 0])
+        if self.command.use_flat_tracking_std:
+            values["flat_or_standing"] = self.command.flat_or_standing(start["family"], motion, frames[:, 0])
         if "stair_lane_enabled" in start:
             values.update({key: start[key] for key in STAIR_LANE_FIELDS})
             if "standing_top_bounds" in start:

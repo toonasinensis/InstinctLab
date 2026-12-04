@@ -122,8 +122,24 @@ class TerrainMotion(CommandTerm):
         if not 0 <= cfg.standing_bottom_fraction <= 1 or (cfg.standing_bottom_fraction and not probability):
             raise ValueError("Bottom landing fraction requires standing and must be in [0,1]")
         self.walking_clip_count = getattr(self.motion, "walking_clip_count", self.num_motions)
+        self.lane_standing_start = getattr(self.motion, "lane_standing_start", self.walking_clip_count)
+        if not 0 <= cfg.flat_standing_probability <= 1:
+            raise ValueError("Flat standing probability must be in [0,1]")
+        if bool(cfg.flat_standing_probability) != (self.walking_clip_count < self.lane_standing_start):
+            raise ValueError("Configure both flat standing probability and a flat standing motion source")
+        scale = cfg.flat_standing_tracking_std_scale
+        if not 0 < scale < float("inf"):
+            raise ValueError("Flat or standing tracking std scale must be finite and positive")
+        self.use_flat_tracking_std = cfg.align_lower_std_on_flat_or_standing or scale != 1.0
+        if scale != 1.0:
+            self.sampling_contract["flat_standing_tracking_std_scale"] = scale
+        if cfg.align_lower_std_on_flat_or_standing:
+            self.sampling_contract["align_lower_std_on_flat_or_standing"] = True
+        if cfg.flat_standing_probability:
+            self.sampling_contract["flat_standing_probability"] = cfg.flat_standing_probability
+            self.metrics["flat_standing"] = torch.zeros(self.num_envs, device=self.device)
         if probability:
-            if not self.terrain.has_stair_lanes or self.walking_clip_count == self.num_motions:
+            if not self.terrain.has_stair_lanes or self.lane_standing_start == self.num_motions:
                 raise ValueError("Stair-top standing requires lanes and static reference clips")
             self.standing_top_bounds = torch.zeros(self.num_envs, 2, device=self.device)
             self.sampling_contract["stair_top_standing"] = dict(probability=probability, frames=511)
@@ -184,6 +200,12 @@ class TerrainMotion(CommandTerm):
             dtype=torch.long,
         )
         self.sampling_contract["terrain_motion_routing"] = dict(near_flat_max_levels=dict(limits))
+
+    def tracking_std(self, mask, std, aligned_std):
+        return torch.where(mask, aligned_std * self.cfg.flat_standing_tracking_std_scale, std)
+
+    def flat_or_standing(self, family, motion, frame=None):
+        return (family == TERRAIN_FAMILIES["flat"]) | (motion >= self.walking_clip_count)
 
     def _sample_motion_distribution(self, failure):
         weights = 1 + failure
@@ -288,8 +310,12 @@ class TerrainMotion(CommandTerm):
         pass  # 由 advance() 在终止判断和奖励计算前统一更新，不在这里隐式重置动作。
 
     def _update_metrics(self):
+        if self.cfg.flat_standing_probability:
+            self.metrics["flat_standing"].copy_(
+                (self.motion_ids >= self.walking_clip_count) & (self.motion_ids < self.lane_standing_start)
+            )
         if self.cfg.stair_top_standing_probability:
-            standing = self.motion_ids >= self.walking_clip_count
+            standing = self.motion_ids >= self.lane_standing_start
             if self.cfg.standing_bottom_fraction:
                 self.metrics["stair_bottom_standing"].copy_(self.standing_bottom)
                 standing = standing & ~self.standing_bottom
@@ -493,6 +519,14 @@ class TerrainMotion(CommandTerm):
         self.stair_counts += (self.stair_columns[:, terrain.terrain_types[ids], None] & outcomes).sum(dim=1)
         terrain.update_env_origins(ids, success, failed)
 
+    def assign_reset_terrain(self, ids, t):
+        if self.cfg.randomize_terrain_on_reset:
+            # Sample every terrain column and difficulty independently on each reset.
+            # Account for the previous episode above before changing its assignment.
+            t.terrain_types[ids] = torch.randint(t.terrain_origins.shape[1], (len(ids),), device=self.device)
+            t.terrain_levels[ids] = torch.randint(t.terrain_origins.shape[0], (len(ids),), device=self.device)
+            t.env_origins[ids] = t.terrain_origins[t.terrain_levels[ids], t.terrain_types[ids]]
+
     def reset_placement(self, ids):
         """结算上一轮、采样参考片段，并将机器人放置到所分配地形块的出生位置。"""
         if isinstance(ids, slice):
@@ -510,30 +544,34 @@ class TerrainMotion(CommandTerm):
             decay = self.cfg.motion_failure_decay
             self.stratum_failure.mul_(decay).add_(counts.reshape_as(self.stratum_failure), alpha=1 - decay)
             if self.cfg.enable_terrain_curriculum and t.cfg.terrain_type == "generator":
-                if self.cfg.stair_top_standing_probability:
+                if self.cfg.stair_top_standing_probability or self.cfg.flat_standing_probability:
                     walking = self.motion_ids[old] < self.walking_clip_count
                     old, family, failed = old[walking], family[walking], failed[walking]
                 if len(old):
                     self._update_terrain_curriculum(old, t, family, failed)
-        if self.cfg.randomize_terrain_on_reset:
-            # Sample every terrain column and difficulty independently on each reset.
-            # Account for the previous episode above before changing its assignment.
-            t.terrain_types[ids] = torch.randint(t.terrain_origins.shape[1], (len(ids),), device=self.device)
-            t.terrain_levels[ids] = torch.randint(t.terrain_origins.shape[0], (len(ids),), device=self.device)
-            t.env_origins[ids] = t.terrain_origins[t.terrain_levels[ids], t.terrain_types[ids]]
+        self.assign_reset_terrain(ids, t)
         if t.cfg.terrain_type == "generator":
             columns = t.terrain_types[ids]
             family, level = self.terrain.column_families[columns], t.terrain_levels[ids]
         else:
             columns = None
             family = level = torch.zeros_like(ids)
-        selected = self._sample_terrain_motions(family, level, columns)
+        selected = ids.long() if self.motion.generative else self._sample_terrain_motions(family, level, columns)
+        flat_standing = None
+        if self.cfg.flat_standing_probability:
+            flat_standing = (family == TERRAIN_FAMILIES["flat"]) & (
+                torch.rand(len(ids), device=self.device) < self.cfg.flat_standing_probability
+            )
+            flat_ids = torch.randint(
+                self.walking_clip_count, self.lane_standing_start, selected.shape, device=self.device
+            )
+            selected = torch.where(flat_standing, flat_ids, selected)
         standing = None
         if self.cfg.stair_top_standing_probability:
             standing = self.terrain.stair_lane_columns[columns] & (
                 torch.rand(len(ids), device=self.device) < self.cfg.stair_top_standing_probability
             )
-            static_ids = torch.randint(self.walking_clip_count, self.num_motions, selected.shape, device=self.device)
+            static_ids = torch.randint(self.lane_standing_start, self.num_motions, selected.shape, device=self.device)
             selected = torch.where(standing, static_ids, selected)
         self.motion._assigned_env_motion_selection[ids] = selected
         # 均匀采样源动作起始帧，预留完整的 11 帧未来窗口；50 Hz 帧索引换算为秒。
@@ -542,6 +580,8 @@ class TerrainMotion(CommandTerm):
             in_lane = self.terrain.stair_lane_columns[columns]
             lane_frames = round((self.env.max_episode_length_s + 0.2) * 50)
             available = torch.where(in_lane, (self.label_lengths[selected] - lane_frames).clamp_min(0), available)
+        if flat_standing is not None:
+            available = available.masked_fill(flat_standing, 0)
         self.motion._motion_buffer_start_time_s[ids] = (
             torch.rand(len(ids), device=self.device) * available
         ).long() / 50
@@ -664,6 +704,9 @@ class TerrainMotionCfg(CommandTermCfg):
     tolerance_joint_rad: float = 0.25
     support_filter_seconds: float = 0.10  # 支撑高度的一阶平滑时间常数，单位为秒。
     foothold_adaptation: bool = False
+    align_lower_std_on_flat_or_standing: bool = False
+    flat_standing_tracking_std_scale: float = 1.0
+    flat_standing_probability: float = 0.0
     stair_top_standing_probability: float = 0.0
     standing_bottom_fraction: float = 0.0
 

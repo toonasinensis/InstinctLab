@@ -8,7 +8,6 @@ an actual environment reward.
 import torch
 from tensordict import TensorDict
 
-from ..actor_height_scan import actor_scan_pose
 from ..learners.pgmt_learner_utils import compile_function
 from ..utils.pgmt_mdp import STAIR_LANE_FIELDS
 from .motion_tracking_env import MotionTrackingEnv
@@ -42,13 +41,17 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             names += ("standing_top_bounds",)
         return {key: data[key][:, 0] for key in names} | {"env_id": data["env_id"]}
 
-    def prepare(self, data, generator):
+    def reference_contexts(self, data):
         batch = len(data["env_id"])
         start = self.start(data)
         footholds = self.mdp.foothold_window(start, self.horizon + self.mdp.reference_frames)
-        contexts = [
+        return [
             TensorDict(self.mdp.context(start, step, footholds), batch_size=[batch]) for step in range(self.horizon + 1)
         ]
+
+    def prepare(self, data, generator):
+        batch = len(data["env_id"])
+        contexts = self.reference_contexts(data)
         observation = [self.mdp.draw_noise(batch, self.mdp.observation_widths, generator)]
         proprio = []
         for _ in range(self.horizon):
@@ -199,7 +202,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
     def get_observations(self):
         actor = self.observation
         if self.actor_height_scan is not None:
-            actor = self.actor_height_scan.observation(actor, self._actor_scan, self._actor_scan_zero_mask)
+            keep_cells = self.actor_elevation_map.keep_cells if self.actor_elevation_map is not None else None
+            actor = self.actor_height_scan.observation(actor, self._actor_scan, self._actor_scan_zero_mask, keep_cells)
         return TensorDict(dict(actor=actor, critic=self.feature_rows[-1]), batch_size=[len(self.ids)])
 
     def _advance_history(self):
@@ -215,8 +219,9 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             accept = True
             if self.actor_elevation_map is not None:
                 seed = self._actor_elevation_seeds[self._rollout_step - 1]
-                pose = actor_scan_pose(self.state, self.mdp.state_layout)
-                pose = torch.cat((pose, seed[:, None]), dim=-1)
+                pose = self.actor_elevation_map.capture_pose(
+                    self.state, seed, self.data["motion"][:, 0], self.data["family"][:, 0]
+                )
                 fresh, _ = self._sample_actor_scan(pose, self._actor_elevation_offset)
                 accept = self.actor_elevation_map.accept(seed)
             fresh = sampler.add_noise(fresh, noise)
@@ -287,6 +292,12 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             "level",
             "family",
         )
+        if "turn_swing_target" in self.contexts[0]:
+            reward_keys += ("turn_swing_target",)
+        if "stable_reference" in self.contexts[0]:
+            reward_keys += ("stable_reference",)
+        if "flat_or_standing" in self.contexts[0]:
+            reward_keys += ("flat_or_standing",)
         if "stair_lane_enabled" in self.contexts[0]:
             reward_keys += STAIR_LANE_FIELDS
         if "standing_top_bounds" in self.contexts[0]:
@@ -410,7 +421,12 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             )
             rows = self.replay_buffer.rows(ages)
             frame, motion = (self.replay_buffer.data[key][rows, ids] for key in ("frame", "motion"))
-            valid = frame + horizon + self.mdp.reference_frames < command.label_lengths[motion]
+            if command.motion.generative or getattr(self, "replay_references", False):
+                offsets = torch.arange(cfg.horizon - 1, device=self.device)
+                interior = self.replay_buffer.rows(ages[:, None] + offsets)
+                valid = ~self.replay_buffer.data["done"][interior, ids[:, None]].any(-1)
+            else:
+                valid = frame + horizon + self.mdp.reference_frames < command.label_lengths[motion]
             if "terrain_sample_fault" in self.replay_buffer.data:
                 valid &= ~self.replay_buffer.data["terrain_sample_fault"][rows, ids]
             selected = valid.nonzero().flatten()[: cfg.batch_size - total]

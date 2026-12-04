@@ -216,7 +216,7 @@ class AnalyticRewards:
     def context(self):
         """Exogenous reference at reward time, before resets; no future simulated state."""
         c = self.command
-        return dict(
+        context = dict(
             ref_position=c.anchor_pos_w
             - torch.stack(
                 (torch.zeros_like(c.terrain.support_z), torch.zeros_like(c.terrain.support_z), c.terrain.support_z), -1
@@ -234,6 +234,13 @@ class AnalyticRewards:
             level=c.terrain.level,
             family=c.terrain.family,
         )
+        if "auxiliary/turn_swing_clearance" in self.terms:
+            context["turn_swing_target"] = c.turn_swing_target(c.motion_ids, c.motion.cursor * 11, c.terrain.family)
+        if hasattr(c, "stable_reference"):
+            context["stable_reference"] = c.stable_reference(c.motion_ids)
+        if c.use_flat_tracking_std:
+            context["flat_or_standing"] = c.flat_or_standing(c.terrain.family, c.motion_ids)
+        return context
 
     def bodies(self, state, ids):
         return self.kinematics.forward(state, self.root_com[ids], self.body_com[ids])
@@ -335,7 +342,13 @@ class AnalyticRewards:
                         c.cfg.tolerance_alpha if c.cfg.enable_tolerance else 0,
                     )
                 key = group + "/" + name
-                terms[key] = torch.exp(-error.square().mean(-1) / self.terms[key].params["std"] ** 2)
+                std = self.terms[key].params["std"]
+                if c.use_flat_tracking_std:
+                    aligned_std = std
+                    if group == "lower" and c.cfg.align_lower_std_on_flat_or_standing:
+                        aligned_std = self.terms["upper/" + name].params["std"]
+                    std = c.tracking_std(context["flat_or_standing"], std, aligned_std)
+                terms[key] = torch.exp(-error.square().mean(-1) / std**2)
         root_R, ref_R = matrix_from_quat(state[:, 3:7]), matrix_from_quat(context["ref_rotation"])
         heading = yaw_quat(context["ref_rotation"])
         desired = quat_apply(
@@ -362,6 +375,24 @@ class AnalyticRewards:
             -1
         ) * derivative_valid
         terms["auxiliary/action_rate"] = (action - previous_action).square().sum(-1)
+        if "stable_reference" in context:
+            terms["auxiliary/action_rate"] = terms["auxiliary/action_rate"] + context[
+                "stable_reference"
+            ] * c.standing_cost(
+                terms["auxiliary/action_rate"],
+                state[:, 7:10],
+                velocity[:, c.foot_ids],
+                context["ref_contact"][:, c.foot_ids] * context["ref_valid"][:, c.foot_ids],
+            )
+        key = "auxiliary/turn_swing_clearance"
+        if key in self.terms:
+            terms[key] = c.turn_swing_cost(
+                context["turn_swing_target"],
+                position[:, c.foot_ids, 2],
+                rotation[:, c.foot_ids],
+                support,
+                self.terms[key].params["scale_m"],
+            )
         limits = self.limits[ids]
         terms["auxiliary/joint_limits"] = (
             (limits[..., 0] - joints).clamp_min(0) + (joints - limits[..., 1]).clamp_min(0)

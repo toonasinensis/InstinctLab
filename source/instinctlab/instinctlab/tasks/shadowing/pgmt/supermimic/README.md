@@ -224,6 +224,29 @@ all its perturbations. The first frame is always captured on reset. Replay
 stores its seed, pose, and the episode bias so imagination can reconstruct
 the same map from the terrain raster.
 
+Set `agent.actor_elevation_map.standing_noise_m=6.5` to add uniform height
+noise in `[-6.5, 6.5]` m during static standing clips. Each foot protects
+a circle of scan points around its projected ankle position, with radius
+`agent.actor_elevation_map.standing_foot_radius_m` (default 0.26 m). These
+points retain the ordinary actor map perturbations. The remaining points
+are clipped to `[-5, 5]` m after the extra noise. Replay stores the foot
+positions at capture time together with the map pose and seed. Imagined
+rollouts use the predicted feet for subsequent captures. Critic and world
+model receive the regular terrain observations.
+
+Set `agent.actor_elevation_map.side_noise_m=6.5` to apply the same noise
+to both lateral bands for all motion clips. The middle band is defined
+by `abs(y) <= agent.actor_elevation_map.center_half_width_m` in scan
+coordinates. With the default 0.20 m half width and 0.10 m grid step,
+the middle five columns retain their usual observations. Flat map
+zeroing still applies to the middle band, with the side noise visible
+on those frames as well.
+
+Set `agent.actor_elevation_map.flat_noise_m=6.5` to apply that uniform
+noise to every actor scan point on flat terrain, across all motion clips.
+Flat scan zeroing leaves these noisy frames visible. The terrain family
+is captured with the map pose so replay uses the same noise mask.
+
 The T3_27 `Instinct-PGMT-SuperMimic-T3_27-Newton-FlatTransition-v0` task
 keeps the release atlas and its difficulty levels. Each active uneven tile
 has a 2.4 m square central platform, a terrain band ending at the edge of a

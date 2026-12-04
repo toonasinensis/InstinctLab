@@ -95,7 +95,10 @@ class ActorHeightScan:
         selected = flat & (draw < self.flat_zero_probability)
         return selected if previous is None else torch.where(episode_step == 0, selected, previous & flat)
 
-    def observation(self, observation, held_scan, zero_mask=None):
+    def observation(self, observation, held_scan, zero_mask=None, keep_cells=None):
         if zero_mask is not None:
-            held_scan = held_scan.masked_fill(zero_mask[:, None], 0)
+            mask = zero_mask[:, None]
+            if keep_cells is not None:
+                mask = mask & ~keep_cells
+            held_scan = held_scan.masked_fill(mask, 0)
         return torch.cat((observation[:, : self.section.start], held_scan), dim=-1)

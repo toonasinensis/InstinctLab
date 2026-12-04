@@ -2,7 +2,7 @@ import os
 from dataclasses import asdict
 from pathlib import Path
 
-from isaaclab.managers import TerminationTermCfg
+from isaaclab.managers import RewardTermCfg, TerminationTermCfg
 from isaaclab.utils import configclass
 
 from instinctlab.assets.t3_27 import T3_27_ACTION_SCALE, T3_27_CFG, T3_27_JOINT_NAMES, T3_27_TRACKED_BODIES
@@ -173,7 +173,56 @@ class T3_27PGMTSuperMimicCfg(G1PGMTSuperMimicCfg):
         roll_pitch_tilt_m=0.0,
         yaw_rotation_rad=0.0,
         repeat_probability=0.0,
+        standing_noise_m=0.0,
+        standing_foot_radius_m=0.26,
+        side_noise_m=0.0,
+        center_half_width_m=0.20,
+        flat_noise_m=0.0,
     )
     foot_contact: dict = dict(asdict(ContactRewardCfg()), max_foot_vertices=32)
     experiment_name: str = "t3_27_pgmt_supermimic"
     run_name: str = "T3_27HeightScan"
+
+
+@configclass
+class T3_27PGMTPacketEnvCfg(T3_27PGMTFlatTransitionStairLaneEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        from ...offline_mm.buffer import PacketMotionCfg
+        from ...offline_mm.command import PacketCommand, packet_end
+
+        generator = self.scene.terrain.terrain_generator
+        generator.num_cols = 4
+        generator.size = (26.4, 26.4)
+        terrains = generator.sub_terrains
+        generator.sub_terrains = {key: terrains[key] for key in ("flat", LANE_NAME, CLEAN_LANE_NAME)}
+        terrains["flat"].proportion = 0.5
+        for name in LANE_NAME, CLEAN_LANE_NAME:
+            lane = terrains[name]
+            lane.proportion = 0.25
+            lane.landing_jitter = 0.0
+            lane.width_range = (1.2, 1.2)
+            contract = self.commands.motion.flat_transition_terrain[name]
+            contract.update(landing_jitter_m=0.0, width_range_m=(1.2, 1.2))
+        self.commands.motion.class_type = PacketCommand
+        self.scene.motion_reference.motion_buffers = {
+            "SOMA": PacketMotionCfg(path=os.environ.get("PGMT_MM_PACKETS", ""))
+        }
+        self.terminations.motion_end.func = packet_end
+
+
+@configclass
+class T3_27PGMTTurnClearanceEnvCfg(T3_27PGMTPacketEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        from ...offline_mm.turn_clearance import TurnClearanceCommand, turn_swing_clearance
+
+        self.commands.motion.class_type = TurnClearanceCommand
+        self.rewards.auxiliary.turn_swing_clearance = RewardTermCfg(
+            func=turn_swing_clearance, weight=-1.0, params={"scale_m": 0.02}
+        )
+
+
+@configclass
+class T3_27PGMTPacketRunnerCfg(T3_27PGMTSuperMimicCfg):
+    runner_class_name: str = "instinctlab.tasks.shadowing.pgmt.offline_mm.runner:PacketRunner"

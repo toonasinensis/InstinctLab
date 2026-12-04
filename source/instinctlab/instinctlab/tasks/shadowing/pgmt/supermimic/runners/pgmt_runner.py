@@ -249,7 +249,16 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             if self.actor_height_scan.delay_range_ms is not None:
                 contract["actor_height_scan_delay_range_ms"] = self.actor_height_scan.delay_range_ms
             if self.actor_elevation_map is not None:
-                contract["actor_elevation_map"] = dict(self.train_cfg["actor_elevation_map"])
+                elevation = dict(self.train_cfg["actor_elevation_map"])
+                if not self.actor_elevation_map.standing_noise_m:
+                    elevation.pop("standing_noise_m", None)
+                    elevation.pop("standing_foot_radius_m", None)
+                if not self.actor_elevation_map.side_noise_m:
+                    elevation.pop("side_noise_m", None)
+                    elevation.pop("center_half_width_m", None)
+                if not self.actor_elevation_map.flat_noise_m:
+                    elevation.pop("flat_noise_m", None)
+                contract["actor_elevation_map"] = elevation
         return contract
 
     def _build_logger(self, **kwargs):
@@ -281,12 +290,13 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         sampler = self.actor_height_scan
         if sampler is None:
             return self.observation
-        pose = actor_scan_pose(state, self.mdp.state_layout)
         step = record["episode_step"]
         scan = self.observation[:, sampler.section]
         accept = True
         if self.actor_elevation_map is not None:
-            scan, pose, accept = self._collect_actor_elevation_map(pose, step, record)
+            scan, pose, accept = self._collect_actor_elevation_map(state, step, record)
+        else:
+            pose = actor_scan_pose(state, self.mdp.state_layout)
         phase, noise = 0, None
         if sampler.random_phase:
             draw = torch.randint(
@@ -321,9 +331,10 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
                 self._actor_scan_zero_mask, record["family"], step, self.generators["actor_height_scan"]
             )
             record["actor_scan_zero_mask"] = ordinary(self._actor_scan_zero_mask)
-        return sampler.observation(self.observation, self._actor_scan, self._actor_scan_zero_mask)
+        keep_cells = self.actor_elevation_map.keep_cells if self.actor_elevation_map is not None else None
+        return sampler.observation(self.observation, self._actor_scan, self._actor_scan_zero_mask, keep_cells)
 
-    def _collect_actor_elevation_map(self, pose, step, record):
+    def _collect_actor_elevation_map(self, state, step, record):
         elevation = self.actor_elevation_map
         generator = self.generators["actor_elevation_map"]
         offset = elevation.draw_offset(step.shape, step.device, generator)
@@ -334,7 +345,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         )
         record["actor_elevation_offset"] = ordinary(self._actor_elevation_offset)
         seed = elevation.draw_seed(step.shape, step.device, generator)
-        pose = torch.cat((pose, seed[:, None]), dim=-1)
+        pose = elevation.capture_pose(state, seed, record["motion"], record["family"])
         scan, _ = elevation.sample(pose, self._actor_elevation_offset)
         return scan, pose, elevation.accept(seed)
 

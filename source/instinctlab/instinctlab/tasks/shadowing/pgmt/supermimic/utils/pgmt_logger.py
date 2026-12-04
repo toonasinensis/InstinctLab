@@ -109,9 +109,14 @@ class PGMTLogger(Logger):
             failed = replay.data["failure"][rows].bool()
             lengths = replay.data["episode_step"][rows] + 1
             groups = {"Standing": ended}
+            lane_ended = ended
+            if command.cfg.flat_standing_probability:
+                flat_ended = ended & (replay.data["motion"][rows] < command.lane_standing_start)
+                groups["Standing/flat"] = flat_ended
+                lane_ended = ended & ~flat_ended
             if "standing_bottom" in replay.data:
                 bottom = replay.data["standing_bottom"][rows]
-                groups.update({"Standing/top": ended & ~bottom, "Standing/bottom": ended & bottom})
+                groups.update({"Standing/top": lane_ended & ~bottom, "Standing/bottom": lane_ended & bottom})
             held = ~failed & (lengths >= round(10 / self.native.step_dt))
             for prefix, mask in groups.items():
                 result[f"{prefix}/episodes"] = int(mask.sum())

@@ -33,6 +33,11 @@ def tracking(env, group, quantity, std):
     if not hasattr(c, "reward_errors"):
         c.reward_errors = {}
     c.reward_errors[group + "/" + quantity] = (raw.mean(-1), effective.mean(-1))
+    if c.use_flat_tracking_std:
+        aligned_std = std
+        if group == "lower" and c.cfg.align_lower_std_on_flat_or_standing:
+            aligned_std = env.reward_manager.get_term_cfg(quantity, "upper").params["std"]
+        std = c.tracking_std(c.flat_or_standing(c.terrain.family, c.motion_ids), std, aligned_std)
     return torch.exp(-effective.square().mean(-1) / (std * std))
 
 
@@ -53,7 +58,15 @@ def auxiliary(env, quantity, std=1.0):
             -1
         ) * c.contacts.valid_derivative
     elif quantity == "action_rate":
-        return (env.action_manager.action - env.action_manager.prev_action).square().sum(-1)
+        rate = (env.action_manager.action - env.action_manager.prev_action).square().sum(-1)
+        if hasattr(c, "stable_reference"):
+            rate = rate + c.stable_reference(c.motion_ids) * c.standing_cost(
+                rate,
+                c.robot_anchor_lin_vel_w,
+                c.robot_body_lin_vel_w[:, c.foot_ids],
+                c.reference_contacts[:, c.foot_ids] & c.reference_contact_valid[:, c.foot_ids],
+            )
+        return rate
     elif quantity == "joint_limits":
         limits = c.robot.data.soft_joint_pos_limits.torch
         return (

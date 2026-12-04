@@ -2,6 +2,7 @@ import torch
 from types import SimpleNamespace
 
 from instinctlab.tasks.shadowing.pgmt.heightfield import HeightField
+from instinctlab.tasks.shadowing.pgmt.selection import TERRAIN_FAMILIES
 from instinctlab.tasks.shadowing.pgmt.supermimic.actor_elevation_map import ActorElevationMap
 from instinctlab.tasks.shadowing.pgmt.supermimic.actor_height_scan import ActorHeightScan
 from instinctlab.tasks.shadowing.pgmt.supermimic.envs.pgmt_world_model_env import PGMTWorldModelEnv
@@ -87,6 +88,94 @@ def test_elevation_map_reconstructs_seeded_yaw_tilt_noise_and_repeat():
     step = torch.full_like(seed, 5)
     torch.testing.assert_close(sampler.hold(previous, height, step, accept=accept)[~accept], previous[~accept])
     torch.testing.assert_close(sampler.hold(previous, height, step * 0, accept=accept), height)
+
+
+def test_standing_map_noise_clips_only_outside_the_protected_foot_regions():
+    field = HeightField(torch.zeros(61, 61), (-3, -3), 0.1, dict(size=(2.0, 2.0), spacing=0.1, offset=(0.0, 0.0)))
+    mdp = SimpleNamespace(heightfield=field, process_observation=lambda height, name: height)
+    cfg = dict(
+        vertical_offset_m=0.0,
+        vertical_noise_m=0.03,
+        roll_pitch_tilt_m=0.0,
+        yaw_rotation_rad=0.0,
+        repeat_probability=0.0,
+        standing_noise_m=6.5,
+        standing_foot_radius_m=0.26,
+    )
+    elevation = ActorElevationMap(mdp, cfg, False)
+    pose = torch.tensor([[0, 0, 0.8, torch.pi / 2, 42, 0, -0.2, 0, 0.2, 0]]).repeat(2, 1)
+    pose[1, 5] = 1
+    height, valid = elevation.sample(pose, torch.zeros(2))
+    x, y = field.local_xy.unbind(-1)
+    protected = ((-y.abs() + 0.2).square() + x.square()) <= 0.26**2
+    assert valid.all()
+    assert protected.any() and (~protected).any()
+    torch.testing.assert_close(height[0, protected], height[1, protected], rtol=0, atol=0)
+    assert (height[0].abs() < 1).all()
+    assert (height[1, ~protected] == -5).any()
+    assert (height[1, ~protected] == 5).any()
+    assert (height[1].abs() <= 5).all()
+    replay, _ = elevation.sample(pose[1:].clone(), torch.zeros(1))
+    torch.testing.assert_close(replay[0], height[1], rtol=0, atol=0)
+
+
+def test_lateral_map_noise_preserves_center_and_survives_flat_zeroing():
+    field = HeightField(torch.zeros(61, 61), (-3, -3), 0.1, dict(size=(1.6, 1.0), spacing=0.1, offset=(0.4, 0.0)))
+    mdp = SimpleNamespace(heightfield=field, process_observation=lambda height, name: height)
+    cfg = dict(
+        vertical_offset_m=0.0,
+        vertical_noise_m=0.0,
+        roll_pitch_tilt_m=0.0,
+        yaw_rotation_rad=0.0,
+        repeat_probability=0.0,
+        side_noise_m=6.5,
+        center_half_width_m=0.20,
+    )
+    elevation = ActorElevationMap(mdp, cfg, False)
+    pose = torch.tensor([[0.0, 0.0, 0.8, 0.0, 42], [0.0, 0.0, 0.8, 1.0, 84]])
+    height, valid = elevation.sample(pose, torch.zeros(2))
+    sides = elevation.side_mask.reshape(17, 11)
+    assert sides[0].tolist() == [True] * 3 + [False] * 5 + [True] * 3
+    assert torch.equal(sides, sides[:1].expand_as(sides))
+    sides = sides.flatten()
+    assert valid.all()
+    torch.testing.assert_close(height[:, ~sides], torch.full_like(height[:, ~sides], -0.8))
+    assert (height[:, sides] == -5).any() and (height[:, sides] == 5).any()
+    sampler = ActorHeightScan(10, 0.02, slice(0, 187))
+    masked = sampler.observation(height, height, torch.tensor([True, False]), sides)
+    assert not masked[0, ~sides].any()
+    torch.testing.assert_close(masked[0, sides], height[0, sides])
+    torch.testing.assert_close(masked[1], height[1])
+
+
+def test_flat_map_noise_reaches_every_scan_point_on_flat_terrain():
+    field = HeightField(torch.zeros(61, 61), (-3, -3), 0.1, dict(size=(1.6, 1.0), spacing=0.1, offset=(0.4, 0.0)))
+    mdp = SimpleNamespace(
+        heightfield=field,
+        process_observation=lambda height, name: height,
+        state_layout={"position": slice(0, 3), "rotation": slice(3, 7)},
+    )
+    cfg = dict(
+        vertical_offset_m=0.0,
+        vertical_noise_m=0.0,
+        roll_pitch_tilt_m=0.0,
+        yaw_rotation_rad=0.0,
+        repeat_probability=0.0,
+        flat_noise_m=6.5,
+    )
+    elevation = ActorElevationMap(mdp, cfg, False)
+    state = torch.tensor([[0, 0, 0.8, 0, 0, 0, 1]]).repeat(2, 1)
+    family = torch.tensor([TERRAIN_FAMILIES["flat"], TERRAIN_FAMILIES["stairs_up"]])
+    pose = elevation.capture_pose(state, torch.tensor([42, 42]), torch.tensor([0, 1]), family)
+    height, valid = elevation.sample(pose, torch.zeros(2))
+    assert valid.all()
+    assert (height[0] != height[1]).all()
+    assert (height[0] == -5).any() and (height[0] == 5).any()
+    torch.testing.assert_close(height[1], torch.full_like(height[1], -0.8))
+    sampler = ActorHeightScan(10, 0.02, slice(0, 187))
+    torch.testing.assert_close(
+        sampler.observation(height, height, torch.tensor([True, False]), elevation.keep_cells), height
+    )
 
 
 def test_actor_scan_delivers_each_frame_after_its_delay_and_flushes_on_reset():

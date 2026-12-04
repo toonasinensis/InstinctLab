@@ -162,8 +162,19 @@ class PGMTGroupedH5Motion(LafanNamedMotion):
                     raise ValueError(f"PGMT requires at least 11 frames in H5 group {name!r} from {path}")
                 clip = f"{source_id}/{name}" if len(paths) > 1 else name
                 self._motion_clips[clip] = source_id, name, length
+        self.walking_clip_count = len(self._motion_clips)
+        if self.cfg.flat_standing_path:
+            path = Path(self.cfg.flat_standing_path).expanduser().resolve()
+            if path in paths:
+                raise ValueError("Flat standing references require a separate grouped H5 source")
+            names, lengths = read_grouped_motion_index(path, 50.0, self.isaac_joint_names)
+            for name, length in zip(names, lengths, strict=True):
+                if length < 511:
+                    raise ValueError(f"Flat standing reference {name} must cover 10 seconds and the future window")
+                self._motion_clips[f"flat_standing/{name}"] = len(paths), name, length
+            self._motion_sources.append((path, None, False, False))
+        self.lane_standing_start = len(self._motion_clips)
         self._all_motion_files = list(self._motion_clips)
-        self.walking_clip_count = len(self._all_motion_files)
         for name in self.cfg.standing_first_frames:
             if name not in self._motion_clips:
                 raise ValueError(f"Missing source motion for standing reference: {name}")
@@ -267,10 +278,10 @@ class PGMTGroupedH5Motion(LafanNamedMotion):
                         store[destination] = tensor(key)
         self.motion_data_key = (
             data_keys[0][0]
-            if self.terrain_motion_pools is None
+            if self.terrain_motion_pools is None and not self.cfg.flat_standing_path
             else hashlib.sha256(json.dumps(data_keys).encode("utf-8")).hexdigest()
         )
-        for index, name in enumerate(self.cfg.standing_first_frames, start=self.walking_clip_count):
+        for index, name in enumerate(self.cfg.standing_first_frames, start=self.lane_standing_start):
             source_index = self._all_motion_files.index(name)
             for attr in MotionSequence.attrs_with_frame_dim:
                 field = getattr(packed, attr)
@@ -343,5 +354,6 @@ class PGMTGroupedH5MotionCfg(LafanNamedMotionCfg):
     cache_dir: str | None = None
     motion_name_prefixes: tuple[str, ...] = ()
     standing_first_frames: tuple[str, ...] = ()
+    flat_standing_path: str | None = None
     flat_motion_paths: list[str] = []
     nonflat_motion_paths: list[str] = []

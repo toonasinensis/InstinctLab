@@ -65,7 +65,11 @@ class TerrainContext:
                     row[: lane.cycles] = np.column_stack((edges[segments::segments], widths / 2))
                     row[lane.cycles :] = row[lane.cycles - 1]
             self.stair_lane_sections = torch.as_tensor(sections, device=device)
-            if command.cfg.stair_top_standing_probability:
+            if (
+                command.cfg.stair_top_standing_probability
+                or command.motion.generative
+                or getattr(command, "uses_landing_edges", False)
+            ):
                 self.stair_landing_edges = torch.as_tensor(landings, device=device)
                 self.stair_cycle_counts = torch.as_tensor(cycle_counts, device=device)
 
