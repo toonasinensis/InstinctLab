@@ -8,12 +8,11 @@ level_boxes settings. Random realizations are local, not the remote training mes
 from __future__ import annotations
 
 import numpy as np
-import xml.etree.ElementTree as ET
-from pathlib import Path
 
 import mujoco
 
 from .mujoco_robot import G1_MJCF
+from .scene_model import build_scene_model
 
 
 def terrain_layout(kind="stairs", level=2, seed=42):
@@ -166,48 +165,7 @@ def layout_heights(info, xy):
 
 
 def build_scene(kind="stairs", level=2, seed=42, dt=0.005, mjcf=G1_MJCF):
-    info = terrain_layout(kind, level, seed)
-    root = ET.parse(mjcf).getroot()
-    compiler = root.find("compiler")
-    compiler.set("meshdir", str((Path(mjcf).parent / compiler.get("meshdir")).resolve()))
-    option = root.find("option")
-    if option is None:
-        option = ET.SubElement(root, "option")
-    option.set("timestep", str(dt))
-    option.set("integrator", "implicitfast")
-    for contact in root.findall("contact"):
-        for pair in list(contact):
-            if pair.tag == "pair" and pair.get("geom2") == "floor":
-                contact.remove(pair)
-    for default in root.iter("default"):
-        if default.get("class") == "collision":
-            default.find("geom").set("friction", "1.0 0.005 0.0001")
-    floor = next(g for g in root.iter("geom") if g.get("name") == "floor")
-    for key, value in dict(
-        group="0", contype="1", friction="1.0 0.005 0.0001", pos=f"0 0 {info['plane_height_m']}"
-    ).items():
-        floor.set(key, value)
-    world = root.findall("worldbody")[-1]
-    for box in info["boxes"]:
-        ET.SubElement(
-            world,
-            "geom",
-            name=box["name"],
-            type="box",
-            group="0",
-            contype="1",
-            conaffinity="1",
-            pos=" ".join(map(str, box["center"])),
-            size=" ".join(str(s / 2) for s in box["dimensions"]),
-            rgba=" ".join(map(str, box["rgba"])),
-            friction="1.0 0.005 0.0001",
-        )
-    xml = ET.tostring(root, encoding="unicode")
-    model = mujoco.MjModel.from_xml_string(xml)
-    # Nominal, unrandomized joints; Isaac default joint friction is zero.
-    model.dof_frictionloss[:] = 0
-    model.dof_damping[:] = 0
-    return model, xml, info
+    return build_scene_model(terrain_layout(kind, level, seed), dt, mjcf)
 
 
 def yaw_rotation(q):

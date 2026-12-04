@@ -1,4 +1,5 @@
 """Stateful contact events sampled exactly once per control step, reset by episode."""
+
 ## 辅助计算reward
 import torch
 
@@ -42,6 +43,8 @@ class TerrainContacts:
         self.switch[:] = (now != self.contact) & ~self.just_reset[:, None]
         self.contact.copy_(now)
         self.valid_derivative[:] = ~self.just_reset
+        if c.terrain.ray_miss_ids is not None:
+            self.valid_derivative[c.terrain.ray_miss_ids] = False
         self.acceleration[:] = (c.robot_body_lin_vel_w - self.previous_velocity) / c.env.step_dt
         self.ref_acceleration[:] = (c.body_lin_vel_w - self.previous_ref_velocity) / c.env.step_dt
         self.acceleration[~self.valid_derivative] = 0
@@ -63,7 +66,7 @@ class TerrainContacts:
             h, _, valid = c.terrain.query(xy[:, :, None] + offsets)
             relief = h.amax(-1) - h.amin(-1)
             quality = torch.exp(-(relief / 0.04).square()) * normal[..., 2].clamp(0, 1)
-            return (quality * self.touchdown[:, feet] * valid.all(-1)).mean(-1)
+            return torch.where(valid.all(-1) & self.touchdown[:, feet], quality, 0.0).mean(-1)
         if name == "match":
             valid = c.reference_contact_valid
             match = (self.contact == c.reference_contacts).float() * valid

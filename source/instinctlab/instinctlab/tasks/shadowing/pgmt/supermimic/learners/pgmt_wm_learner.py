@@ -152,22 +152,27 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
         ids = env_ids[env_ids % self.cfg.holdout_stride != 0]
         inputs, deltas, errors = [], [], []
         ages = torch.arange(len(replay) - replay.added, len(replay), device=ids.device)
+        replay_data = replay.data
         for row in replay.rows(ages):
-            data = {key: replay.data[key][row, ids] for key in ("state", "action", "previous_action", "next_state")}
+            data = {key: replay_data[key][row, ids] for key in ("state", "action", "previous_action", "next_state")}
             heights, valid = model.terrain.local(
                 data["state"][:, rep.layout.state["position"]],
                 yaw_angle(data["state"][:, rep.layout.state["rotation"]]),
             )
+            if "terrain_ray_missed" in replay_data:
+                valid &= ~replay_data["terrain_ray_missed"][row, ids]
             inputs.append(
                 model.inputs(data["state"], data["action"], data["previous_action"], heights, self.context[ids])[valid]
             )
             deltas.append(rep.target(data["state"], data["next_state"])[valid])
             if model.error_norm is not None:
                 errors.append(rep.state_error(data["next_state"], data["state"])[valid])
-        model.input_norm.update(torch.cat(inputs))
-        model.delta_norm.update(torch.cat(deltas))
-        if model.error_norm is not None:
-            model.error_norm.update(torch.cat(errors))
+        samples = torch.cat(inputs)
+        if len(samples):
+            model.input_norm.update(samples)
+            model.delta_norm.update(torch.cat(deltas))
+            if model.error_norm is not None:
+                model.error_norm.update(torch.cat(errors))
         replay.added = 0
 
     def sample(self, replay, env_ids, generator, *, validation=False, horizon=None):

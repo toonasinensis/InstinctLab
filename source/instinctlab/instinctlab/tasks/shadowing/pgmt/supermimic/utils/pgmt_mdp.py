@@ -300,6 +300,7 @@ class PGMTMDP:
     def capture_transition(self, foot_rewards, analytic_foot, ids, dt):
         native = self.command.env
         command = self.command
+        missed = command.terrain.ray_miss_ids
         terminal = {"ref_" + key: ordinary(value) for key, value in self.rewards.context().items()}
         terminal.update(
             next_state=ordinary(self.rewards.state()),
@@ -308,7 +309,11 @@ class PGMTMDP:
             derivative_valid=ordinary(command.contacts.valid_derivative.float()),
             action=ordinary(native.action_manager.action),
             native_reward=ordinary(native.reward_terms(self.rewards.terms, dt)),
+            terrain_ray_missed=ordinary(command.terrain.ray_missed),
         )
+        if missed is not None:
+            terminal["next_state"][missed] = 0.0
+            terminal["next_state"][missed, self.state_layout["rotation"].start] = 1.0
         terminal["native_foot_reward"] = ordinary(
             foot_rewards(
                 terminal["next_state"],
@@ -318,6 +323,8 @@ class PGMTMDP:
                 ids,
             )
         )
+        if missed is not None:
+            terminal["native_foot_reward"][missed] = 0.0
         episode_terms = [terminal["native_reward"], terminal["native_foot_reward"]]
         if analytic_foot is not None:
             analytic_foot.memory.mul_(terminal["derivative_valid"])
@@ -334,6 +341,8 @@ class PGMTMDP:
                 hard=True,
             )
             terminal["native_analytic_reward"] = ordinary(terms)
+            if missed is not None:
+                terminal["native_analytic_reward"][missed] = 0.0
             analytic_foot.memory.copy_(memory)
             analytic_foot.memory[native.reset_buf.bool()] = 0
             episode_terms.append(terminal["native_analytic_reward"])
@@ -343,6 +352,8 @@ class PGMTMDP:
             combined = self.progress.apply(
                 combined[:, None], self.progress_history, positions[:, None], terminal["ref_family"][:, None]
             )[:, 0]
+            if missed is not None:
+                combined[missed] = 0.0
             names = ["native_reward", "native_foot_reward"]
             if analytic_foot is not None:
                 names.append("native_analytic_reward")

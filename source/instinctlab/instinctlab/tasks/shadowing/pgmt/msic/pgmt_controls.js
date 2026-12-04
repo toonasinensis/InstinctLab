@@ -13,7 +13,7 @@ class SceneEditor {
     this.form.addEventListener('submit', event => { event.preventDefault(); this.apply(false); });
     this.el('apply_play').onclick = () => this.apply(false);
     this.el('apply_pause').onclick = () => this.apply(true);
-    this.el('map_center').onclick = () => this.setPosition(0, 0);
+    this.el('map_center').onclick = () => this.setPosition(...(this.preview?.center || [0, 0]));
     this.el('motion_select').onchange = () => {
       this.el('motion_start').value = '0.1';
       this.updateMotion(); this.edited();
@@ -42,8 +42,8 @@ class SceneEditor {
       const x = (event.clientX-box.left)*canvas.width/box.width;
       const y = (event.clientY-box.top)*canvas.height/box.height;
       if (x < 50 || x > 450 || y < 12 || y > 412) return;
-      this.setPosition(Math.max(-3.9, Math.min(3.9, (x-50)/400*8.1-4.05)),
-                       Math.max(-3.9, Math.min(3.9, 4.05-(y-12)/400*8.1)));
+      const [[xmin, xmax], [ymin, ymax]] = this.mapBounds();
+      this.setPosition(xmin + (xmax-xmin)*(x-50)/400, ymax - (ymax-ymin)*(y-12)/400);
     };
     canvas.onpointerdown = event => { canvas.setPointerCapture(event.pointerId); select(event); };
     canvas.onpointermove = event => { if (event.buttons === 1) select(event); };
@@ -88,10 +88,11 @@ class SceneEditor {
 
   syncTerrainLevel() {
     const kind = this.el('terrain_select').value;
-    const fixed = this.catalog?.terrains.find(t => t.value === kind)?.fixed_level;
+    const terrain = this.catalog?.terrains.find(t => t.value === kind);
+    const fixed = terrain?.fixed_level;
     if (fixed !== null && fixed !== undefined) this.el('level_select').value = String(fixed);
     this.el('level_select').disabled = !!this.pending || (fixed !== null && fixed !== undefined);
-    this.el('level_select').parentElement.hidden = kind === 'box_test';
+    this.el('level_select').parentElement.hidden = kind === 'box_test' || !!terrain?.file;
   }
 
   updateMotion() {
@@ -114,9 +115,17 @@ class SceneEditor {
   }
 
   setPosition(x, y) {
-    this.el('spawn_x').value = Number(x.toFixed(3));
-    this.el('spawn_y').value = Number(y.toFixed(3));
+    const defaultBounds = this.catalog?.xy_bounds || [-3.9, 3.9];
+    const limits = this.preview?.spawn_bounds || [defaultBounds, defaultBounds];
+    for (const [i, value] of [x, y].entries()) {
+      const [lo, hi] = limits[i];
+      this.el(i === 0 ? 'spawn_x' : 'spawn_y').value = Math.max(lo, Math.min(hi, Number(value.toFixed(3))));
+    }
     this.edited(); this.drawMap();
+  }
+
+  mapBounds() {
+    return this.preview.bounds || [this.preview.extent, this.preview.extent];
   }
 
   async requestPreview() {
@@ -131,7 +140,19 @@ class SceneEditor {
       if (this.previewKey !== key) return;
       this.preview = data;
       const detail = data.detail;
-      this.el('terrain_detail').textContent = detail.box_heights_m
+      const limits = data.spawn_bounds || [this.catalog.xy_bounds, this.catalog.xy_bounds];
+      let outside = false;
+      for (const [i, id] of ['spawn_x', 'spawn_y'].entries()) {
+        const input = this.el(id);
+        [input.min, input.max] = limits[i];
+        outside ||= input.valueAsNumber < limits[i][0] || input.valueAsNumber > limits[i][1];
+      }
+      if (outside) this.setPosition(...(data.center || [0, 0]));
+      this.el('terrain_detail').textContent = detail.file
+        ? `${detail.file} · 仅手动复位`
+        : detail.grade !== undefined
+        ? `坡度 ${(100 * detail.grade).toFixed(0)}%`
+        : detail.box_heights_m
         ? '固定 10 / 20 / 30 / 40 cm · 每箱 1×1 m · 2×2 排列，中心间距 2.5 m'
         : detail.step_height_m !== undefined
         ? `每级台阶 ${(detail.step_height_m*100).toFixed(0)} cm · 宽 ${(detail.step_width_m*100).toFixed(0)} cm`
@@ -148,6 +169,7 @@ class SceneEditor {
 
   async apply(paused) {
     if (!this.initialized || this.pending || !this.form.reportValidity()) return;
+    if (this.preview?.terrain !== this.el('terrain_select').value || this.preview?.level !== Number(this.el('level_select').value)) return;
     const motion = this.selectedMotion();
     const settings = {
       motion: motion.name, terrain: this.el('terrain_select').value,
@@ -196,12 +218,19 @@ class SceneEditor {
     }
     const s = state.scene;
     const label = this.catalog.terrains.find(t => t.value === s.terrain)?.label || s.terrain;
-    const difficulty = s.terrain === 'box_test' ? '固定布局' : `L${s.level}`;
+    const difficulty = !state.automatic_reset ? '' : s.terrain === 'box_test' ? '固定布局' : `L${s.level}`;
+    if (state.automatic_reset === false) this.el('terrain').textContent = label;
     this.el('scene_current').textContent = `当前播放：${s.motion} · ${label} ${difficulty} · 初态 (${s.x.toFixed(2)}, ${s.y.toFixed(2)}) m / ${s.heading_deg.toFixed(1)}° · 放置时地面 z=${s.ground_z_m.toFixed(3)} m，骨盆 z=${s.robot_z_m.toFixed(3)} m`;
     this.drawMap();
   }
 
   heightAt(x,y) {
+    if (this.preview.bounds) {
+      const [[xmin, xmax], [ymin, ymax]] = this.mapBounds();
+      if (x < xmin || x > xmax || y < ymin || y > ymax) return this.preview.plane_height;
+      const n = this.preview.heights.length - 1;
+      return this.preview.heights[Math.round(n * (y-ymin)/(ymax-ymin))][Math.round(n * (x-xmin)/(xmax-xmin))];
+    }
     let height = this.preview.plane_height;
     for (const box of this.preview.boxes)
       if (Math.abs(x-box.x) <= box.sx/2 && Math.abs(y-box.y) <= box.sy/2) height = Math.max(height,box.top);
@@ -212,7 +241,9 @@ class SceneEditor {
     if (!this.preview) return;
     const canvas = this.el('terrain_map'), ctx = canvas.getContext('2d'), p = this.preview;
     const ox=50, oy=12, size=400, cell=size/81;
-    const px = x => ox+(x+4.05)/8.1*size, py = y => oy+(4.05-y)/8.1*size;
+    const [[xmin, xmax], [ymin, ymax]] = this.mapBounds();
+    const xspan = xmax-xmin, yspan = ymax-ymin;
+    const px = x => ox+(x-xmin)/xspan*size, py = y => oy+(ymax-y)/yspan*size;
     const values = p.heights.flat(), lo=Math.min(...values), hi=Math.max(...values);
     ctx.clearRect(0,0,480,450);
     for (let row=0;row<81;row++) for (let col=0;col<81;col++) {
@@ -221,18 +252,23 @@ class SceneEditor {
       ctx.fillRect(ox+col*cell,oy+(80-row)*cell,cell+.25,cell+.25);
     }
     ctx.strokeStyle='#90b4cf44'; ctx.lineWidth=1;
-    for (const tick of [-4,-2,0,2,4]) {
-      ctx.beginPath();ctx.moveTo(px(tick),oy);ctx.lineTo(px(tick),oy+size);ctx.stroke();
-      ctx.beginPath();ctx.moveTo(ox,py(tick));ctx.lineTo(ox+size,py(tick));ctx.stroke();
+    for (const t of [0,0.25,0.5,0.75,1]) {
+      const x = px(xmin+t*xspan), y = py(ymin+t*yspan);
+      ctx.beginPath();ctx.moveTo(x,oy);ctx.lineTo(x,oy+size);ctx.stroke();
+      ctx.beginPath();ctx.moveTo(ox,y);ctx.lineTo(ox+size,y);ctx.stroke();
     }
     ctx.fillStyle='#b6c9d9';ctx.font='12px sans-serif';
-    for (const v of [-4,0,4]) {ctx.fillText(v,px(v)-4,434);ctx.fillText(v,25,py(v)+4);}
+    for (const t of [0,0.5,1]) {
+      const x=xmin+t*xspan, y=ymin+t*yspan;
+      ctx.fillText(Number(x.toFixed(2)),px(x)-7,434);
+      ctx.fillText(Number(y.toFixed(2)),12,py(y)+4);
+    }
     ctx.fillText('X / m →',386,450);ctx.fillText('Y / m',0,12);
     ctx.save();
     for (const box of p.detail.test_boxes || []) {
       const [sx,sy] = p.detail.box_footprint_m, rgba = box.rgba;
       ctx.fillStyle = `rgb(${rgba.slice(0,3).map(v=>Math.round(v*255)).join(',')})`;
-      ctx.fillRect(px(box.x-sx/2),py(box.y+sy/2),sx/8.1*size,sy/8.1*size);
+      ctx.fillRect(px(box.x-sx/2),py(box.y+sy/2),sx/xspan*size,sy/yspan*size);
       ctx.fillStyle = '#08121cdd';ctx.fillRect(px(box.x)-23,py(box.y)-9,46,18);
       ctx.fillStyle = '#fff';ctx.font='bold 11px sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
       ctx.fillText(box.label,px(box.x),py(box.y));
@@ -248,11 +284,13 @@ class SceneEditor {
       ctx.lineTo(ex-10*Math.cos(a+.4),ey+10*Math.sin(a+.4));ctx.closePath();ctx.fill();
     };
     const same = this.state?.terrain === p.terrain && this.state?.level === p.level;
-    if (same) arrow(this.state.root_pos[0],this.state.root_pos[1],this.state.root_heading_deg,'#64e1bf');
+    if (same && this.state.root_pos[0] >= xmin && this.state.root_pos[0] <= xmax && this.state.root_pos[1] >= ymin && this.state.root_pos[1] <= ymax) {
+      arrow(this.state.root_pos[0],this.state.root_pos[1],this.state.root_heading_deg,'#64e1bf');
+    }
     const x=Number(this.el('spawn_x').value), y=Number(this.el('spawn_y').value);
     arrow(x,y,Number(this.el('spawn_heading').value),'#ffc45d');
     const z=this.heightAt(x,y);
-    const terrainText = p.terrain === 'box_test' ? '箱台测试（固定布局）' : `${p.terrain} L${p.level}`;
+    const terrainText = p.detail.file || (p.terrain === 'box_test' ? '箱台测试（固定布局）' : `${p.terrain} L${p.level}`);
     this.el('map_height').textContent=`待应用地形：${terrainText} · 放置点 (${x.toFixed(2)}, ${y.toFixed(2)}) m · 地面 z=${z.toFixed(3)} m。点击或拖动黄点选位置。${same?'':' 当前机器人位于另一地形，绿点暂不显示。'}`;
   }
 }
@@ -295,9 +333,11 @@ class ResetTimer {
       this.input.disabled = this.button.disabled = false;
       this.feedback.textContent = status.message;
     }
+    const automatic = state.automatic_reset !== false;
+    this.input.disabled = this.button.disabled = !automatic || Boolean(this.pending);
     if (!this.dirty && !this.pending) this.input.value = state.reset_seconds;
     const elapsed = state.metrics.episode_time_s;
-    document.getElementById('reset_clock').textContent = state.reset_seconds > 0
+    document.getElementById('reset_clock').textContent = !automatic ? '文件地形仅手动复位' : state.reset_seconds > 0
       ? `当前 ${elapsed.toFixed(1)} / ${state.reset_seconds} s · 剩余 ${Math.max(0,state.reset_seconds-elapsed).toFixed(1)} s`
       : `定时重置已关闭 · 本轮 ${elapsed.toFixed(1)} s`;
     const labels = {time_out:'达到设定时间',motion_end:'参考动作播放结束',tile_exit:'离开地形块',

@@ -1,0 +1,514 @@
+<mujoco model="outdoor_skybridge_staircase">
+  <compiler angle="radian"/>
+
+  <statistic extent="9" center="-0.7 0 3"/>
+
+  <visual>
+    <global azimuth="60" elevation="-24" offwidth="1600" offheight="1200"/>
+    <headlight ambient="0.36 0.36 0.36" diffuse="0.6 0.6 0.6"/>
+    <map fogstart="18" fogend="40"/>
+  </visual>
+
+  <default>
+    <geom friction="0.9"/>
+  </default>
+
+  <asset>
+    <texture type="skybox" colorspace="auto" builtin="gradient" rgb1="0.54 0.67 0.74" rgb2="0.9 0.92 0.89" width="256" height="1536"/>
+    <texture type="2d" colorspace="auto" name="pavers" builtin="checker" mark="edge" rgb1="0.56 0.56 0.52" rgb2="0.58 0.58 0.54" markrgb="0.48 0.47 0.43" width="512" height="512"/>
+    <material name="paving" texture="pavers" texuniform="true" specular="0.08"/>
+    <material name="stone_0" specular="0.06" shininess="0.3" rgba="0.54 0.54 0.49 1"/>
+    <material name="stone_1" specular="0.06" shininess="0.3" rgba="0.57 0.56 0.51 1"/>
+    <material name="stone_2" specular="0.06" shininess="0.3" rgba="0.52 0.52 0.48 1"/>
+    <material name="cladding" specular="0.16" shininess="0.3" rgba="0.32 0.36 0.36 1"/>
+    <material name="metal" specular="0.35" shininess="0.3" rgba="0.28 0.34 0.34 1"/>
+    <material name="column" specular="0.28" shininess="0.3" rgba="0.54 0.58 0.57 1"/>
+    <material name="glass" specular="0.35" shininess="0.3" rgba="0.62 0.74 0.69 0.5"/>
+    <material name="joint" specular="0.05" shininess="0.3" rgba="0.22 0.25 0.24 1"/>
+    <mesh name="flight_1_soffit" vertex="0 -0.74 -0.44875 2.43 -0.74 0.9125 2.43 0.74 0.9125 0 0.74 -0.44875 0 -0.74 0 2.43 -0.74 1.36125 2.43 0.74 1.36125 0 0.74 0" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_1_rail_-1_glass_0" vertex="-0.235 -0.718 0.149606 0.595 -0.718 0.61456 0.595 -0.718 1.42456 -0.235 -0.718 0.959606 -0.235 -0.702 0.149606 0.595 -0.702 0.61456 0.595 -0.702 1.42456 -0.235 -0.702 0.959606" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_1_rail_-1_glass_1" vertex="0.665 -0.718 0.653773 1.495 -0.718 1.11873 1.495 -0.718 1.92873 0.665 -0.718 1.46377 0.665 -0.702 0.653773 1.495 -0.702 1.11873 1.495 -0.702 1.92873 0.665 -0.702 1.46377" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_1_rail_-1_glass_2" vertex="1.565 -0.718 1.15794 2.395 -0.718 1.62289 2.395 -0.718 2.43289 1.565 -0.718 1.96794 1.565 -0.702 1.15794 2.395 -0.702 1.62289 2.395 -0.702 2.43289 1.565 -0.702 1.96794" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_1_rail_1_glass_0" vertex="-0.235 0.702 0.149606 0.595 0.702 0.61456 0.595 0.702 1.42456 -0.235 0.702 0.959606 -0.235 0.718 0.149606 0.595 0.718 0.61456 0.595 0.718 1.42456 -0.235 0.718 0.959606" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_1_rail_1_glass_1" vertex="0.665 0.702 0.653773 1.495 0.702 1.11873 1.495 0.702 1.92873 0.665 0.702 1.46377 0.665 0.718 0.653773 1.495 0.718 1.11873 1.495 0.718 1.92873 0.665 0.718 1.46377" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_1_rail_1_glass_2" vertex="1.565 0.702 1.15794 2.395 0.702 1.62289 2.395 0.702 2.43289 1.565 0.702 1.96794 1.565 0.718 1.15794 2.395 0.718 1.62289 2.395 0.718 2.43289 1.565 0.718 1.96794" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_2_soffit" vertex="0 -0.74 -0.44875 2.43 -0.74 0.9125 2.43 0.74 0.9125 0 0.74 -0.44875 0 -0.74 0 2.43 -0.74 1.36125 2.43 0.74 1.36125 0 0.74 0" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_2_rail_-1_glass_0" vertex="-0.235 -0.718 0.149606 0.595 -0.718 0.61456 0.595 -0.718 1.42456 -0.235 -0.718 0.959606 -0.235 -0.702 0.149606 0.595 -0.702 0.61456 0.595 -0.702 1.42456 -0.235 -0.702 0.959606" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_2_rail_-1_glass_1" vertex="0.665 -0.718 0.653773 1.495 -0.718 1.11873 1.495 -0.718 1.92873 0.665 -0.718 1.46377 0.665 -0.702 0.653773 1.495 -0.702 1.11873 1.495 -0.702 1.92873 0.665 -0.702 1.46377" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_2_rail_-1_glass_2" vertex="1.565 -0.718 1.15794 2.395 -0.718 1.62289 2.395 -0.718 2.43289 1.565 -0.718 1.96794 1.565 -0.702 1.15794 2.395 -0.702 1.62289 2.395 -0.702 2.43289 1.565 -0.702 1.96794" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_2_rail_1_glass_0" vertex="-0.235 0.702 0.149606 0.595 0.702 0.61456 0.595 0.702 1.42456 -0.235 0.702 0.959606 -0.235 0.718 0.149606 0.595 0.718 0.61456 0.595 0.718 1.42456 -0.235 0.718 0.959606" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_2_rail_1_glass_1" vertex="0.665 0.702 0.653773 1.495 0.702 1.11873 1.495 0.702 1.92873 0.665 0.702 1.46377 0.665 0.718 0.653773 1.495 0.718 1.11873 1.495 0.718 1.92873 0.665 0.718 1.46377" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_2_rail_1_glass_2" vertex="1.565 0.702 1.15794 2.395 0.702 1.62289 2.395 0.702 2.43289 1.565 0.702 1.96794 1.565 0.718 1.15794 2.395 0.718 1.62289 2.395 0.718 2.43289 1.565 0.718 1.96794" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_3_soffit" vertex="0 -0.74 -0.44875 2.43 -0.74 0.9125 2.43 0.74 0.9125 0 0.74 -0.44875 0 -0.74 0 2.43 -0.74 1.36125 2.43 0.74 1.36125 0 0.74 0" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_3_rail_-1_glass_0" vertex="-0.235 -0.718 0.149606 0.595 -0.718 0.61456 0.595 -0.718 1.42456 -0.235 -0.718 0.959606 -0.235 -0.702 0.149606 0.595 -0.702 0.61456 0.595 -0.702 1.42456 -0.235 -0.702 0.959606" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_3_rail_-1_glass_1" vertex="0.665 -0.718 0.653773 1.495 -0.718 1.11873 1.495 -0.718 1.92873 0.665 -0.718 1.46377 0.665 -0.702 0.653773 1.495 -0.702 1.11873 1.495 -0.702 1.92873 0.665 -0.702 1.46377" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_3_rail_-1_glass_2" vertex="1.565 -0.718 1.15794 2.395 -0.718 1.62289 2.395 -0.718 2.43289 1.565 -0.718 1.96794 1.565 -0.702 1.15794 2.395 -0.702 1.62289 2.395 -0.702 2.43289 1.565 -0.702 1.96794" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_3_rail_1_glass_0" vertex="-0.235 0.702 0.149606 0.595 0.702 0.61456 0.595 0.702 1.42456 -0.235 0.702 0.959606 -0.235 0.718 0.149606 0.595 0.718 0.61456 0.595 0.718 1.42456 -0.235 0.718 0.959606" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_3_rail_1_glass_1" vertex="0.665 0.702 0.653773 1.495 0.702 1.11873 1.495 0.702 1.92873 0.665 0.702 1.46377 0.665 0.718 0.653773 1.495 0.718 1.11873 1.495 0.718 1.92873 0.665 0.718 1.46377" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_3_rail_1_glass_2" vertex="1.565 0.702 1.15794 2.395 0.702 1.62289 2.395 0.702 2.43289 1.565 0.702 1.96794 1.565 0.718 1.15794 2.395 0.718 1.62289 2.395 0.718 2.43289 1.565 0.718 1.96794" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_4_soffit" vertex="0 -0.74 -0.44875 2.43 -0.74 0.9125 2.43 0.74 0.9125 0 0.74 -0.44875 0 -0.74 0 2.43 -0.74 1.36125 2.43 0.74 1.36125 0 0.74 0" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_4_rail_-1_glass_0" vertex="-0.235 -0.718 0.149606 0.595 -0.718 0.61456 0.595 -0.718 1.42456 -0.235 -0.718 0.959606 -0.235 -0.702 0.149606 0.595 -0.702 0.61456 0.595 -0.702 1.42456 -0.235 -0.702 0.959606" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_4_rail_-1_glass_1" vertex="0.665 -0.718 0.653773 1.495 -0.718 1.11873 1.495 -0.718 1.92873 0.665 -0.718 1.46377 0.665 -0.702 0.653773 1.495 -0.702 1.11873 1.495 -0.702 1.92873 0.665 -0.702 1.46377" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_4_rail_-1_glass_2" vertex="1.565 -0.718 1.15794 2.395 -0.718 1.62289 2.395 -0.718 2.43289 1.565 -0.718 1.96794 1.565 -0.702 1.15794 2.395 -0.702 1.62289 2.395 -0.702 2.43289 1.565 -0.702 1.96794" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_4_rail_1_glass_0" vertex="-0.235 0.702 0.149606 0.595 0.702 0.61456 0.595 0.702 1.42456 -0.235 0.702 0.959606 -0.235 0.718 0.149606 0.595 0.718 0.61456 0.595 0.718 1.42456 -0.235 0.718 0.959606" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_4_rail_1_glass_1" vertex="0.665 0.702 0.653773 1.495 0.702 1.11873 1.495 0.702 1.92873 0.665 0.702 1.46377 0.665 0.718 0.653773 1.495 0.718 1.11873 1.495 0.718 1.92873 0.665 0.718 1.46377" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="flight_4_rail_1_glass_2" vertex="1.565 0.702 1.15794 2.395 0.702 1.62289 2.395 0.702 2.43289 1.565 0.702 1.96794 1.565 0.718 1.15794 2.395 0.718 1.62289 2.395 0.718 2.43289 1.565 0.718 1.96794" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_1_side_-1_glass_0" vertex="2.465 -1.468 1.6425 3.33 -1.468 1.6425 3.33 -1.468 2.4525 2.465 -1.468 2.4525 2.465 -1.452 1.6425 3.33 -1.452 1.6425 3.33 -1.452 2.4525 2.465 -1.452 2.4525" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_1_side_-1_glass_1" vertex="3.4 -1.468 1.6425 4.265 -1.468 1.6425 4.265 -1.468 2.4525 3.4 -1.468 2.4525 3.4 -1.452 1.6425 4.265 -1.452 1.6425 4.265 -1.452 2.4525 3.4 -1.452 2.4525" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_1_side_1_glass_0" vertex="2.915 1.452 1.6425 3.555 1.452 1.6425 3.555 1.452 2.4525 2.915 1.452 2.4525 2.915 1.468 1.6425 3.555 1.468 1.6425 3.555 1.468 2.4525 2.915 1.468 2.4525" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_1_side_1_glass_1" vertex="3.625 1.452 1.6425 4.265 1.452 1.6425 4.265 1.452 2.4525 3.625 1.452 2.4525 3.625 1.468 1.6425 4.265 1.468 1.6425 4.265 1.468 2.4525 3.625 1.468 2.4525" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_1_end_glass_0" vertex="4.308 -1.425 1.6425 4.308 -0.765 1.6425 4.308 -0.765 2.4525 4.308 -1.425 2.4525 4.292 -1.425 1.6425 4.292 -0.765 1.6425 4.292 -0.765 2.4525 4.292 -1.425 2.4525" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_1_end_glass_1" vertex="4.308 -0.695 1.6425 4.308 -0.035 1.6425 4.308 -0.035 2.4525 4.308 -0.695 2.4525 4.292 -0.695 1.6425 4.292 -0.035 1.6425 4.292 -0.035 2.4525 4.292 -0.695 2.4525" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_1_end_glass_2" vertex="4.308 0.035 1.6425 4.308 0.695 1.6425 4.308 0.695 2.4525 4.308 0.035 2.4525 4.292 0.035 1.6425 4.292 0.695 1.6425 4.292 0.695 2.4525 4.292 0.035 2.4525" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_1_end_glass_3" vertex="4.308 0.765 1.6425 4.308 1.425 1.6425 4.308 1.425 2.4525 4.308 0.765 2.4525 4.292 0.765 1.6425 4.292 1.425 1.6425 4.292 1.425 2.4525 4.292 0.765 2.4525" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_1_inner_return_glass_0" vertex="2.46586 -0.0417503 1.6425 2.84694 0.0259973 1.6425 2.84694 0.0259973 2.4525 2.46586 -0.0417503 2.4525 2.46306 -0.0259973 1.6425 2.84414 0.0417503 1.6425 2.84414 0.0417503 2.4525 2.46306 -0.0259973 2.4525" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_2_side_-1_glass_0" vertex="-1.515 -1.468 3.155 -0.915 -1.468 3.155 -0.915 -1.468 3.965 -1.515 -1.468 3.965 -1.515 -1.452 3.155 -0.915 -1.452 3.155 -0.915 -1.452 3.965 -1.515 -1.452 3.965" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_2_side_-1_glass_1" vertex="-0.845 -1.468 3.155 -0.245 -1.468 3.155 -0.245 -1.468 3.965 -0.845 -1.468 3.965 -0.845 -1.452 3.155 -0.245 -1.452 3.155 -0.245 -1.452 3.965 -0.845 -1.452 3.965" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_2_side_1_glass_0" vertex="-1.515 1.452 3.155 -0.72 1.452 3.155 -0.72 1.452 3.965 -1.515 1.452 3.965 -1.515 1.468 3.155 -0.72 1.468 3.155 -0.72 1.468 3.965 -1.515 1.468 3.965" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_2_side_1_glass_1" vertex="-0.65 1.452 3.155 0.145 1.452 3.155 0.145 1.452 3.965 -0.65 1.452 3.965 -0.65 1.468 3.155 0.145 1.468 3.155 0.145 1.468 3.965 -0.65 1.468 3.965" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_2_end_glass_0" vertex="-1.542 -1.425 3.155 -1.542 -0.765 3.155 -1.542 -0.765 3.965 -1.542 -1.425 3.965 -1.558 -1.425 3.155 -1.558 -0.765 3.155 -1.558 -0.765 3.965 -1.558 -1.425 3.965" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_2_end_glass_1" vertex="-1.542 -0.695 3.155 -1.542 -0.035 3.155 -1.542 -0.035 3.965 -1.542 -0.695 3.965 -1.558 -0.695 3.155 -1.558 -0.035 3.155 -1.558 -0.035 3.965 -1.558 -0.695 3.965" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_2_end_glass_2" vertex="-1.542 0.035 3.155 -1.542 0.695 3.155 -1.542 0.695 3.965 -1.542 0.035 3.965 -1.558 0.035 3.155 -1.558 0.695 3.155 -1.558 0.695 3.965 -1.558 0.035 3.965" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_2_end_glass_3" vertex="-1.542 0.765 3.155 -1.542 1.425 3.155 -1.542 1.425 3.965 -1.542 0.765 3.965 -1.558 0.765 3.155 -1.558 1.425 3.155 -1.558 1.425 3.965 -1.558 0.765 3.965" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_2_inner_return_glass_0" vertex="0.144106 0.0408038 3.155 -0.177321 -0.0251301 3.155 -0.177321 -0.0251301 3.965 0.144106 0.0408038 3.965 0.147321 0.0251301 3.155 -0.174106 -0.0408038 3.155 -0.174106 -0.0408038 3.965 0.147321 0.0251301 3.965" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_3_side_-1_glass_0" vertex="2.525 -1.468 4.6675 3.36 -1.468 4.6675 3.36 -1.468 5.4775 2.525 -1.468 5.4775 2.525 -1.452 4.6675 3.36 -1.452 4.6675 3.36 -1.452 5.4775 2.525 -1.452 5.4775" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_3_side_-1_glass_1" vertex="3.43 -1.468 4.6675 4.265 -1.468 4.6675 4.265 -1.468 5.4775 3.43 -1.468 5.4775 3.43 -1.452 4.6675 4.265 -1.452 4.6675 4.265 -1.452 5.4775 3.43 -1.452 5.4775" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_3_side_1_glass_0" vertex="2.915 1.452 4.6675 3.555 1.452 4.6675 3.555 1.452 5.4775 2.915 1.452 5.4775 2.915 1.468 4.6675 3.555 1.468 4.6675 3.555 1.468 5.4775 2.915 1.468 5.4775" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_3_side_1_glass_1" vertex="3.625 1.452 4.6675 4.265 1.452 4.6675 4.265 1.452 5.4775 3.625 1.452 5.4775 3.625 1.468 4.6675 4.265 1.468 4.6675 4.265 1.468 5.4775 3.625 1.468 5.4775" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_3_end_glass_0" vertex="4.308 -1.425 4.6675 4.308 -0.765 4.6675 4.308 -0.765 5.4775 4.308 -1.425 5.4775 4.292 -1.425 4.6675 4.292 -0.765 4.6675 4.292 -0.765 5.4775 4.292 -1.425 5.4775" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_3_end_glass_1" vertex="4.308 -0.695 4.6675 4.308 -0.035 4.6675 4.308 -0.035 5.4775 4.308 -0.695 5.4775 4.292 -0.695 4.6675 4.292 -0.035 4.6675 4.292 -0.035 5.4775 4.292 -0.695 5.4775" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_3_end_glass_2" vertex="4.308 0.035 4.6675 4.308 0.695 4.6675 4.308 0.695 5.4775 4.308 0.035 5.4775 4.292 0.035 4.6675 4.292 0.695 4.6675 4.292 0.695 5.4775 4.292 0.035 5.4775" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_3_end_glass_3" vertex="4.308 0.765 4.6675 4.308 1.425 4.6675 4.308 1.425 5.4775 4.308 0.765 5.4775 4.292 0.765 4.6675 4.292 1.425 4.6675 4.292 1.425 5.4775 4.292 0.765 5.4775" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_3_inner_return_glass_0" vertex="2.52589 -0.0408038 4.6675 2.84732 0.0251301 4.6675 2.84732 0.0251301 5.4775 2.52589 -0.0408038 5.4775 2.52268 -0.0251301 4.6675 2.84411 0.0408038 4.6675 2.84411 0.0408038 5.4775 2.52268 -0.0251301 5.4775" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_4_side_-1_glass_0" vertex="-6.165 -1.468 6.18 -5.32357 -1.468 6.18 -5.32357 -1.468 6.99 -6.165 -1.468 6.99 -6.165 -1.452 6.18 -5.32357 -1.452 6.18 -5.32357 -1.452 6.99 -6.165 -1.452 6.99" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_4_side_-1_glass_1" vertex="-5.25357 -1.468 6.18 -4.41214 -1.468 6.18 -4.41214 -1.468 6.99 -5.25357 -1.468 6.99 -5.25357 -1.452 6.18 -4.41214 -1.452 6.18 -4.41214 -1.452 6.99 -5.25357 -1.452 6.99" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_4_side_-1_glass_2" vertex="-4.34214 -1.468 6.18 -3.50071 -1.468 6.18 -3.50071 -1.468 6.99 -4.34214 -1.468 6.99 -4.34214 -1.452 6.18 -3.50071 -1.452 6.18 -3.50071 -1.452 6.99 -4.34214 -1.452 6.99" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_4_side_-1_glass_3" vertex="-3.43071 -1.468 6.18 -2.58929 -1.468 6.18 -2.58929 -1.468 6.99 -3.43071 -1.468 6.99 -3.43071 -1.452 6.18 -2.58929 -1.452 6.18 -2.58929 -1.452 6.99 -3.43071 -1.452 6.99" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_4_side_-1_glass_4" vertex="-2.51929 -1.468 6.18 -1.67786 -1.468 6.18 -1.67786 -1.468 6.99 -2.51929 -1.468 6.99 -2.51929 -1.452 6.18 -1.67786 -1.452 6.18 -1.67786 -1.452 6.99 -2.51929 -1.452 6.99" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_4_side_-1_glass_5" vertex="-1.60786 -1.468 6.18 -0.766429 -1.468 6.18 -0.766429 -1.468 6.99 -1.60786 -1.468 6.99 -1.60786 -1.452 6.18 -0.766429 -1.452 6.18 -0.766429 -1.452 6.99 -1.60786 -1.452 6.99" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_4_side_-1_glass_6" vertex="-0.696429 -1.468 6.18 0.145 -1.468 6.18 0.145 -1.468 6.99 -0.696429 -1.468 6.99 -0.696429 -1.452 6.18 0.145 -1.452 6.18 0.145 -1.452 6.99 -0.696429 -1.452 6.99" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_4_side_1_glass_0" vertex="-6.165 1.452 6.18 -5.32357 1.452 6.18 -5.32357 1.452 6.99 -6.165 1.452 6.99 -6.165 1.468 6.18 -5.32357 1.468 6.18 -5.32357 1.468 6.99 -6.165 1.468 6.99" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_4_side_1_glass_1" vertex="-5.25357 1.452 6.18 -4.41214 1.452 6.18 -4.41214 1.452 6.99 -5.25357 1.452 6.99 -5.25357 1.468 6.18 -4.41214 1.468 6.18 -4.41214 1.468 6.99 -5.25357 1.468 6.99" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_4_side_1_glass_2" vertex="-4.34214 1.452 6.18 -3.50071 1.452 6.18 -3.50071 1.452 6.99 -4.34214 1.452 6.99 -4.34214 1.468 6.18 -3.50071 1.468 6.18 -3.50071 1.468 6.99 -4.34214 1.468 6.99" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_4_side_1_glass_3" vertex="-3.43071 1.452 6.18 -2.58929 1.452 6.18 -2.58929 1.452 6.99 -3.43071 1.452 6.99 -3.43071 1.468 6.18 -2.58929 1.468 6.18 -2.58929 1.468 6.99 -3.43071 1.468 6.99" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_4_side_1_glass_4" vertex="-2.51929 1.452 6.18 -1.67786 1.452 6.18 -1.67786 1.452 6.99 -2.51929 1.452 6.99 -2.51929 1.468 6.18 -1.67786 1.468 6.18 -1.67786 1.468 6.99 -2.51929 1.468 6.99" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_4_side_1_glass_5" vertex="-1.60786 1.452 6.18 -0.766429 1.452 6.18 -0.766429 1.452 6.99 -1.60786 1.452 6.99 -1.60786 1.468 6.18 -0.766429 1.468 6.18 -0.766429 1.468 6.99 -1.60786 1.468 6.99" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="landing_4_side_1_glass_6" vertex="-0.696429 1.452 6.18 0.145 1.452 6.18 0.145 1.452 6.99 -0.696429 1.452 6.99 -0.696429 1.468 6.18 0.145 1.468 6.18 0.145 1.468 6.99 -0.696429 1.468 6.99" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="bridge_opening_guard_glass_0" vertex="0.188 -1.425 6.18 0.188 -0.785 6.18 0.188 -0.785 6.99 0.188 -1.425 6.99 0.172 -1.425 6.18 0.172 -0.785 6.18 0.172 -0.785 6.99 0.172 -1.425 6.99" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+    <mesh name="bridge_opening_guard_glass_1" vertex="0.188 -0.715 6.18 0.188 -0.075 6.18 0.188 -0.075 6.99 0.188 -0.715 6.99 0.172 -0.715 6.18 0.172 -0.075 6.18 0.172 -0.075 6.99 0.172 -0.715 6.99" face="0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7"/>
+  </asset>
+
+  <worldbody>
+    <geom name="pavement" size="7.2 4.3 0.1" pos="-0.8 0 -0.1" type="box" material="paving"/>
+    <geom name="column_0_-1" size="0.145 2.725" pos="-1.32 -1.28 2.725" type="cylinder" material="column"/>
+    <geom name="plinth_0_-1" size="0.245 0.245 0.1" pos="-1.32 -1.28 0.1" type="box" material="stone_1"/>
+    <geom name="column_0_1" size="0.145 2.725" pos="-1.32 1.28 2.725" type="cylinder" material="column"/>
+    <geom name="plinth_0_1" size="0.245 0.245 0.1" pos="-1.32 1.28 0.1" type="box" material="stone_1"/>
+    <geom name="column_1_-1" size="0.145 1.96875" pos="4.06 -1.28 1.96875" type="cylinder" material="column"/>
+    <geom name="plinth_1_-1" size="0.245 0.245 0.1" pos="4.06 -1.28 0.1" type="box" material="stone_1"/>
+    <geom name="column_1_1" size="0.145 1.96875" pos="4.06 1.28 1.96875" type="cylinder" material="column"/>
+    <geom name="plinth_1_1" size="0.245 0.245 0.1" pos="4.06 1.28 0.1" type="box" material="stone_1"/>
+    <geom size="0.11 1.25" pos="-6.02 -1.32 7.3" type="cylinder" group="1" material="metal"/>
+    <geom size="0.11 1.25" pos="-6.02 1.32 7.3" type="cylinder" group="1" material="metal"/>
+    <geom size="0.11 1.25" pos="-3.3 -1.32 7.3" type="cylinder" group="1" material="metal"/>
+    <geom size="0.11 1.25" pos="-3.3 1.32 7.3" type="cylinder" group="1" material="metal"/>
+    <geom name="canopy_edge_-1" size="1.65 0.065 0.15" pos="-4.8 -1.54 8.65" type="box" group="1" material="metal"/>
+    <geom name="canopy_edge_1" size="1.65 0.065 0.15" pos="-4.8 1.54 8.65" type="box" group="1" material="metal"/>
+    <geom name="canopy_louver_0" size="0.025 1.56 0.07" pos="-6.4 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_1" size="0.025 1.56 0.07" pos="-6.24 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_2" size="0.025 1.56 0.07" pos="-6.08 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_3" size="0.025 1.56 0.07" pos="-5.92 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_4" size="0.025 1.56 0.07" pos="-5.76 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_5" size="0.025 1.56 0.07" pos="-5.6 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_6" size="0.025 1.56 0.07" pos="-5.44 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_7" size="0.025 1.56 0.07" pos="-5.28 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_8" size="0.025 1.56 0.07" pos="-5.12 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_9" size="0.025 1.56 0.07" pos="-4.96 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_10" size="0.025 1.56 0.07" pos="-4.8 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_11" size="0.025 1.56 0.07" pos="-4.64 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_12" size="0.025 1.56 0.07" pos="-4.48 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_13" size="0.025 1.56 0.07" pos="-4.32 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_14" size="0.025 1.56 0.07" pos="-4.16 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_15" size="0.025 1.56 0.07" pos="-4 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_16" size="0.025 1.56 0.07" pos="-3.84 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_17" size="0.025 1.56 0.07" pos="-3.68 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_18" size="0.025 1.56 0.07" pos="-3.52 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_19" size="0.025 1.56 0.07" pos="-3.36 0 8.71" type="box" group="1" material="column"/>
+    <geom name="canopy_louver_20" size="0.025 1.56 0.07" pos="-3.2 0 8.71" type="box" group="1" material="column"/>
+    <geom name="drain_-1" size="0.23 0.23 0.001" pos="-0.28 -1.61 0.001" type="box" contype="0" conaffinity="0" group="2" material="metal"/>
+    <geom name="drain_-1_slot_0" size="0.01 0.2 0.0005" pos="-0.46 -1.61 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_-1_slot_1" size="0.01 0.2 0.0005" pos="-0.415 -1.61 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_-1_slot_2" size="0.01 0.2 0.0005" pos="-0.37 -1.61 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_-1_slot_3" size="0.01 0.2 0.0005" pos="-0.325 -1.61 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_-1_slot_4" size="0.01 0.2 0.0005" pos="-0.28 -1.61 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_-1_slot_5" size="0.01 0.2 0.0005" pos="-0.235 -1.61 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_-1_slot_6" size="0.01 0.2 0.0005" pos="-0.19 -1.61 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_-1_slot_7" size="0.01 0.2 0.0005" pos="-0.145 -1.61 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_-1_slot_8" size="0.01 0.2 0.0005" pos="-0.1 -1.61 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_1" size="0.23 0.23 0.001" pos="-0.28 0.11 0.001" type="box" contype="0" conaffinity="0" group="2" material="metal"/>
+    <geom name="drain_1_slot_0" size="0.01 0.2 0.0005" pos="-0.46 0.11 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_1_slot_1" size="0.01 0.2 0.0005" pos="-0.415 0.11 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_1_slot_2" size="0.01 0.2 0.0005" pos="-0.37 0.11 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_1_slot_3" size="0.01 0.2 0.0005" pos="-0.325 0.11 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_1_slot_4" size="0.01 0.2 0.0005" pos="-0.28 0.11 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_1_slot_5" size="0.01 0.2 0.0005" pos="-0.235 0.11 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_1_slot_6" size="0.01 0.2 0.0005" pos="-0.19 0.11 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_1_slot_7" size="0.01 0.2 0.0005" pos="-0.145 0.11 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="drain_1_slot_8" size="0.01 0.2 0.0005" pos="-0.1 0.11 0.0025" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_1_slab" size="0.935 1.5 0.282" pos="3.365 0 1.1945" type="box" material="cladding"/>
+    <geom name="landing_1_stone" size="0.935 1.475 0.018" pos="3.365 0 1.4945" type="box" material="paving"/>
+    <geom name="landing_1_side_-1_post_0" size="0.033 0.033 0.51" pos="2.43 -1.46 2.0225" type="box" material="metal"/>
+    <geom name="landing_1_side_-1_glass_0" pos="-1.55431e-14 7.77156e-15 -1.11022e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_1_side_-1_glass_0"/>
+    <geom name="landing_1_side_-1_post_1" size="0.033 0.033 0.51" pos="3.365 -1.46 2.0225" type="box" material="metal"/>
+    <geom name="landing_1_side_-1_glass_1" pos="-2.04281e-14 7.77156e-15 -1.11022e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_1_side_-1_glass_1"/>
+    <geom name="landing_1_side_-1_post_2" size="0.033 0.033 0.51" pos="4.3 -1.46 2.0225" type="box" material="metal"/>
+    <geom name="landing_1_side_-1_cap" size="0.95 0.044 0.025" pos="3.365 -1.46 2.5275" type="box" material="metal"/>
+    <geom name="landing_1_side_-1_toe" size="0.95 0.044 0.055" pos="3.365 -1.46 1.5875" type="box" material="metal"/>
+    <geom name="landing_1_side_1_post_0" size="0.033 0.033 0.51" pos="2.88 1.46 2.0225" type="box" material="metal"/>
+    <geom name="landing_1_side_1_glass_0" pos="-8.43769e-15 -3.9968e-15 -5.32907e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_1_side_1_glass_0"/>
+    <geom name="landing_1_side_1_post_1" size="0.033 0.033 0.51" pos="3.59 1.46 2.0225" type="box" material="metal"/>
+    <geom name="landing_1_side_1_glass_1" pos="-1.06581e-14 -3.9968e-15 -5.32907e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_1_side_1_glass_1"/>
+    <geom name="landing_1_side_1_post_2" size="0.033 0.033 0.51" pos="4.3 1.46 2.0225" type="box" material="metal"/>
+    <geom name="landing_1_side_1_cap" size="0.725 0.044 0.025" pos="3.59 1.46 2.5275" type="box" material="metal"/>
+    <geom name="landing_1_side_1_toe" size="0.725 0.044 0.055" pos="3.59 1.46 1.5875" type="box" material="metal"/>
+    <geom name="landing_1_end_post_0" size="0.033 0.033 0.51" pos="4.3 -1.46 2.0225" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_1_end_glass_0" type="mesh" material="glass" mesh="landing_1_end_glass_0"/>
+    <geom name="landing_1_end_post_1" size="0.033 0.033 0.51" pos="4.3 -0.73 2.0225" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_1_end_glass_1" type="mesh" material="glass" mesh="landing_1_end_glass_1"/>
+    <geom name="landing_1_end_post_2" size="0.033 0.033 0.51" pos="4.3 0 2.0225" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_1_end_glass_2" type="mesh" material="glass" mesh="landing_1_end_glass_2"/>
+    <geom name="landing_1_end_post_3" size="0.033 0.033 0.51" pos="4.3 0.73 2.0225" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_1_end_glass_3" type="mesh" material="glass" mesh="landing_1_end_glass_3"/>
+    <geom name="landing_1_end_post_4" size="0.033 0.033 0.51" pos="4.3 1.46 2.0225" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_1_end_cap" size="1.475 0.044 0.025" pos="4.3 0 2.5275" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_1_end_toe" size="1.475 0.044 0.055" pos="4.3 0 1.5875" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_1_inner_return_post_0" size="0.033 0.033 0.51" pos="2.43 -0.04 2.0225" quat="0.996133 0 0 0.0878564" type="box" material="metal"/>
+    <geom name="landing_1_inner_return_glass_0" pos="-8.43769e-15 0 -6.21725e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_1_inner_return_glass_0"/>
+    <geom name="landing_1_inner_return_post_1" size="0.033 0.033 0.51" pos="2.88 0.04 2.0225" quat="0.996133 0 0 0.0878564" type="box" material="metal"/>
+    <geom name="landing_1_inner_return_cap" size="0.243528 0.044 0.025" pos="2.655 0 2.5275" quat="0.996133 0 0 0.0878564" type="box" material="metal"/>
+    <geom name="landing_1_inner_return_toe" size="0.243528 0.044 0.055" pos="2.655 0 1.5875" quat="0.996133 0 0 0.0878564" type="box" material="metal"/>
+    <geom name="landing_1_soffit_joint_0" size="0.002 1.49 0.001" pos="3.03 0 0.9115" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_1_soffit_joint_1" size="0.002 1.49 0.001" pos="3.63 0 0.9115" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_1_soffit_joint_2" size="0.002 1.49 0.001" pos="4.23 0 0.9115" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_2_slab" size="0.865 1.5 0.282" pos="-0.685 0 2.707" type="box" material="cladding"/>
+    <geom name="landing_2_stone" size="0.865 1.475 0.018" pos="-0.685 0 3.007" type="box" material="paving"/>
+    <geom name="landing_2_side_-1_post_0" size="0.033 0.033 0.51" pos="-1.55 -1.46 3.535" type="box" material="metal"/>
+    <geom name="landing_2_side_-1_glass_0" pos="3.33067e-15 3.9968e-15 -9.32587e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_2_side_-1_glass_0"/>
+    <geom name="landing_2_side_-1_post_1" size="0.033 0.033 0.51" pos="-0.88 -1.46 3.535" type="box" material="metal"/>
+    <geom name="landing_2_side_-1_glass_1" pos="1.44329e-15 3.9968e-15 -9.32587e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_2_side_-1_glass_1"/>
+    <geom name="landing_2_side_-1_post_2" size="0.033 0.033 0.51" pos="-0.21 -1.46 3.535" type="box" material="metal"/>
+    <geom name="landing_2_side_-1_cap" size="0.685 0.044 0.025" pos="-0.88 -1.46 4.04" type="box" material="metal"/>
+    <geom name="landing_2_side_-1_toe" size="0.685 0.044 0.055" pos="-0.88 -1.46 3.1" type="box" material="metal"/>
+    <geom name="landing_2_side_1_post_0" size="0.033 0.033 0.51" pos="-1.55 1.46 3.535" type="box" material="metal"/>
+    <geom name="landing_2_side_1_glass_0" pos="2.88658e-15 -3.9968e-15 -9.32587e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_2_side_1_glass_0"/>
+    <geom name="landing_2_side_1_post_1" size="0.033 0.033 0.51" pos="-0.685 1.46 3.535" type="box" material="metal"/>
+    <geom name="landing_2_side_1_glass_1" pos="6.66134e-16 -3.9968e-15 -9.32587e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_2_side_1_glass_1"/>
+    <geom name="landing_2_side_1_post_2" size="0.033 0.033 0.51" pos="0.18 1.46 3.535" type="box" material="metal"/>
+    <geom name="landing_2_side_1_cap" size="0.88 0.044 0.025" pos="-0.685 1.46 4.04" type="box" material="metal"/>
+    <geom name="landing_2_side_1_toe" size="0.88 0.044 0.055" pos="-0.685 1.46 3.1" type="box" material="metal"/>
+    <geom name="landing_2_end_post_0" size="0.033 0.033 0.51" pos="-1.55 -1.46 3.535" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_2_end_glass_0" type="mesh" material="glass" mesh="landing_2_end_glass_0"/>
+    <geom name="landing_2_end_post_1" size="0.033 0.033 0.51" pos="-1.55 -0.73 3.535" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_2_end_glass_1" type="mesh" material="glass" mesh="landing_2_end_glass_1"/>
+    <geom name="landing_2_end_post_2" size="0.033 0.033 0.51" pos="-1.55 0 3.535" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_2_end_glass_2" type="mesh" material="glass" mesh="landing_2_end_glass_2"/>
+    <geom name="landing_2_end_post_3" size="0.033 0.033 0.51" pos="-1.55 0.73 3.535" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_2_end_glass_3" type="mesh" material="glass" mesh="landing_2_end_glass_3"/>
+    <geom name="landing_2_end_post_4" size="0.033 0.033 0.51" pos="-1.55 1.46 3.535" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_2_end_cap" size="1.475 0.044 0.025" pos="-1.55 0 4.04" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_2_end_toe" size="1.475 0.044 0.055" pos="-1.55 0 3.1" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_2_inner_return_post_0" size="0.033 0.033 0.51" pos="0.18 0.04 3.535" quat="0.100988 0 0 -0.994888" type="box" material="metal"/>
+    <geom name="landing_2_inner_return_glass_0" pos="5.37764e-17 0 -1.24345e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_2_inner_return_glass_0"/>
+    <geom name="landing_2_inner_return_post_1" size="0.033 0.033 0.51" pos="-0.21 -0.04 3.535" quat="0.100988 0 0 -0.994888" type="box" material="metal"/>
+    <geom name="landing_2_inner_return_cap" size="0.21406 0.044 0.025" pos="-0.015 0 4.04" quat="0.100988 0 0 -0.994888" type="box" material="metal"/>
+    <geom name="landing_2_inner_return_toe" size="0.21406 0.044 0.055" pos="-0.015 0 3.1" quat="0.100988 0 0 -0.994888" type="box" material="metal"/>
+    <geom name="landing_2_soffit_joint_0" size="0.002 1.49 0.001" pos="-0.95 0 2.424" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_2_soffit_joint_1" size="0.002 1.49 0.001" pos="-0.35 0 2.424" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_3_slab" size="0.905 1.5 0.282" pos="3.395 0 4.2195" type="box" material="cladding"/>
+    <geom name="landing_3_stone" size="0.905 1.475 0.018" pos="3.395 0 4.5195" type="box" material="paving"/>
+    <geom name="landing_3_side_-1_post_0" size="0.033 0.033 0.51" pos="2.49 -1.46 5.0475" type="box" material="metal"/>
+    <geom name="landing_3_side_-1_glass_0" pos="-1.55431e-14 7.77156e-15 -2.66454e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_3_side_-1_glass_0"/>
+    <geom name="landing_3_side_-1_post_1" size="0.033 0.033 0.51" pos="3.395 -1.46 5.0475" type="box" material="metal"/>
+    <geom name="landing_3_side_-1_glass_1" pos="-2.04281e-14 7.77156e-15 -2.66454e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_3_side_-1_glass_1"/>
+    <geom name="landing_3_side_-1_post_2" size="0.033 0.033 0.51" pos="4.3 -1.46 5.0475" type="box" material="metal"/>
+    <geom name="landing_3_side_-1_cap" size="0.92 0.044 0.025" pos="3.395 -1.46 5.5525" type="box" material="metal"/>
+    <geom name="landing_3_side_-1_toe" size="0.92 0.044 0.055" pos="3.395 -1.46 4.6125" type="box" material="metal"/>
+    <geom name="landing_3_side_1_post_0" size="0.033 0.033 0.51" pos="2.88 1.46 5.0475" type="box" material="metal"/>
+    <geom name="landing_3_side_1_glass_0" pos="-8.43769e-15 -3.9968e-15 -1.33227e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_3_side_1_glass_0"/>
+    <geom name="landing_3_side_1_post_1" size="0.033 0.033 0.51" pos="3.59 1.46 5.0475" type="box" material="metal"/>
+    <geom name="landing_3_side_1_glass_1" pos="-1.06581e-14 -3.9968e-15 -1.33227e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_3_side_1_glass_1"/>
+    <geom name="landing_3_side_1_post_2" size="0.033 0.033 0.51" pos="4.3 1.46 5.0475" type="box" material="metal"/>
+    <geom name="landing_3_side_1_cap" size="0.725 0.044 0.025" pos="3.59 1.46 5.5525" type="box" material="metal"/>
+    <geom name="landing_3_side_1_toe" size="0.725 0.044 0.055" pos="3.59 1.46 4.6125" type="box" material="metal"/>
+    <geom name="landing_3_end_post_0" size="0.033 0.033 0.51" pos="4.3 -1.46 5.0475" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_3_end_glass_0" type="mesh" material="glass" mesh="landing_3_end_glass_0"/>
+    <geom name="landing_3_end_post_1" size="0.033 0.033 0.51" pos="4.3 -0.73 5.0475" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_3_end_glass_1" type="mesh" material="glass" mesh="landing_3_end_glass_1"/>
+    <geom name="landing_3_end_post_2" size="0.033 0.033 0.51" pos="4.3 0 5.0475" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_3_end_glass_2" type="mesh" material="glass" mesh="landing_3_end_glass_2"/>
+    <geom name="landing_3_end_post_3" size="0.033 0.033 0.51" pos="4.3 0.73 5.0475" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_3_end_glass_3" type="mesh" material="glass" mesh="landing_3_end_glass_3"/>
+    <geom name="landing_3_end_post_4" size="0.033 0.033 0.51" pos="4.3 1.46 5.0475" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_3_end_cap" size="1.475 0.044 0.025" pos="4.3 0 5.5525" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_3_end_toe" size="1.475 0.044 0.055" pos="4.3 0 4.6125" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_3_inner_return_post_0" size="0.033 0.033 0.51" pos="2.49 -0.04 5.0475" quat="0.994888 0 0 0.100988" type="box" material="metal"/>
+    <geom name="landing_3_inner_return_glass_0" pos="-9.32587e-15 0 -1.77636e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_3_inner_return_glass_0"/>
+    <geom name="landing_3_inner_return_post_1" size="0.033 0.033 0.51" pos="2.88 0.04 5.0475" quat="0.994888 0 0 0.100988" type="box" material="metal"/>
+    <geom name="landing_3_inner_return_cap" size="0.21406 0.044 0.025" pos="2.685 0 5.5525" quat="0.994888 0 0 0.100988" type="box" material="metal"/>
+    <geom name="landing_3_inner_return_toe" size="0.21406 0.044 0.055" pos="2.685 0 4.6125" quat="0.994888 0 0 0.100988" type="box" material="metal"/>
+    <geom name="landing_3_soffit_joint_0" size="0.002 1.49 0.001" pos="3.09 0 3.9365" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_3_soffit_joint_1" size="0.002 1.49 0.001" pos="3.69 0 3.9365" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_3_soffit_joint_2" size="0.002 1.49 0.001" pos="4.29 0 3.9365" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_4_slab" size="3.19 1.5 0.282" pos="-3.01 0 5.732" type="box" material="cladding"/>
+    <geom name="landing_4_stone" size="3.19 1.475 0.018" pos="-3.01 0 6.032" type="box" material="paving"/>
+    <geom name="landing_4_side_-1_post_0" size="0.033 0.033 0.51" pos="-6.2 -1.46 6.56" type="box" material="metal"/>
+    <geom name="landing_4_side_-1_glass_0" pos="3.01981e-14 7.77156e-15 -3.55271e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_4_side_-1_glass_0"/>
+    <geom name="landing_4_side_-1_post_1" size="0.033 0.033 0.51" pos="-5.28857 -1.46 6.56" type="box" material="metal"/>
+    <geom name="landing_4_side_-1_glass_1" pos="2.57572e-14 7.77156e-15 -3.55271e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_4_side_-1_glass_1"/>
+    <geom name="landing_4_side_-1_post_2" size="0.033 0.033 0.51" pos="-4.37714 -1.46 6.56" type="box" material="metal"/>
+    <geom name="landing_4_side_-1_glass_2" pos="2.08722e-14 7.77156e-15 -3.55271e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_4_side_-1_glass_2"/>
+    <geom name="landing_4_side_-1_post_3" size="0.033 0.033 0.51" pos="-3.46571 -1.46 6.56" type="box" material="metal"/>
+    <geom name="landing_4_side_-1_glass_3" pos="1.59872e-14 7.77156e-15 -3.55271e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_4_side_-1_glass_3"/>
+    <geom name="landing_4_side_-1_post_4" size="0.033 0.033 0.51" pos="-2.55429 -1.46 6.56" type="box" material="metal"/>
+    <geom name="landing_4_side_-1_glass_4" pos="1.11022e-14 7.77156e-15 -3.55271e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_4_side_-1_glass_4"/>
+    <geom name="landing_4_side_-1_post_5" size="0.033 0.033 0.51" pos="-1.64286 -1.46 6.56" type="box" material="metal"/>
+    <geom name="landing_4_side_-1_glass_5" pos="6.21725e-15 7.77156e-15 -3.55271e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_4_side_-1_glass_5"/>
+    <geom name="landing_4_side_-1_post_6" size="0.033 0.033 0.51" pos="-0.731429 -1.46 6.56" type="box" material="metal"/>
+    <geom name="landing_4_side_-1_glass_6" pos="1.44329e-15 7.77156e-15 -3.55271e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_4_side_-1_glass_6"/>
+    <geom name="landing_4_side_-1_post_7" size="0.033 0.033 0.51" pos="0.18 -1.46 6.56" type="box" material="metal"/>
+    <geom name="landing_4_side_-1_cap" size="3.205 0.044 0.025" pos="-3.01 -1.46 7.065" type="box" material="metal"/>
+    <geom name="landing_4_side_-1_toe" size="3.205 0.044 0.055" pos="-3.01 -1.46 6.125" type="box" material="metal"/>
+    <geom name="landing_4_side_1_post_0" size="0.033 0.033 0.51" pos="-6.2 1.46 6.56" type="box" material="metal"/>
+    <geom name="landing_4_side_1_glass_0" pos="3.01981e-14 -7.77156e-15 -3.55271e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_4_side_1_glass_0"/>
+    <geom name="landing_4_side_1_post_1" size="0.033 0.033 0.51" pos="-5.28857 1.46 6.56" type="box" material="metal"/>
+    <geom name="landing_4_side_1_glass_1" pos="2.57572e-14 -7.77156e-15 -3.55271e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_4_side_1_glass_1"/>
+    <geom name="landing_4_side_1_post_2" size="0.033 0.033 0.51" pos="-4.37714 1.46 6.56" type="box" material="metal"/>
+    <geom name="landing_4_side_1_glass_2" pos="2.08722e-14 -7.77156e-15 -3.55271e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_4_side_1_glass_2"/>
+    <geom name="landing_4_side_1_post_3" size="0.033 0.033 0.51" pos="-3.46571 1.46 6.56" type="box" material="metal"/>
+    <geom name="landing_4_side_1_glass_3" pos="1.59872e-14 -7.77156e-15 -3.55271e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_4_side_1_glass_3"/>
+    <geom name="landing_4_side_1_post_4" size="0.033 0.033 0.51" pos="-2.55429 1.46 6.56" type="box" material="metal"/>
+    <geom name="landing_4_side_1_glass_4" pos="1.11022e-14 -7.77156e-15 -3.55271e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_4_side_1_glass_4"/>
+    <geom name="landing_4_side_1_post_5" size="0.033 0.033 0.51" pos="-1.64286 1.46 6.56" type="box" material="metal"/>
+    <geom name="landing_4_side_1_glass_5" pos="6.21725e-15 -7.77156e-15 -3.55271e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_4_side_1_glass_5"/>
+    <geom name="landing_4_side_1_post_6" size="0.033 0.033 0.51" pos="-0.731429 1.46 6.56" type="box" material="metal"/>
+    <geom name="landing_4_side_1_glass_6" pos="1.44329e-15 -7.77156e-15 -3.55271e-14" quat="1 0 0 0" type="mesh" material="glass" mesh="landing_4_side_1_glass_6"/>
+    <geom name="landing_4_side_1_post_7" size="0.033 0.033 0.51" pos="0.18 1.46 6.56" type="box" material="metal"/>
+    <geom name="landing_4_side_1_cap" size="3.205 0.044 0.025" pos="-3.01 1.46 7.065" type="box" material="metal"/>
+    <geom name="landing_4_side_1_toe" size="3.205 0.044 0.055" pos="-3.01 1.46 6.125" type="box" material="metal"/>
+    <geom name="bridge_opening_guard_post_0" size="0.033 0.033 0.51" pos="0.18 -1.46 6.56" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="bridge_opening_guard_glass_0" type="mesh" material="glass" mesh="bridge_opening_guard_glass_0"/>
+    <geom name="bridge_opening_guard_post_1" size="0.033 0.033 0.51" pos="0.18 -0.75 6.56" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="bridge_opening_guard_glass_1" type="mesh" material="glass" mesh="bridge_opening_guard_glass_1"/>
+    <geom name="bridge_opening_guard_post_2" size="0.033 0.033 0.51" pos="0.18 -0.04 6.56" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="bridge_opening_guard_cap" size="0.725 0.044 0.025" pos="0.18 -0.75 7.065" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="bridge_opening_guard_toe" size="0.725 0.044 0.055" pos="0.18 -0.75 6.125" quat="0.707107 0 0 0.707107" type="box" material="metal"/>
+    <geom name="landing_4_soffit_joint_0" size="0.002 1.49 0.001" pos="-5.6 0 5.449" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_4_soffit_joint_1" size="0.002 1.49 0.001" pos="-5 0 5.449" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_4_soffit_joint_2" size="0.002 1.49 0.001" pos="-4.4 0 5.449" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_4_soffit_joint_3" size="0.002 1.49 0.001" pos="-3.8 0 5.449" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_4_soffit_joint_4" size="0.002 1.49 0.001" pos="-3.2 0 5.449" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_4_soffit_joint_5" size="0.002 1.49 0.001" pos="-2.6 0 5.449" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_4_soffit_joint_6" size="0.002 1.49 0.001" pos="-2 0 5.449" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_4_soffit_joint_7" size="0.002 1.49 0.001" pos="-1.4 0 5.449" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_4_soffit_joint_8" size="0.002 1.49 0.001" pos="-0.8 0 5.449" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <geom name="landing_4_soffit_joint_9" size="0.002 1.49 0.001" pos="-0.2 0 5.449" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+    <site name="ground_entry" size="0.06" pos="-0.9 -0.75 0" group="5" rgba="0.2 0.7 0.6 1"/>
+    <site name="landing_1" size="0.06" pos="3.4 0 1.5125" group="5" rgba="0.2 0.7 0.6 1"/>
+    <site name="landing_2" size="0.06" pos="-0.72 0 3.025" group="5" rgba="0.2 0.7 0.6 1"/>
+    <site name="landing_3" size="0.06" pos="3.4 0 4.5375" group="5" rgba="0.2 0.7 0.6 1"/>
+    <site name="bridge_exit" size="0.06" pos="-5.4 0 6.05" group="5" rgba="0.2 0.7 0.6 1"/>
+    <light pos="-4 -6 12" dir="0.336861 0.421076 -0.842152" ambient="0.18 0.18 0.18" diffuse="0.85 0.82 0.74" type="directional"/>
+    <body name="flight_1" pos="0 -0.75 0">
+      <geom name="flight_1_soffit" pos="-1.08802e-14 0 -4.05231e-15" quat="1 0 0 0" type="mesh" material="cladding" mesh="flight_1_soffit"/>
+      <geom name="flight_1_tread_1" size="0.135 0.7 0.075625" pos="0.135 0 0.075625" type="box" material="stone_0"/>
+      <geom name="flight_1_groove_0_0" size="0.002 0.675 0.0005" pos="0.025 0 0.15175" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_groove_0_1" size="0.002 0.675 0.0005" pos="0.038 0 0.15175" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_tread_2" size="0.135 0.7 0.075625" pos="0.405 0 0.226875" type="box" material="stone_1"/>
+      <geom name="flight_1_groove_1_0" size="0.002 0.675 0.0005" pos="0.295 0 0.303" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_groove_1_1" size="0.002 0.675 0.0005" pos="0.308 0 0.303" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_tread_3" size="0.135 0.7 0.075625" pos="0.675 0 0.378125" type="box" material="stone_2"/>
+      <geom name="flight_1_groove_2_0" size="0.002 0.675 0.0005" pos="0.565 0 0.45425" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_groove_2_1" size="0.002 0.675 0.0005" pos="0.578 0 0.45425" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_tread_4" size="0.135 0.7 0.075625" pos="0.945 0 0.529375" type="box" material="stone_0"/>
+      <geom name="flight_1_groove_3_0" size="0.002 0.675 0.0005" pos="0.835 0 0.6055" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_groove_3_1" size="0.002 0.675 0.0005" pos="0.848 0 0.6055" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_tread_5" size="0.135 0.7 0.075625" pos="1.215 0 0.680625" type="box" material="stone_1"/>
+      <geom name="flight_1_groove_4_0" size="0.002 0.675 0.0005" pos="1.105 0 0.75675" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_groove_4_1" size="0.002 0.675 0.0005" pos="1.118 0 0.75675" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_tread_6" size="0.135 0.7 0.075625" pos="1.485 0 0.831875" type="box" material="stone_2"/>
+      <geom name="flight_1_groove_5_0" size="0.002 0.675 0.0005" pos="1.375 0 0.908" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_groove_5_1" size="0.002 0.675 0.0005" pos="1.388 0 0.908" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_tread_7" size="0.135 0.7 0.075625" pos="1.755 0 0.983125" type="box" material="stone_0"/>
+      <geom name="flight_1_groove_6_0" size="0.002 0.675 0.0005" pos="1.645 0 1.05925" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_groove_6_1" size="0.002 0.675 0.0005" pos="1.658 0 1.05925" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_tread_8" size="0.135 0.7 0.075625" pos="2.025 0 1.13437" type="box" material="stone_1"/>
+      <geom name="flight_1_groove_7_0" size="0.002 0.675 0.0005" pos="1.915 0 1.2105" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_groove_7_1" size="0.002 0.675 0.0005" pos="1.928 0 1.2105" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_tread_9" size="0.135 0.7 0.075625" pos="2.295 0 1.28563" type="box" material="stone_2"/>
+      <geom name="flight_1_groove_8_0" size="0.002 0.675 0.0005" pos="2.185 0 1.36175" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_groove_8_1" size="0.002 0.675 0.0005" pos="2.198 0 1.36175" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_1_rail_-1_post_0" size="0.033 0.033 0.51" pos="-0.27 -0.71 0.51" type="box" material="metal"/>
+      <geom name="flight_1_rail_-1_glass_0" pos="-4.71845e-16 1.88738e-15 -2.10942e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_1_rail_-1_glass_0"/>
+      <geom name="flight_1_rail_-1_post_1" size="0.033 0.033 0.51" pos="0.63 -0.71 1.01417" type="box" material="metal"/>
+      <geom name="flight_1_rail_-1_glass_1" pos="-3.33067e-15 2.22045e-15 -3.9968e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_1_rail_-1_glass_1"/>
+      <geom name="flight_1_rail_-1_post_2" size="0.033 0.033 0.51" pos="1.53 -0.71 1.51833" type="box" material="metal"/>
+      <geom name="flight_1_rail_-1_glass_2" pos="-7.10543e-15 2.55351e-15 -6.43929e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_1_rail_-1_glass_2"/>
+      <geom name="flight_1_rail_-1_post_3" size="0.033 0.033 0.51" pos="2.43 -0.71 2.0225" type="box" material="metal"/>
+      <geom name="flight_1_rail_-1_cap" size="1.56239 0.044 0.025" pos="1.08 -0.71 1.77125" quat="0.967584 0 -0.25255 0" type="box" material="metal"/>
+      <geom name="flight_1_rail_-1_toe" size="1.56239 0.044 0.055" pos="1.08 -0.71 0.83125" quat="0.967584 0 -0.25255 0" type="box" material="metal"/>
+      <geom name="flight_1_rail_1_post_0" size="0.033 0.033 0.51" pos="-0.27 0.71 0.51" type="box" material="metal"/>
+      <geom name="flight_1_rail_1_glass_0" pos="-4.71845e-16 -1.88738e-15 -2.10942e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_1_rail_1_glass_0"/>
+      <geom name="flight_1_rail_1_post_1" size="0.033 0.033 0.51" pos="0.63 0.71 1.01417" type="box" material="metal"/>
+      <geom name="flight_1_rail_1_glass_1" pos="-3.33067e-15 -2.22045e-15 -3.9968e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_1_rail_1_glass_1"/>
+      <geom name="flight_1_rail_1_post_2" size="0.033 0.033 0.51" pos="1.53 0.71 1.51833" type="box" material="metal"/>
+      <geom name="flight_1_rail_1_glass_2" pos="-7.10543e-15 -2.55351e-15 -6.43929e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_1_rail_1_glass_2"/>
+      <geom name="flight_1_rail_1_post_3" size="0.033 0.033 0.51" pos="2.43 0.71 2.0225" type="box" material="metal"/>
+      <geom name="flight_1_rail_1_cap" size="1.56239 0.044 0.025" pos="1.08 0.71 1.77125" quat="0.967584 0 -0.25255 0" type="box" material="metal"/>
+      <geom name="flight_1_rail_1_toe" size="1.56239 0.044 0.055" pos="1.08 0.71 0.83125" quat="0.967584 0 -0.25255 0" type="box" material="metal"/>
+    </body>
+    <body name="flight_2" pos="2.61 0.75 1.5125" quat="0 0 0 1">
+      <geom name="flight_2_soffit" pos="-1.08802e-14 0 -4.05231e-15" quat="1 0 0 0" type="mesh" material="cladding" mesh="flight_2_soffit"/>
+      <geom name="flight_2_tread_1" size="0.135 0.7 0.075625" pos="0.135 0 0.075625" type="box" material="stone_0"/>
+      <geom name="flight_2_groove_0_0" size="0.002 0.675 0.0005" pos="0.025 0 0.15175" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_groove_0_1" size="0.002 0.675 0.0005" pos="0.038 0 0.15175" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_tread_2" size="0.135 0.7 0.075625" pos="0.405 0 0.226875" type="box" material="stone_1"/>
+      <geom name="flight_2_groove_1_0" size="0.002 0.675 0.0005" pos="0.295 0 0.303" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_groove_1_1" size="0.002 0.675 0.0005" pos="0.308 0 0.303" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_tread_3" size="0.135 0.7 0.075625" pos="0.675 0 0.378125" type="box" material="stone_2"/>
+      <geom name="flight_2_groove_2_0" size="0.002 0.675 0.0005" pos="0.565 0 0.45425" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_groove_2_1" size="0.002 0.675 0.0005" pos="0.578 0 0.45425" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_tread_4" size="0.135 0.7 0.075625" pos="0.945 0 0.529375" type="box" material="stone_0"/>
+      <geom name="flight_2_groove_3_0" size="0.002 0.675 0.0005" pos="0.835 0 0.6055" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_groove_3_1" size="0.002 0.675 0.0005" pos="0.848 0 0.6055" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_tread_5" size="0.135 0.7 0.075625" pos="1.215 0 0.680625" type="box" material="stone_1"/>
+      <geom name="flight_2_groove_4_0" size="0.002 0.675 0.0005" pos="1.105 0 0.75675" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_groove_4_1" size="0.002 0.675 0.0005" pos="1.118 0 0.75675" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_tread_6" size="0.135 0.7 0.075625" pos="1.485 0 0.831875" type="box" material="stone_2"/>
+      <geom name="flight_2_groove_5_0" size="0.002 0.675 0.0005" pos="1.375 0 0.908" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_groove_5_1" size="0.002 0.675 0.0005" pos="1.388 0 0.908" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_tread_7" size="0.135 0.7 0.075625" pos="1.755 0 0.983125" type="box" material="stone_0"/>
+      <geom name="flight_2_groove_6_0" size="0.002 0.675 0.0005" pos="1.645 0 1.05925" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_groove_6_1" size="0.002 0.675 0.0005" pos="1.658 0 1.05925" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_tread_8" size="0.135 0.7 0.075625" pos="2.025 0 1.13437" type="box" material="stone_1"/>
+      <geom name="flight_2_groove_7_0" size="0.002 0.675 0.0005" pos="1.915 0 1.2105" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_groove_7_1" size="0.002 0.675 0.0005" pos="1.928 0 1.2105" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_tread_9" size="0.135 0.7 0.075625" pos="2.295 0 1.28563" type="box" material="stone_2"/>
+      <geom name="flight_2_groove_8_0" size="0.002 0.675 0.0005" pos="2.185 0 1.36175" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_groove_8_1" size="0.002 0.675 0.0005" pos="2.198 0 1.36175" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_2_rail_-1_post_0" size="0.033 0.033 0.51" pos="-0.27 -0.71 0.51" type="box" material="metal"/>
+      <geom name="flight_2_rail_-1_glass_0" pos="-4.71845e-16 1.88738e-15 -2.10942e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_2_rail_-1_glass_0"/>
+      <geom name="flight_2_rail_-1_post_1" size="0.033 0.033 0.51" pos="0.63 -0.71 1.01417" type="box" material="metal"/>
+      <geom name="flight_2_rail_-1_glass_1" pos="-3.33067e-15 2.22045e-15 -3.9968e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_2_rail_-1_glass_1"/>
+      <geom name="flight_2_rail_-1_post_2" size="0.033 0.033 0.51" pos="1.53 -0.71 1.51833" type="box" material="metal"/>
+      <geom name="flight_2_rail_-1_glass_2" pos="-7.10543e-15 2.55351e-15 -6.43929e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_2_rail_-1_glass_2"/>
+      <geom name="flight_2_rail_-1_post_3" size="0.033 0.033 0.51" pos="2.43 -0.71 2.0225" type="box" material="metal"/>
+      <geom name="flight_2_rail_-1_cap" size="1.56239 0.044 0.025" pos="1.08 -0.71 1.77125" quat="0.967584 0 -0.25255 0" type="box" material="metal"/>
+      <geom name="flight_2_rail_-1_toe" size="1.56239 0.044 0.055" pos="1.08 -0.71 0.83125" quat="0.967584 0 -0.25255 0" type="box" material="metal"/>
+      <geom name="flight_2_rail_1_post_0" size="0.033 0.033 0.51" pos="-0.27 0.71 0.51" type="box" material="metal"/>
+      <geom name="flight_2_rail_1_glass_0" pos="-4.71845e-16 -1.88738e-15 -2.10942e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_2_rail_1_glass_0"/>
+      <geom name="flight_2_rail_1_post_1" size="0.033 0.033 0.51" pos="0.63 0.71 1.01417" type="box" material="metal"/>
+      <geom name="flight_2_rail_1_glass_1" pos="-3.33067e-15 -2.22045e-15 -3.9968e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_2_rail_1_glass_1"/>
+      <geom name="flight_2_rail_1_post_2" size="0.033 0.033 0.51" pos="1.53 0.71 1.51833" type="box" material="metal"/>
+      <geom name="flight_2_rail_1_glass_2" pos="-7.10543e-15 -2.55351e-15 -6.43929e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_2_rail_1_glass_2"/>
+      <geom name="flight_2_rail_1_post_3" size="0.033 0.033 0.51" pos="2.43 0.71 2.0225" type="box" material="metal"/>
+      <geom name="flight_2_rail_1_cap" size="1.56239 0.044 0.025" pos="1.08 0.71 1.77125" quat="0.967584 0 -0.25255 0" type="box" material="metal"/>
+      <geom name="flight_2_rail_1_toe" size="1.56239 0.044 0.055" pos="1.08 0.71 0.83125" quat="0.967584 0 -0.25255 0" type="box" material="metal"/>
+    </body>
+    <body name="flight_3" pos="0.06 -0.75 3.025">
+      <geom name="flight_3_soffit" pos="-1.08802e-14 0 -4.05231e-15" quat="1 0 0 0" type="mesh" material="cladding" mesh="flight_3_soffit"/>
+      <geom name="flight_3_tread_1" size="0.135 0.7 0.075625" pos="0.135 0 0.075625" type="box" material="stone_0"/>
+      <geom name="flight_3_groove_0_0" size="0.002 0.675 0.0005" pos="0.025 0 0.15175" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_groove_0_1" size="0.002 0.675 0.0005" pos="0.038 0 0.15175" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_tread_2" size="0.135 0.7 0.075625" pos="0.405 0 0.226875" type="box" material="stone_1"/>
+      <geom name="flight_3_groove_1_0" size="0.002 0.675 0.0005" pos="0.295 0 0.303" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_groove_1_1" size="0.002 0.675 0.0005" pos="0.308 0 0.303" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_tread_3" size="0.135 0.7 0.075625" pos="0.675 0 0.378125" type="box" material="stone_2"/>
+      <geom name="flight_3_groove_2_0" size="0.002 0.675 0.0005" pos="0.565 0 0.45425" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_groove_2_1" size="0.002 0.675 0.0005" pos="0.578 0 0.45425" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_tread_4" size="0.135 0.7 0.075625" pos="0.945 0 0.529375" type="box" material="stone_0"/>
+      <geom name="flight_3_groove_3_0" size="0.002 0.675 0.0005" pos="0.835 0 0.6055" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_groove_3_1" size="0.002 0.675 0.0005" pos="0.848 0 0.6055" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_tread_5" size="0.135 0.7 0.075625" pos="1.215 0 0.680625" type="box" material="stone_1"/>
+      <geom name="flight_3_groove_4_0" size="0.002 0.675 0.0005" pos="1.105 0 0.75675" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_groove_4_1" size="0.002 0.675 0.0005" pos="1.118 0 0.75675" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_tread_6" size="0.135 0.7 0.075625" pos="1.485 0 0.831875" type="box" material="stone_2"/>
+      <geom name="flight_3_groove_5_0" size="0.002 0.675 0.0005" pos="1.375 0 0.908" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_groove_5_1" size="0.002 0.675 0.0005" pos="1.388 0 0.908" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_tread_7" size="0.135 0.7 0.075625" pos="1.755 0 0.983125" type="box" material="stone_0"/>
+      <geom name="flight_3_groove_6_0" size="0.002 0.675 0.0005" pos="1.645 0 1.05925" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_groove_6_1" size="0.002 0.675 0.0005" pos="1.658 0 1.05925" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_tread_8" size="0.135 0.7 0.075625" pos="2.025 0 1.13437" type="box" material="stone_1"/>
+      <geom name="flight_3_groove_7_0" size="0.002 0.675 0.0005" pos="1.915 0 1.2105" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_groove_7_1" size="0.002 0.675 0.0005" pos="1.928 0 1.2105" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_tread_9" size="0.135 0.7 0.075625" pos="2.295 0 1.28563" type="box" material="stone_2"/>
+      <geom name="flight_3_groove_8_0" size="0.002 0.675 0.0005" pos="2.185 0 1.36175" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_groove_8_1" size="0.002 0.675 0.0005" pos="2.198 0 1.36175" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_3_rail_-1_post_0" size="0.033 0.033 0.51" pos="-0.27 -0.71 0.51" type="box" material="metal"/>
+      <geom name="flight_3_rail_-1_glass_0" pos="-4.71845e-16 1.88738e-15 -2.10942e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_3_rail_-1_glass_0"/>
+      <geom name="flight_3_rail_-1_post_1" size="0.033 0.033 0.51" pos="0.63 -0.71 1.01417" type="box" material="metal"/>
+      <geom name="flight_3_rail_-1_glass_1" pos="-3.33067e-15 2.22045e-15 -3.9968e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_3_rail_-1_glass_1"/>
+      <geom name="flight_3_rail_-1_post_2" size="0.033 0.033 0.51" pos="1.53 -0.71 1.51833" type="box" material="metal"/>
+      <geom name="flight_3_rail_-1_glass_2" pos="-7.10543e-15 2.55351e-15 -6.43929e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_3_rail_-1_glass_2"/>
+      <geom name="flight_3_rail_-1_post_3" size="0.033 0.033 0.51" pos="2.43 -0.71 2.0225" type="box" material="metal"/>
+      <geom name="flight_3_rail_-1_cap" size="1.56239 0.044 0.025" pos="1.08 -0.71 1.77125" quat="0.967584 0 -0.25255 0" type="box" material="metal"/>
+      <geom name="flight_3_rail_-1_toe" size="1.56239 0.044 0.055" pos="1.08 -0.71 0.83125" quat="0.967584 0 -0.25255 0" type="box" material="metal"/>
+      <geom name="flight_3_rail_1_post_0" size="0.033 0.033 0.51" pos="-0.27 0.71 0.51" type="box" material="metal"/>
+      <geom name="flight_3_rail_1_glass_0" pos="-4.71845e-16 -1.88738e-15 -2.10942e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_3_rail_1_glass_0"/>
+      <geom name="flight_3_rail_1_post_1" size="0.033 0.033 0.51" pos="0.63 0.71 1.01417" type="box" material="metal"/>
+      <geom name="flight_3_rail_1_glass_1" pos="-3.33067e-15 -2.22045e-15 -3.9968e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_3_rail_1_glass_1"/>
+      <geom name="flight_3_rail_1_post_2" size="0.033 0.033 0.51" pos="1.53 0.71 1.51833" type="box" material="metal"/>
+      <geom name="flight_3_rail_1_glass_2" pos="-7.10543e-15 -2.55351e-15 -6.43929e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_3_rail_1_glass_2"/>
+      <geom name="flight_3_rail_1_post_3" size="0.033 0.033 0.51" pos="2.43 0.71 2.0225" type="box" material="metal"/>
+      <geom name="flight_3_rail_1_cap" size="1.56239 0.044 0.025" pos="1.08 0.71 1.77125" quat="0.967584 0 -0.25255 0" type="box" material="metal"/>
+      <geom name="flight_3_rail_1_toe" size="1.56239 0.044 0.055" pos="1.08 0.71 0.83125" quat="0.967584 0 -0.25255 0" type="box" material="metal"/>
+    </body>
+    <body name="flight_4" pos="2.61 0.75 4.5375" quat="0 0 0 1">
+      <geom name="flight_4_soffit" pos="-1.08802e-14 0 -4.05231e-15" quat="1 0 0 0" type="mesh" material="cladding" mesh="flight_4_soffit"/>
+      <geom name="flight_4_tread_1" size="0.135 0.7 0.075625" pos="0.135 0 0.075625" type="box" material="stone_0"/>
+      <geom name="flight_4_groove_0_0" size="0.002 0.675 0.0005" pos="0.025 0 0.15175" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_groove_0_1" size="0.002 0.675 0.0005" pos="0.038 0 0.15175" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_tread_2" size="0.135 0.7 0.075625" pos="0.405 0 0.226875" type="box" material="stone_1"/>
+      <geom name="flight_4_groove_1_0" size="0.002 0.675 0.0005" pos="0.295 0 0.303" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_groove_1_1" size="0.002 0.675 0.0005" pos="0.308 0 0.303" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_tread_3" size="0.135 0.7 0.075625" pos="0.675 0 0.378125" type="box" material="stone_2"/>
+      <geom name="flight_4_groove_2_0" size="0.002 0.675 0.0005" pos="0.565 0 0.45425" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_groove_2_1" size="0.002 0.675 0.0005" pos="0.578 0 0.45425" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_tread_4" size="0.135 0.7 0.075625" pos="0.945 0 0.529375" type="box" material="stone_0"/>
+      <geom name="flight_4_groove_3_0" size="0.002 0.675 0.0005" pos="0.835 0 0.6055" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_groove_3_1" size="0.002 0.675 0.0005" pos="0.848 0 0.6055" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_tread_5" size="0.135 0.7 0.075625" pos="1.215 0 0.680625" type="box" material="stone_1"/>
+      <geom name="flight_4_groove_4_0" size="0.002 0.675 0.0005" pos="1.105 0 0.75675" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_groove_4_1" size="0.002 0.675 0.0005" pos="1.118 0 0.75675" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_tread_6" size="0.135 0.7 0.075625" pos="1.485 0 0.831875" type="box" material="stone_2"/>
+      <geom name="flight_4_groove_5_0" size="0.002 0.675 0.0005" pos="1.375 0 0.908" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_groove_5_1" size="0.002 0.675 0.0005" pos="1.388 0 0.908" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_tread_7" size="0.135 0.7 0.075625" pos="1.755 0 0.983125" type="box" material="stone_0"/>
+      <geom name="flight_4_groove_6_0" size="0.002 0.675 0.0005" pos="1.645 0 1.05925" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_groove_6_1" size="0.002 0.675 0.0005" pos="1.658 0 1.05925" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_tread_8" size="0.135 0.7 0.075625" pos="2.025 0 1.13437" type="box" material="stone_1"/>
+      <geom name="flight_4_groove_7_0" size="0.002 0.675 0.0005" pos="1.915 0 1.2105" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_groove_7_1" size="0.002 0.675 0.0005" pos="1.928 0 1.2105" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_tread_9" size="0.135 0.7 0.075625" pos="2.295 0 1.28563" type="box" material="stone_2"/>
+      <geom name="flight_4_groove_8_0" size="0.002 0.675 0.0005" pos="2.185 0 1.36175" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_groove_8_1" size="0.002 0.675 0.0005" pos="2.198 0 1.36175" type="box" contype="0" conaffinity="0" group="2" material="joint"/>
+      <geom name="flight_4_rail_-1_post_0" size="0.033 0.033 0.51" pos="-0.27 -0.71 0.51" type="box" material="metal"/>
+      <geom name="flight_4_rail_-1_glass_0" pos="-4.71845e-16 1.88738e-15 -2.10942e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_4_rail_-1_glass_0"/>
+      <geom name="flight_4_rail_-1_post_1" size="0.033 0.033 0.51" pos="0.63 -0.71 1.01417" type="box" material="metal"/>
+      <geom name="flight_4_rail_-1_glass_1" pos="-3.33067e-15 2.22045e-15 -3.9968e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_4_rail_-1_glass_1"/>
+      <geom name="flight_4_rail_-1_post_2" size="0.033 0.033 0.51" pos="1.53 -0.71 1.51833" type="box" material="metal"/>
+      <geom name="flight_4_rail_-1_glass_2" pos="-7.10543e-15 2.55351e-15 -6.43929e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_4_rail_-1_glass_2"/>
+      <geom name="flight_4_rail_-1_post_3" size="0.033 0.033 0.51" pos="2.43 -0.71 2.0225" type="box" material="metal"/>
+      <geom name="flight_4_rail_-1_cap" size="1.56239 0.044 0.025" pos="1.08 -0.71 1.77125" quat="0.967584 0 -0.25255 0" type="box" material="metal"/>
+      <geom name="flight_4_rail_-1_toe" size="1.56239 0.044 0.055" pos="1.08 -0.71 0.83125" quat="0.967584 0 -0.25255 0" type="box" material="metal"/>
+      <geom name="flight_4_rail_1_post_0" size="0.033 0.033 0.51" pos="-0.27 0.71 0.51" type="box" material="metal"/>
+      <geom name="flight_4_rail_1_glass_0" pos="-4.71845e-16 -1.88738e-15 -2.10942e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_4_rail_1_glass_0"/>
+      <geom name="flight_4_rail_1_post_1" size="0.033 0.033 0.51" pos="0.63 0.71 1.01417" type="box" material="metal"/>
+      <geom name="flight_4_rail_1_glass_1" pos="-3.33067e-15 -2.22045e-15 -3.9968e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_4_rail_1_glass_1"/>
+      <geom name="flight_4_rail_1_post_2" size="0.033 0.033 0.51" pos="1.53 0.71 1.51833" type="box" material="metal"/>
+      <geom name="flight_4_rail_1_glass_2" pos="-7.10543e-15 -2.55351e-15 -6.43929e-15" quat="1 0 0 0" type="mesh" material="glass" mesh="flight_4_rail_1_glass_2"/>
+      <geom name="flight_4_rail_1_post_3" size="0.033 0.033 0.51" pos="2.43 0.71 2.0225" type="box" material="metal"/>
+      <geom name="flight_4_rail_1_cap" size="1.56239 0.044 0.025" pos="1.08 0.71 1.77125" quat="0.967584 0 -0.25255 0" type="box" material="metal"/>
+      <geom name="flight_4_rail_1_toe" size="1.56239 0.044 0.055" pos="1.08 0.71 0.83125" quat="0.967584 0 -0.25255 0" type="box" material="metal"/>
+    </body>
+  </worldbody>
+</mujoco>

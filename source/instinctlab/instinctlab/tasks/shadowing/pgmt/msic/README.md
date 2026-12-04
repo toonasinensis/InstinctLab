@@ -52,3 +52,29 @@ This is visual sim-to-sim playback, not a quantitative training evaluation.
 `python scripts/pgmt/validate_mujoco.py` checks actor-output parity, native scan ordering,
 all 40 catalog entries and placements/headings on all supported terrain layouts. Evidence:
 `agents/pgmt_mujoco_validation_20261028/`.
+
+## 从文件选地形
+
+普通 PGMT MuJoCo 回放与 `mm_play` 都接受 `--terrain-file terrain.obj` 或
+`--terrain-dir DIRECTORY`。两种参数可以一起用，也可以重复指定。显式提供的第一个
+`--terrain-file` 作为启动地形。只传目录时，仍以 `--terrain` 指定的内置地形启动，
+目录中的 OBJ 会出现在网页的地形下拉框里。目录扫描只读取这一层。
+
+在网页选好地形后，点地图设置复位位置，并选择“应用并播放”或“放置并暂停”。
+也可以用 `--start-xy X Y` 和 `--heading-deg` 设置启动位置与朝向。
+选中的文件地形只支持手动复位。跌倒、动作结束、走出场地和定时器均不会自动结束或重置。
+普通回放到动作末尾时保持末帧参考。换回内置地形后恢复该地形的自动重置。
+
+OBJ 使用米和 Z 轴向上，保留文件的世界坐标。加载器按网格采样顶面，使用 MuJoCo 高度场
+处理碰撞。缺测区域和文件范围之外使用低于最低采样点的底面。网页预览和策略扫描使用同一地形，
+用于查看由地面高度表示的楼梯、坡面和实测地表。
+
+如果使用现有 T3_27 局部适配，可在普通回放入口用 `--playback-dir` 指向其
+`msic-flat` 目录，并提供本次 checkpoint 配套的动作路径和接触标签。
+
+```bash
+"$PGMT_MUJOCO_PYTHON" "$PROJECT_DIR/scripts/pgmt/play_mujoco.py" \
+  --playback-dir "$ADAPTER" --checkpoint "$CHECKPOINT" \
+  --motion "$MOTION" --contacts "$ADAPTER/contacts" --start-frame 5 \
+  --terrain-dir "$TERRAIN_DIR"
+```
