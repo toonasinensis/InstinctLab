@@ -217,6 +217,27 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
                         2 * mean((predicted & actual).sum(-1)) / denominator.clamp_min(torch.finfo(weight.dtype).eps)
                     )
                 metrics[prefix + "valid_fraction"] = float(weight.mean())
+            if name == "current" and "family" in data:
+                metrics.update(self._family_metrics(result, data["family"][:, 0]))
+        return metrics
+
+    def _family_metrics(self, result, family):
+        """Current-replay WM errors split by terrain family (the frozen set may cover flat warmup only)."""
+        from ..utils.pgmt_terrain import TERRAIN_FAMILIES
+
+        layout, metrics = self.dynamics.representation.layout, {}
+        for index in family.unique().tolist():
+            label = TERRAIN_FAMILIES[index] if index < len(TERRAIN_FAMILIES) else f"family{index}"
+            chosen = (family == index).float()
+            for length in self.cfg.validation_horizons:
+                weight = result["mask"][:, length - 1] * chosen
+                if float(weight.sum()) == 0:  # no valid rollout of this family at this horizon: skip, don't log 0
+                    continue
+                for field, tag in (("position", "root_m"), ("joint_position", "joint_rad")):
+                    err = result["errors"][:, length - 1, layout.delta[field]].square().mean(-1)
+                    metrics[f"current/{label}/h{length}/{tag}"] = float(
+                        ((err * weight).sum() / weight.sum().clamp_min(1)).sqrt()
+                    )
         return metrics
 
     def state_dict(self):

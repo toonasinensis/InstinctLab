@@ -93,6 +93,8 @@ def save(runner, path):
             ema_updates=runner.policy_learner.actor_updates,
             scan=runner.env.unwrapped.cfg.height_scan,
             heightfield_resolution=runner.env.unwrapped.cfg.heightfield_resolution,
+            heightfield_scan_mode=getattr(runner.env.unwrapped.cfg, "heightfield_scan_mode", "bilinear"),
+            heightfield_grad_sigma=getattr(runner.env.unwrapped.cfg, "heightfield_grad_sigma", 0.0),
         ),
         bptt=dict(
             actor_updates=runner.policy_learner.actor_updates,

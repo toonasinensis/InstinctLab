@@ -15,6 +15,10 @@ class TerrainRecipeMotionCfg(FlatWarmupMotionCfg):
 class G1PGMTTerrainRecipeEnvCfg(G1PGMTFlatWarmupEnvCfg):
     height_scan: dict = dict(size=(1.6, 1.0), spacing=0.1, offset=(0.4, 0.0))
     heightfield_resolution: float = 0.05
+    # "nearest": gridded elevation-map values for the policy/WM scan, no scan-coordinate gradient.
+    heightfield_scan_mode: str = "bilinear"
+    # > 0: straight-through Gaussian-blurred gradient (metres) for point terrain queries; values stay sharp.
+    heightfield_grad_sigma: float = 0.0
 
     def __post_init__(self):
         super().__post_init__()

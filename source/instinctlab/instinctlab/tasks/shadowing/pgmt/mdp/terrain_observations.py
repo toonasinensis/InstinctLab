@@ -40,14 +40,17 @@ def critic_state(env):
 
 
 def bilinear_elevation(env):
-    """Query the same immutable 5 cm terrain used by imagined observations."""
+    """Query the same immutable 5 cm terrain used by imagined observations (bilinear or nearest per env cfg)."""
     from instinctlab.tasks.shadowing.pgmt.tensor_math import yaw_angle
 
     from ..heightfield import HeightField
 
     if not hasattr(env, "pgmt_heightfield"):
         env.pgmt_heightfield = HeightField.from_context(
-            env.command_manager.get_term("motion").terrain, getattr(env.cfg, "heightfield_resolution", 0.05)
+            env.command_manager.get_term("motion").terrain,
+            getattr(env.cfg, "heightfield_resolution", 0.05),
+            scan_mode=getattr(env.cfg, "heightfield_scan_mode", "bilinear"),
+            grad_sigma=getattr(env.cfg, "heightfield_grad_sigma", 0.0),
         )
     robot = env.scene["robot"].data
     heights, valid = env.pgmt_heightfield.local(robot.root_pos_w.torch, yaw_angle(robot.root_quat_w.torch))

@@ -99,7 +99,12 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             field = (
                 native.pgmt_heightfield
                 if hasattr(native, "pgmt_heightfield")
-                else HeightField.from_context(command.terrain, native.cfg.heightfield_resolution)
+                else HeightField.from_context(
+                    command.terrain,
+                    native.cfg.heightfield_resolution,
+                    scan_mode=getattr(native.cfg, "heightfield_scan_mode", "bilinear"),
+                    grad_sigma=getattr(native.cfg, "heightfield_grad_sigma", 0.0),
+                )
             )
             terrain = BilinearTerrain(field.to(device))
             rewards = AnalyticRewards(native, field)
