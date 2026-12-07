@@ -1,9 +1,10 @@
-"""Height187/Contact5/Boxes20 recipe on the plain walk/jog/run subset, with SSR v3."""
+"""SSR v3 configurations for WalkRunPlain and the default Height187 task."""
 
 import os
 
 from isaaclab.utils import configclass
 
+from instinctlab.tasks.shadowing.pgmt.config.g1.pgmt_supermimic_cfg import G1PGMTSuperMimicCfg
 from instinctlab.tasks.shadowing.pgmt.ssr_walkrun.config import WalkRunEnvCfg, WalkRunRunnerCfg
 
 # Prepared by ssr_v3/prepare_dataset.py: named/ (NPZ + joint/body names), contacts/, manifest.json.
@@ -55,3 +56,18 @@ class WalkRunPlainRunnerCfg(WalkRunRunnerCfg):
     )
     experiment_name: str = "pgmt_ssr_v3"
     run_name: str = "Height187_WalkRunPlain_SSRv3"
+
+
+_SSR_V3_DEFAULTS = WalkRunPlainRunnerCfg()
+
+
+@configclass
+class Height187RunnerCfg(G1PGMTSuperMimicCfg):
+    """Apply SSR v3 to the default Height187 task and its SuperMimic runner settings."""
+
+    runner_class_name: str = _SSR_V3_DEFAULTS.runner_class_name
+    ssr_imagination_batch_size: int = _SSR_V3_DEFAULTS.ssr_imagination_batch_size
+    ssr_actor_cuda_graph: bool = _SSR_V3_DEFAULTS.ssr_actor_cuda_graph
+    ssr: dict = _SSR_V3_DEFAULTS.ssr
+    experiment_name: str = "pgmt_ssr_v3_height187"
+    run_name: str = "Height187_D1S2_SSRv3"

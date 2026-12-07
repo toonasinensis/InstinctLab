@@ -299,7 +299,7 @@ class PGMTMuJoCo:
         )
         reference = np.concatenate(
             [
-                self.motion["joint_pos"][future].reshape(-1),
+                (self.motion["joint_pos"][future] - self.init_joints).reshape(-1),
                 self.motion["joint_vel"][future].reshape(-1),
                 orientation.reshape(-1),
                 (pos[:, self.pelvis, 2] - self.support_z).reshape(-1),
