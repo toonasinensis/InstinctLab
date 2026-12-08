@@ -4,7 +4,9 @@ import json
 import math
 import time
 import torch
-from torch.utils.tensorboard import SummaryWriter
+from torch.utils.tensorboard.writer import FileWriter
+
+from tensorboard.compat.proto.summary_pb2 import Summary
 
 from instinctlab.tasks.shadowing.pgmt.episode_rewards import EpisodeRewards
 
@@ -28,7 +30,7 @@ class PGMTLogger(Logger):
         )
 
     def open(self):
-        self.writer = SummaryWriter(str(self.log_root / "tensorboard"))
+        self.writer = FileWriter(str(self.log_root / "tensorboard"))
         self.stream = (self.log_root / "metrics.jsonl").open("a", buffering=1)
 
     def close(self):
@@ -59,8 +61,11 @@ class PGMTLogger(Logger):
             + "\n"
         )
         if phase == "train":
-            for key, value in scalars.items():
-                self.writer.add_scalar(key, value, iteration)
+            # Keep the writer queue to one event per iteration so it can drain on shared storage.
+            self.writer.add_summary(
+                Summary(value=[Summary.Value(tag=key, simple_value=value) for key, value in scalars.items()]),
+                iteration,
+            )
         # Only task aggregates are retained; do not accumulate reset extras forever.
         self.ep_extras.clear()
         print(
