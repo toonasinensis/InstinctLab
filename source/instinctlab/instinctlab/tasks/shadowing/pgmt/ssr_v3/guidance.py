@@ -11,10 +11,19 @@ import torch.nn.functional as F
 from instinctlab.tasks.shadowing.pgmt.ssr_walkrun.guidance import OnlineFootholdGuidance
 
 FAMILIES = {"flat": 0, "slope": 1, "stairs": 2, "boxes": 3, "rough": 4, "stepping_stones": 5}
+SUPPORT_TILE_SIZE = 16
+
+
+def _lookup_support(headers, tiles, foot, yaw_bin, y, x):
+    size = SUPPORT_TILE_SIZE
+    header = headers[foot, yaw_bin, y // size, x // size]
+    # Negative headers encode a uniform tile; tile zero is a safe dummy for those positions.
+    value = tiles[header.long().clamp_min(0), (y % size) * size + x % size]
+    return torch.where(header >= 0, value, -1 - header)
 
 
 class GuidanceV3(OnlineFootholdGuidance):
-    def __init__(self, rewards, sole_grid, cfg, seed, support):
+    def __init__(self, rewards, sole_grid, cfg, seed, support, *, compile_support_lookup=False):
         super().__init__(rewards, sole_grid, cfg, seed)
         # Fine raster baked from the same terrain context; the 5cm policy/WM raster is unchanged.
         self.support = support
@@ -23,15 +32,17 @@ class GuidanceV3(OnlineFootholdGuidance):
         r = cfg["stance_radius_cells"]
         cells = torch.arange(-r, r + 1, device=sole_grid.device)
         self.register_buffer("stance_cells", torch.stack(torch.meshgrid(cells, cells, indexing="ij"), -1).flatten(0, 1))
-        self.register_buffer("support_table", self.build_support_table(cfg["yaw_bins"]))
+        headers, tiles = self.build_support_table(cfg["yaw_bins"])
+        self.register_buffer("support_headers", headers)
+        self.register_buffer("support_tiles", tiles)
+        self._lookup_support = _lookup_support
+        if compile_support_lookup and sole_grid.is_cuda:
+            # Fuse only integer indexing. Reward arithmetic and its backward stay on the original path.
+            self._lookup_support = torch.compile(_lookup_support, fullgraph=True, options={"triton.cudagraphs": False})
 
     @torch.no_grad()
     def build_support_table(self, bins):
-        """uint8 [feet, bins, ny, nx]: footprint cells within tolerance of the highest cell under it.
-
-        Exact for the sampled footprint at each yaw bin; one lookup per candidate cell
-        replaces one lookup per (cell, sole sample).
-        """
+        """Pack exact support counts into uint8 tiles and encode uniform tiles in the index."""
         h = self.support.heights[0, 0]
         res = self.support.resolution
         offsets = self.sole_grid[..., :2] - self.sole_center[:, None, :2]
@@ -41,7 +52,12 @@ class GuidanceV3(OnlineFootholdGuidance):
         pad = math.ceil(float(offsets.norm(dim=-1).max()) / res) + 1
         padded = F.pad(h[None, None], (pad, pad, pad, pad), value=-1e4)[0, 0]
         ny, nx = h.shape
-        table = torch.empty(len(offsets), bins, ny, nx, dtype=torch.uint8, device=h.device)
+        size = SUPPORT_TILE_SIZE
+        pad_y, pad_x = -ny % size, -nx % size
+        tiles_y, tiles_x = (ny + pad_y) // size, (nx + pad_x) // size
+        headers = torch.empty(len(offsets), bins, tiles_y, tiles_x, dtype=torch.int32, device=h.device)
+        payload = [torch.zeros(1, size**2, dtype=torch.uint8, device=h.device)]
+        next_tile = 1
         for foot in range(len(offsets)):
             for k in range(bins):
                 a = 2 * math.pi * k / bins
@@ -56,9 +72,17 @@ class GuidanceV3(OnlineFootholdGuidance):
                 for dx, dy in shifts:
                     p = patch(dx, dy)
                     supported += ((top - p < self.cfg["height_tolerance"]) & (p > -1e3)).to(torch.uint8)
-                table[foot, k] = supported
+                plane = F.pad(supported, (0, pad_x, 0, pad_y))
+                tiled = plane.reshape(tiles_y, size, tiles_x, size).permute(0, 2, 1, 3).reshape(-1, size**2)
+                low, high = tiled.aminmax(dim=-1)
+                mixed = (low != high).nonzero().flatten()
+                codes = -1 - low.int()
+                codes[mixed] = torch.arange(next_tile, next_tile + len(mixed), device=h.device, dtype=torch.int32)
+                payload.append(tiled[mixed])
+                headers[foot, k] = codes.reshape(tiles_y, tiles_x)
+                next_tile += len(mixed)
         self.table_count = count
-        return table
+        return headers, torch.cat(payload)
 
     def nearest_heights(self, xy):
         field = self.support
@@ -92,18 +116,18 @@ class GuidanceV3(OnlineFootholdGuidance):
         weights = (logits - logits.amax(-1, keepdim=True)).exp() * taper
         weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-12)
         with torch.no_grad():
-            bins = self.support_table.shape[1]
+            bins = self.support_headers.shape[1]
             angle = yaw.detach() * (bins / (2 * math.pi))
             lower = angle.floor()
             frac = (angle - lower)[:, :, None]
             lo, hi = lower.long().remainder(bins), (lower.long() + 1).remainder(bins)
             ix, iy = index.long().unbind(-1)
-            ny, nx = self.support_table.shape[-2:]
+            ny, nx = field.heights.shape[-2:]
             valid = (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
             ix, iy = ix.clamp(0, nx - 1), iy.clamp(0, ny - 1)
             foot = torch.arange(world_mean.shape[1], device=ix.device)[None, :, None]
-            a = self.support_table[foot, lo[:, :, None], iy, ix].float()
-            b = self.support_table[foot, hi[:, :, None], iy, ix].float()
+            a = self._lookup_support(self.support_headers, self.support_tiles, foot, lo[:, :, None], iy, ix).float()
+            b = self._lookup_support(self.support_headers, self.support_tiles, foot, hi[:, :, None], iy, ix).float()
             support = (a * (1 - frac) + b * frac) / self.table_count
             deficiency = torch.where(valid, 1 - support, torch.ones_like(support))
         return (weights * deficiency).sum(-1)

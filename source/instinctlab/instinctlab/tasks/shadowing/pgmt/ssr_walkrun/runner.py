@@ -93,6 +93,8 @@ class SSRRunner(PGMTSuperMimicRunner):
 
     def __init__(self, *args, **kwargs):
         self.pre_contact = None
+        self._ssr_feature_cache = None
+        self._ssr_feature_step = 0
         super().__init__(*args, **kwargs)
         files = [Path(p).name.removesuffix(".named.npz") for p in self.command.motion._all_motion_files]
         expected = getattr(self, "expected_motions", WALK_RUN)  # Subclasses may use another manifest.
@@ -123,10 +125,19 @@ class SSRRunner(PGMTSuperMimicRunner):
     def _step_and_store(self, actions, curr_states, actor_td=None, extra_fields=None):
         ids = torch.arange(self.env.num_envs, device=self.device)
         fields = dict(extra_fields or {})
-        x = self.guidance.features(curr_states, actions, fields["previous_action"], self.rewards.context(), ids)
-        self.pre_contact = (ordinary(curr_states), ordinary(x))
-        fields["ssr_features"] = ordinary(x)
-        return super()._step_and_store(actions, curr_states, actor_td, fields)
+        features = ordinary(
+            self.guidance.features(curr_states, actions, fields["previous_action"], self.rewards.context(), ids)
+        )
+        self.pre_contact = (ordinary(curr_states), features)
+        result = super()._step_and_store(actions, curr_states, actor_td, fields)
+        history = min(self.replay_buffer.capacity, self.train_cfg["ssr"]["label_steps"])
+        if history > 1:
+            if self._ssr_feature_cache is None:
+                with torch.inference_mode(False):
+                    self._ssr_feature_cache = features.new_empty((history, *features.shape))
+            self._ssr_feature_cache[self._ssr_feature_step % history].copy_(features)
+            self._ssr_feature_step += 1
+        return result
 
     def _capture_transition(self, dt):
         super()._capture_transition(dt)
@@ -147,14 +158,16 @@ class SSRRunner(PGMTSuperMimicRunner):
         count = min(len(self.replay_buffer), self.train_cfg["ssr"]["label_steps"])
         if count < 2:
             return
-        rows = self.replay_buffer.rows(
-            torch.arange(len(self.replay_buffer) - count, len(self.replay_buffer), device=self.device)
-        )
+        offsets = torch.arange(-count, 0, device=self.device)
+        rows = self.replay_buffer.rows(len(self.replay_buffer) + offsets)
         data = {
             k: v[rows]
             for k, v in self.replay_buffer.data.items()
-            if k in ("state", "contact", "next_contact", "done", "ssr_features", "ssr_foot1")
+            if k in ("state", "contact", "next_contact", "done", "ssr_foot1")
         }
+        # The main replay limits reads after a reset. The feature cursor stays monotonic
+        # because the two buffers may have different, non-divisible capacities.
+        features = self._ssr_feature_cache[(self._ssr_feature_step + offsets) % len(self._ssr_feature_cache)]
         state = data["state"]
         heading = matrix_from_quat(yaw_quat(state[..., 3:7]))[..., :2, :2]
         target, valid = first_contact_labels(
@@ -167,7 +180,7 @@ class SSRRunner(PGMTSuperMimicRunner):
             self.train_cfg["ssr"]["max_contact_steps"],
         )
         holdout = torch.arange(self.env.num_envs, device=self.device) % self.options.world_model.holdout_stride == 0
-        self.guidance.fit(data["ssr_features"].detach(), target, valid, holdout, self.ssr_generator)
+        self.guidance.fit(features.detach(), target, valid, holdout, self.ssr_generator)
 
     def _update_policy(self, train_actor):
         if self.learner_round % self.train_cfg["ssr"]["refresh_interval"] == 0:

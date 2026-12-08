@@ -71,3 +71,7 @@ class Height187RunnerCfg(G1PGMTSuperMimicCfg):
     ssr: dict = _SSR_V3_DEFAULTS.ssr
     experiment_name: str = "pgmt_ssr_v3_height187"
     run_name: str = "Height187_D1S2_SSRv3"
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.supermimic["collection"]["replay_steps"] = 500

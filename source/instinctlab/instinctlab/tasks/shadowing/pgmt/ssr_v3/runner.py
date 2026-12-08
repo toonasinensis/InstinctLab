@@ -30,7 +30,9 @@ class SSRRunnerV3(SSRRunner):
     def __init__(self, env, train_cfg, log_dir=None, device="cpu"):
         # Weight 0 never builds the imagined SSR graph, so the actor capture is always safe there.
         capture = bool(train_cfg.get("ssr_actor_cuda_graph", True)) or train_cfg["ssr"]["weight"] == 0
-        self.policy_learner_type = type("SSRPolicyLearnerV3Configured", (SSRPolicyLearnerV3,), {"capture_actor": capture})
+        self.policy_learner_type = type(
+            "SSRPolicyLearnerV3Configured", (SSRPolicyLearnerV3,), {"capture_actor": capture}
+        )
         super().__init__(env, train_cfg, log_dir, device)
 
     def _init_policy(self):
@@ -38,7 +40,12 @@ class SSRRunnerV3(SSRRunner):
         cfg = self.train_cfg["ssr"]
         support = HeightField.from_context(self.command.terrain, cfg["support_resolution"]).to(self.device)
         self.guidance = GuidanceV3(
-            self.rewards, self.analytic_foot.grid, cfg, self.train_cfg["seed"] + 17017, support
+            self.rewards,
+            self.analytic_foot.grid,
+            cfg,
+            self.train_cfg["seed"] + 17017,
+            support,
+            compile_support_lookup=self.options.execution.compile != "none",
         )
         ids = torch.arange(self.env.num_envs, device=self.device)
         with torch.no_grad():
