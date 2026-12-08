@@ -7,14 +7,17 @@ from isaaclab.utils.math import quat_apply_inverse
 
 
 class InitialTimeOut(ManagerTermBase):
-    """Stagger the first episode without changing its real age or later time limits."""
+    """Stagger the first episode after startup or the switch from flat warmup to terrain."""
 
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
-        generator = torch.Generator(device=self.device).manual_seed(env.cfg.seed + 15013)
-        self.limits = torch.randint(
-            1, env.max_episode_length + 1, (self.num_envs,), device=self.device, generator=generator
-        )
+        self._generator = torch.Generator(device=self.device).manual_seed(env.cfg.seed + 15013)
+        self.limits = torch.empty(self.num_envs, dtype=torch.long, device=self.device)
+        self.stagger()
+
+    def stagger(self):
+        """Sample one new deadline per environment without changing its real episode age."""
+        self.limits.random_(1, self._env.max_episode_length + 1, generator=self._generator)
 
     def __call__(self, env):
         return (self.limits < env.max_episode_length) & (env.episode_length_buf >= self.limits)

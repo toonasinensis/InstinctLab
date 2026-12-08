@@ -287,8 +287,13 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         self.command.finish_flat_warmup()
         self.observation, _ = self.env.reset()
         self.logger.episode_rewards.running.zero_()
-        if self.env.unwrapped.episode_length_buf.any() or self.command.terrain.outside.any():
+        native = self.env.unwrapped
+        if native.episode_length_buf.any() or self.command.terrain.outside.any():
             raise AssertionError("Terrain transition did not reset native episode state")
+        # Re-arm after reset so the old flat episodes cannot consume the new deadlines.
+        terminations = native.termination_manager
+        if "initial_time_out" in terminations.active_terms:
+            terminations.get_term_cfg("initial_time_out").func.stagger()
 
     def update_learning_rates(self):
         pairs = dict(

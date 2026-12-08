@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 
 from isaaclab.envs.mdp import time_out
-from isaaclab.managers import TerminationTermCfg
+from isaaclab.managers import TerminationManager, TerminationTermCfg
 
 from instinctlab.tasks.shadowing.pgmt.config.g1.pgmt_terrain_cfg import (
     G1PGMTTerrainPPOValidationEnvCfg,
@@ -13,6 +13,7 @@ from instinctlab.tasks.shadowing.pgmt.config.g1.pgmt_terrain_cfg import (
     G1PGMTTerrainSMEnvCfg_PLAY,
 )
 from instinctlab.tasks.shadowing.pgmt.mdp.terrain_terminations import InitialTimeOut
+from instinctlab.tasks.shadowing.pgmt.supermimic.runners.pgmt_runner import PGMTSuperMimicRunner
 
 
 class InitialTimeOutTests(unittest.TestCase):
@@ -81,6 +82,53 @@ class InitialTimeOutTests(unittest.TestCase):
         env.episode_length_buf[:] = 500
         self.assertFalse(term(env)[[0, 2]].any())
         self.assertTrue(time_out(env)[[0, 2]].all())
+
+    def test_terrain_switch_staggers_the_new_first_episode(self):
+        env, _ = self.make_term()
+        env.sim = SimpleNamespace(is_playing=lambda: True)
+        terms = {
+            "initial_time_out": TerminationTermCfg(func=InitialTimeOut, time_out=True),
+            "time_out": TerminationTermCfg(func=time_out, time_out=True),
+        }
+        manager = env.termination_manager = TerminationManager(terms, env)
+        timeout = manager.get_term_cfg("initial_time_out").func
+        startup_limits = timeout.limits.clone()
+        env.episode_length_buf.fill_(50)
+        manager.reset()  # Consume all the startup deadlines before the terrain switch.
+        self.assertTrue((timeout.limits == env.max_episode_length).all())
+
+        def reset():
+            manager.reset()
+            env.episode_length_buf.zero_()
+            return None, {}
+
+        command = SimpleNamespace(flat_warmup_active=True, terrain=SimpleNamespace(outside=torch.zeros(1)))
+        command.finish_flat_warmup = lambda: setattr(command, "flat_warmup_active", False)
+        runner = SimpleNamespace(
+            env=SimpleNamespace(unwrapped=env, reset=reset),
+            command=command,
+            train_cfg={"flat_warmup_updates": 2000},
+            policy_learner=SimpleNamespace(actor_updates=2000),
+            replay_buffer=[],
+            logger=SimpleNamespace(episode_rewards=SimpleNamespace(running=torch.ones(1))),
+        )
+        rng_state = torch.get_rng_state().clone()
+        PGMTSuperMimicRunner._finish_flat_warmup(runner)
+        self.assertFalse(env.episode_length_buf.any())
+        self.assertTrue(torch.equal(torch.get_rng_state(), rng_state))
+        self.assertFalse(torch.equal(timeout.limits, startup_limits))
+        limits = timeout.limits.clone()
+        self.assertGreater(limits.unique().numel(), 1)
+        PGMTSuperMimicRunner._finish_flat_warmup(runner)
+        torch.testing.assert_close(timeout.limits, limits)  # Only the transition re-arms the term.
+
+        env.episode_length_buf.copy_(limits)
+        self.assertTrue(manager.compute().all())
+        self.assertFalse(manager.terminated.any())
+        torch.testing.assert_close(manager.get_term("time_out"), limits == env.max_episode_length)
+        reset()
+        self.assertFalse(timeout(env).any())
+        self.assertTrue((timeout.limits == env.max_episode_length).all())
 
     def test_only_sm_training_staggers(self):
         train = G1PGMTTerrainSMEnvCfg()
