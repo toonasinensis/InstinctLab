@@ -13,9 +13,8 @@ Local playback dependencies live outside the checkout in the sibling `InstinctLa
 directory. Set `PGMT_REFERENCE_DIR` to override that location.
 The web control panel is http://127.0.0.1:6020 ; change it with `--port`.
 
-This existing MuJoCo player supports one physical robot. The reference ghost, height scan,
-and four terrain attention regions are enabled. The camera remains free; scene changes
-preserve the camera instead of following the robot.
+The MuJoCo player shows one physical robot with a reference ghost and a height scan.
+The attention actor also shows its four terrain regions. Scene changes preserve the free camera.
 
 In the panel, select a motion, terrain and L0--L9; click the terrain map for XY, set heading
 and source time, then choose placement-and-pause or placement-and-play. The scene preview
@@ -26,9 +25,10 @@ Space pauses; R resets; G toggles the reference; H toggles the scan; V switches 
 terrain-adjusted reference display. Time-based reset defaults off (`--reset-seconds 0`);
 failure, motion-end and tile-exit resets stay active.
 
-The player loads the canonical native `TerrainActor` weights, keeps checkpoint observation
-statistics frozen, and bypasses normalization for the 441 terrain values. Joint mapping,
-PD, action scales, armature, limits and reset duration come from the saved environment.
+The player loads native `TerrainActor` (21 × 21) and SuperMimic `TerrainCNNActor` checkpoints,
+including Height187 (17 × 11). It uses the raw actor weights, frozen observation statistics,
+and the checkpoint's scan size, spacing, and offset for the CNN. Both actors receive raw terrain
+heights. Joint mapping, PD, action scales, armature, limits and reset duration come from the saved environment.
 NPZ remains WXYZ at the boundary. Scan point order matches the native ray pattern exactly;
 the panel converts it to physical XY for display. There is no training, automatic evaluation,
 rollout recording or background counterfactual evaluation. Input comparison modes run only

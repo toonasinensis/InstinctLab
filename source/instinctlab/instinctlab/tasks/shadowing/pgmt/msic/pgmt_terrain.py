@@ -218,10 +218,16 @@ def yaw_rotation(q):
 
 
 class TerrainScanner:
-    def __init__(self, model):
+    def __init__(self, model, scan=None):
         self.model = model
-        x, y = np.meshgrid(np.linspace(-1, 1, 21), np.linspace(-1, 1, 21), indexing="ij")
-        self.xy = np.stack((x, y), -1).reshape(441, 2)
+        if scan is None:
+            scan = dict(size=(2.0, 2.0), spacing=0.1, offset=(0.0, 0.0))
+        self.axes = tuple(
+            np.linspace(-size / 2, size / 2, round(size / scan["spacing"]) + 1) + offset
+            for size, offset in zip(scan["size"], scan["offset"], strict=True)
+        )
+        # Match the training HeightField: X is the slow index.
+        self.xy = np.stack(np.meshgrid(*self.axes, indexing="ij"), -1).reshape(-1, 2)
         self.groups = np.array([1, 0, 0, 0, 0, 0], dtype=np.uint8)
         self.direction = np.array([0.0, 0.0, -1.0])
 

@@ -135,7 +135,7 @@ class PGMTMuJoCo:
         self.surface_placement = surface_placement
         self.spawn_clearance = spawn_clearance
         self.terrain_info = terrain_info
-        self.scanner = TerrainScanner(model)
+        self.scanner = TerrainScanner(model, cfg.get("height_scan"))
         self.imu = ImuReader(model)
         self.init_joints = np.array(
             [resolve(cfg["scene"]["robot"]["init_state"]["joint_pos"], name, 0) for name in JOINT_NAMES]

@@ -214,8 +214,16 @@ class SceneOverlay:
         for p, value in zip(points, h):
             # Scan colors encode ground height, NOT attention.
             sphere(p, 0.012, [0.18 + 0.30 * value, 0.52 + 0.30 * value, 0.85 - 0.25 * value, 0.64])
-        weights = result["intent_weights"][:, 0, -4:].mean(0)
         rotation = yaw_rotation(sim.root_quat)
+        root = sim.root_pos
+        arrow_start = np.array([root[0], root[1], sim.flat_height + root[2] + 0.025])
+        arrow_end = arrow_start.copy()
+        arrow_end[:2] += rotation[:, 0] * 0.45
+        line(arrow_start, arrow_end, [0.98, 0.98, 0.98, 1.0], 0.009)
+        if "intent_weights" not in result:
+            return
+
+        weights = result["intent_weights"][:, 0, -4:].mean(0)
         centers = result["glimpse_centers"][
             ..., ::-1
         ]  # Native scan is x-major; grid_sample coordinates are reversed in physical XY.
@@ -232,11 +240,6 @@ class SceneOverlay:
             xy = center @ rotation.T + sim.root_pos[:2]
             z = sim.scanner.heights(sim.data, xy[None])[0]
             sphere([*xy, z + 0.045], 0.027, rgba, f"T{k} {mass*100:.2f}%")
-        root = sim.root_pos
-        arrow_start = np.array([root[0], root[1], sim.flat_height + root[2] + 0.025])
-        arrow_end = arrow_start.copy()
-        arrow_end[:2] += rotation[:, 0] * 0.45
-        line(arrow_start, arrow_end, [0.98, 0.98, 0.98, 1.0], 0.009)
 
 
 def reference_display_snapshot(sim, mode, visible):
@@ -253,9 +256,9 @@ def reference_display_snapshot(sim, mode, visible):
 
 
 def make_snapshot(sim, policy, result, observations, metrics, mode, paused, step):
-    weights = result["intent_weights"][:, 0]
+    x, y = sim.scanner.axes
     rotation = yaw_rotation(sim.root_quat)
-    return dict(
+    snapshot = dict(
         step=step,
         checkpoint_update=policy.update,
         mode=mode,
@@ -263,17 +266,24 @@ def make_snapshot(sim, policy, result, observations, metrics, mode, paused, step
         reset_seconds=sim.reset_seconds,
         terrain=sim.terrain_info["kind"],
         level=sim.terrain_info["level"],
-        height=observations["terrain"].reshape(21, 21).T.tolist(),
-        centers=result["glimpse_centers"][..., ::-1].tolist(),
-        patches=result["glimpse_patches"].reshape(4, 5, 5).transpose(0, 2, 1).reshape(4, 25).tolist(),
-        weights=weights.tolist(),
-        history=result["history_weights"][:, 0].tolist(),
-        terrain_mass=float(weights[:, -4:].sum(-1).mean()),
+        height=observations["terrain"].reshape(len(x), len(y)).T.tolist(),
+        scan_x_m=x.tolist(),
+        scan_y_m=y.tolist(),
         metrics=metrics,
         counterfactual=result["counterfactual"],
         root_pos=sim.root_pos.tolist(),
         colors=COLORS.tolist(),
         root_heading_deg=float(np.rad2deg(np.arctan2(rotation[1, 0], rotation[0, 0]))),
         scan_definition="terrain world z minus pelvis z; yaw aligned; [-5,5] m",
-        patch_definition="4 learned 5x5 patches, side 0.4 m; NOT 441 attention weights",
     )
+    if "intent_weights" in result:
+        weights = result["intent_weights"][:, 0]
+        snapshot.update(
+            centers=result["glimpse_centers"][..., ::-1].tolist(),
+            patches=result["glimpse_patches"].reshape(4, 5, 5).transpose(0, 2, 1).reshape(4, 25).tolist(),
+            weights=weights.tolist(),
+            history=result["history_weights"][:, 0].tolist(),
+            terrain_mass=float(weights[:, -4:].sum(-1).mean()),
+            patch_definition="4 learned 5x5 patches, side 0.4 m; NOT 441 attention weights",
+        )
+    return snapshot
