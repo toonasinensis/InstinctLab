@@ -333,7 +333,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
 
     def _phases(self):
         phases = [] if self.warmup_complete else [("warmup", self.options.collection.warmup_iterations)]
-        return phases + [("train", self._requested_iterations)]
+        return phases + [("train", self._remaining_iterations)]
 
     def _diagnostics(self, index, metrics):
         if index % self.options.world_model.validation_interval == 0:
@@ -364,7 +364,12 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
         if init_at_random_ep_len:
             raise ValueError("SM collection requires native reset/history semantics")
-        self._requested_iterations = num_learning_iterations
+        remaining = num_learning_iterations - self.current_learning_iteration
+        if remaining < 0:
+            raise ValueError("The total training iteration budget precedes this run's checkpoint")
+        if remaining == 0 and self.warmup_complete:
+            return
+        self._remaining_iterations = remaining
         self.run()
 
     def _cleanup(self):

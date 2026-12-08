@@ -2,8 +2,10 @@
 
 import torch
 import unittest
+from pathlib import Path
 from tensordict import TensorDict
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.learner_utils import CapturedUpdate as CoreCapture
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_learner_utils import CapturedUpdate, lambda_returns
@@ -79,6 +81,33 @@ class InheritanceTests(unittest.TestCase):
         arguments = inspect.signature(PGMTWorldModelEnv).parameters
         self.assertNotIn("policy", arguments)
         self.assertNotIn("value", arguments)
+
+    def test_resumed_runner_stops_at_total_iteration_budget(self):
+        from instinctlab.tasks.shadowing.pgmt.supermimic.runners.pgmt_runner import PGMTSuperMimicRunner
+
+        runner = object.__new__(PGMTSuperMimicRunner)
+        runner.cfg = SimpleNamespace(save_interval=1000)
+        runner.log_root = Path("unused")
+        runner.current_learning_iteration = 2000
+        runner.warmup_complete = True
+        runner._prepare_training = Mock()
+        runner.iteration = Mock(side_effect=dict)
+        runner._diagnostics = Mock()
+        runner._log_iteration = Mock()
+        runner._save_training = Mock()
+        runner._cleanup = Mock()
+
+        runner.learn(5000)
+
+        self.assertEqual(runner.iteration.call_count, 3000)
+        self.assertEqual(runner.current_learning_iteration, 5000)
+        self.assertEqual(runner._save_training.call_args.args, (runner.log_root / "model_5000.pt",))
+
+        runner._prepare_training.reset_mock()
+        runner.learn(5000)
+        with self.assertRaisesRegex(ValueError, "checkpoint"):
+            runner.learn(4999)
+        runner._prepare_training.assert_not_called()
 
     def test_task_extensions_reuse_the_update_and_capture_loops(self):
         self.assertIs(WorldModelLearner._update_from, CoreWM._update_from)
