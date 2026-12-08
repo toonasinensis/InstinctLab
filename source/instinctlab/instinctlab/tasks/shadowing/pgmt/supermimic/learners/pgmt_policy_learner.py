@@ -9,6 +9,7 @@ import copy
 import torch
 from tensordict import TensorDict
 
+from instinctlab.tasks.shadowing.pgmt.supermimic.distributed import distributed_objective
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_learner_utils import (
     CapturedUpdate,
     compile_function,
@@ -31,6 +32,8 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         super().__init__(policy.network, value, wm_env, cfg, device=str(next(value.parameters()).device))
         self.actor_optimizer, self.value_optimizer = self.actor_optimizers[0], self.critic_optimizers[0]
         self._actor_update = self._captured_update
+        self.actor_objective = distributed_objective(policy.network, self.imagine)
+        self.critic_objective = distributed_objective(value, self._critic_objective)
         self.ema = copy.deepcopy(policy.network).eval().requires_grad_(False)
         self.value_forward = compile_function(value.forward, execution.compile != "none")
         self.objective_forward = compile_function(self.objective, execution.compile != "none")
@@ -165,7 +168,7 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             inputs = inputs.clone()
             initial = inputs["data", "state"][:, 0].detach().requires_grad_()
             inputs["data", "state"] = torch.cat((initial[:, None], inputs["data", "state"][:, 1:]), 1)
-        result = self.imagine(inputs)
+        result = self.actor_objective(inputs)
         torch._assert_async(result["valid"].all(), "Imagined rollout left valid reference/terrain domain")
         if self.cfg.value_gradient_weight:
             target = torch.autograd.grad(-len(initial) * result["loss"], initial, retain_graph=True)[0]
@@ -200,6 +203,9 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         return result
 
     def _critic_loss(self, features, targets, ids, epoch):
+        return self.critic_objective(features, targets, ids, epoch)
+
+    def _critic_objective(self, features, targets, ids, epoch):
         loss = (self.value_forward(features[ids]) - targets[ids]).square().mean()
         stats = dict(value_loss=loss.detach())
         if self.gradient_data is not None and epoch == 0:

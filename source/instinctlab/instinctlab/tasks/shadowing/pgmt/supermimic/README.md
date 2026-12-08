@@ -59,6 +59,23 @@ See the repository-root `REVIEW.md`, `SM_ARCHITECTURE.md` and `SM_VALIDATION.md`
 contracts and measured validation. Only the Newton PGMT path is validated by this migration;
 original mjlab scripts and convergence equivalence require their own checks.
 
+## Multi-GPU heightscan training
+
+```bash
+torchrun --standalone --nproc-per-node=2 scripts/instinct_rl/train.py \
+  --task Instinct-PGMT-SuperMimic-G1-Newton-v0 --num_envs 2048 --run_name height187-ddp
+```
+
+Environment counts and learner batch sizes are per GPU. DDP averages the actor, critic and
+world-model gradients across ranks before optimizer steps. The warmup policy normalizer pools
+observations across ranks. Configured learning rates apply directly.
+
+Multi-GPU runs use eager optimizer updates and retain the configured network compilation mode.
+Rank zero writes its training metrics and the shared checkpoint, which also stores the environment
+and RNG state for each rank. Resume with the same number of GPUs and the same per-rank configuration.
+This path covers the heightscan runner. Depth and SSR require separate synchronization for their
+encoder and online predictor, respectively.
+
 ## G1 head-depth training
 
 The depth extension inherits the same collection and training loop. Its task recipes are:

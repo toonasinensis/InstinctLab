@@ -86,6 +86,8 @@ class SSRLogger(PGMTLogger):
 
 
 class SSRRunner(PGMTSuperMimicRunner):
+    # The online foothold predictor would need its own distributed updates.
+    supports_distributed = False
     imagination_type = SSRWorldModelEnv
     policy_learner_type = SSRPolicyLearner
 

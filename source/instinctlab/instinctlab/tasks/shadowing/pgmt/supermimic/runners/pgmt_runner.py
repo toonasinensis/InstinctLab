@@ -2,6 +2,8 @@
 
 import copy
 import torch
+import torch.distributed as dist
+from dataclasses import replace
 from pathlib import Path
 from tensordict import TensorDict
 
@@ -15,6 +17,7 @@ from instinctlab.tasks.shadowing.pgmt.foot_rewards import FootContactRewards
 from instinctlab.tasks.shadowing.pgmt.heightfield import HeightField
 
 from ..config import from_dict
+from ..distributed import world_size
 from ..envs.pgmt_world_model_env import PGMTWorldModelEnv
 from ..layouts import RobotLayout
 from ..learners.pgmt_learner_utils import compile_function, set_learning_rate
@@ -33,13 +36,25 @@ from .supermimic_runner import SuperMimicRunner, SuperMimicRunnerCfg, WorldModel
 
 
 class PGMTSuperMimicRunner(SuperMimicRunner):
+    supports_distributed = True
+
     def __init__(self, env, train_cfg, log_dir=None, device="cpu"):
         self.train_cfg = train_cfg
         self.options = from_dict(train_cfg["supermimic"])
+        self.world_size = world_size()
+        self.rank = dist.get_rank() if self.world_size > 1 else 0
+        if self.world_size > 1:
+            if not self.supports_distributed:
+                raise ValueError(f"Distributed training is not supported by {type(self).__name__}")
+            if self.options.execution.cuda_graph:
+                # The DDP reducers run outside the single-process optimizer captures.
+                self.options = replace(self.options, execution=replace(self.options.execution, cuda_graph=False))
         self.log_root = None if log_dir is None else Path(log_dir)
         self.device = torch.device(device)
         self.generators = {
-            name: torch.Generator(device=self.device).manual_seed(train_cfg["seed"] + getattr(self.options.seeds, name))
+            name: torch.Generator(device=self.device).manual_seed(
+                train_cfg["seed"] + self.rank + getattr(self.options.seeds, name)
+            )
             for name in ("replay", "actor", "collection", "critic", "observation", "gradient")
         }
         self.current_learning_iteration = self.learner_round = self.collection_steps = 0
@@ -234,6 +249,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
 
     def _finish_collection(self):
         self.policy.finish_collection()
+        if self.world_size > 1 and not self.warmup_complete and self.normalize_during_warmup:
+            self.policy.normalizer.sync_across_processes()
 
     def _updates_this_iteration(self):
         return 1
@@ -325,8 +342,12 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             raise ValueError("Training requires an explicit output directory")
         self.log_root.mkdir(parents=True, exist_ok=True)
         self.logger.open()
-        if not (self.log_root / "initial.pt").exists():
-            self.save(self.log_root / "initial.pt")
+        initial = self.log_root / "initial.pt"
+        needs_initial = [self.rank == 0 and not initial.exists()]
+        if self.world_size > 1:
+            dist.broadcast_object_list(needs_initial, src=0, device=self.device)
+        if needs_initial[0]:
+            self.save(initial)
         if len(self.replay_buffer) < self.options.collection.initial_steps:
             self._before_iteration(False)
             self.collect(self.options.collection.initial_steps)

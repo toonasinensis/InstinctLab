@@ -4,6 +4,7 @@ import json
 import math
 import time
 import torch
+import torch.distributed as dist
 from torch.utils.tensorboard.writer import FileWriter
 
 from tensorboard.compat.proto.summary_pb2 import Summary
@@ -30,6 +31,8 @@ class PGMTLogger(Logger):
         )
 
     def open(self):
+        if dist.is_initialized() and dist.get_rank() != 0:
+            return
         self.writer = FileWriter(str(self.log_root / "tensorboard"))
         self.stream = (self.log_root / "metrics.jsonl").open("a", buffering=1)
 
@@ -40,6 +43,8 @@ class PGMTLogger(Logger):
             self.writer = self.stream = None
 
     def diagnostics(self, metrics, iteration):
+        if self.stream is None:
+            return
         with (self.log_root / "wm-metrics.jsonl").open("a") as stream:
             stream.write(json.dumps(dict(iteration=iteration, **metrics)) + "\n")
 
@@ -47,6 +52,10 @@ class PGMTLogger(Logger):
         scalars = {self.scalar_tag(key): float(value) for key, value in metrics.items()}
         if not all(math.isfinite(value) for value in scalars.values()):
             raise FloatingPointError("Nonfinite training metrics")
+        # Every rank discards its reset extras, even when only rank zero writes metrics.
+        self.ep_extras.clear()
+        if self.stream is None:
+            return
         self.stream.write(
             json.dumps(
                 dict(
@@ -66,8 +75,6 @@ class PGMTLogger(Logger):
                 Summary(value=[Summary.Value(tag=key, simple_value=value) for key, value in scalars.items()]),
                 iteration,
             )
-        # Only task aggregates are retained; do not accumulate reset extras forever.
-        self.ep_extras.clear()
         print(
             f"[SuperMimic] {phase} actor={actor_updates} seconds={scalars['Performance/iteration_seconds']:.3f}",
             flush=True,

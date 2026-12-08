@@ -8,6 +8,7 @@ import torch
 from torch.nn import functional as F
 from typing import TypedDict
 
+from instinctlab.tasks.shadowing.pgmt.supermimic.distributed import distributed_objective
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_learner_utils import (
     CapturedUpdate,
     compile_function,
@@ -35,7 +36,7 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
         self.context, self.optimizer_cfg, self.execution = context, optimizer_cfg, execution
         super().__init__(dynamics, dynamics.representation, cfg, device=str(context.device))
         self.optimizer = self.optimizers[0]
-        self.loss_forward = compile_function(self.loss, execution.compile != "none")
+        self.loss_forward = distributed_objective(dynamics, compile_function(self.loss, execution.compile != "none"))
         self.updates = 0
         self.frozen_validation = None
 

@@ -24,6 +24,8 @@ def sensor_tensor(value):
 
 
 class PGMTDepthRunner(PGMTSuperMimicRunner):
+    # The vision encoder is shared by the actor and world-model objectives.
+    supports_distributed = False
     policy_type = PGMTDepthPolicy
     imagination_type = PGMTDepthWorldModelEnv
     policy_learner_type = DepthPolicyLearner

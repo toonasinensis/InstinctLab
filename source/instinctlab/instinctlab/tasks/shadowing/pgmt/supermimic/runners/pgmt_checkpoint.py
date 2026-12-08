@@ -1,6 +1,7 @@
 """Atomic checkpoints with explicit ownership and a legacy inference export."""
 
 import torch
+import torch.distributed as dist
 from dataclasses import asdict
 from pathlib import Path
 
@@ -60,16 +61,28 @@ def contract(runner):
 
 def save(runner, path):
     path = Path(path)
+    local = dict(
+        environment=environment_state(runner),
+        generators={key: generator.get_state() for key, generator in runner.generators.items()},
+        torch_rng=torch.get_rng_state(),
+        cuda_rng=torch.cuda.get_rng_state(runner.device) if runner.device.type == "cuda" else None,
+    )
+    rank_states = None
+    if runner.world_size > 1:
+        local["environment"] = {
+            key: value.cpu() if torch.is_tensor(value) else value for key, value in local["environment"].items()
+        }
+        rank_states = [None] * runner.world_size if runner.rank == 0 else None
+        dist.gather_object(local, rank_states, dst=0)
+        if runner.rank != 0:
+            return
     payload = dict(
         schema=SCHEMA,
         contract=contract(runner),
         policy=runner.policy_learner.state_dict(),
         world_model=runner.world_model_learner.state_dict(),
-        environment=environment_state(runner),
+        **local,
         normalizers={key: module.state_dict() for key, module in runner.normalizers.items()},
-        generators={key: generator.get_state() for key, generator in runner.generators.items()},
-        torch_rng=torch.get_rng_state(),
-        cuda_rng=torch.cuda.get_rng_state(runner.device),
         iteration=runner.current_learning_iteration,
         learner_round=runner.learner_round,
         warmup_complete=runner.warmup_complete,
@@ -77,6 +90,8 @@ def save(runner, path):
         step_accumulator=runner.step_accumulator,
         normalize_during_warmup=runner.normalize_during_warmup,
     )
+    if rank_states is not None:
+        payload["rank_states"] = rank_states
     # Existing evaluation/play readers can extract the raw or EMA actor as before.
     output = dict(
         supermimic=payload,
@@ -109,23 +124,28 @@ def save(runner, path):
 
 def load(runner, path):
     payload = torch.load(path, map_location=runner.device, weights_only=True)["supermimic"]
+    rank_states = payload.get("rank_states", [payload])
+    if len(rank_states) != runner.world_size:
+        raise ValueError(f"Checkpoint used {len(rank_states)} ranks; resume requires the same world size")
     if payload["schema"] != SCHEMA or payload["contract"] != contract(runner):
         raise ValueError("Resume configuration differs; use explicit weight initialization for a changed experiment")
     runner.policy_learner.load_state_dict(payload["policy"])
     runner.world_model_learner.load_state_dict(payload["world_model"])
     for name, state in payload["normalizers"].items():
         runner.normalizers[name].load_state_dict(state)
-    for name, state in payload["generators"].items():
+    local = rank_states[runner.rank]
+    for name, state in local["generators"].items():
         runner.generators[name].set_state(state.cpu())
-    torch.set_rng_state(payload["torch_rng"].cpu())
-    torch.cuda.set_rng_state(payload["cuda_rng"].cpu(), runner.device)
+    torch.set_rng_state(local["torch_rng"].cpu())
+    if runner.device.type == "cuda":
+        torch.cuda.set_rng_state(local["cuda_rng"].cpu(), runner.device)
     runner.current_learning_iteration = payload["iteration"]
     runner.learner_round = payload["learner_round"]
     runner.warmup_complete = payload["warmup_complete"]
     runner.collection_steps = payload["collection_steps"]
     runner.step_accumulator = payload["step_accumulator"]
     runner.normalize_during_warmup = payload["normalize_during_warmup"]
-    restore_environment(runner, payload["environment"])
+    restore_environment(runner, local["environment"])
     # Simulator episodes/replay restart; model, optimizer, clocks and curriculum continue.
 
 

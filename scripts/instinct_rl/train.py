@@ -10,6 +10,7 @@ import multiprocessing as mp
 import os
 import torch
 import torch.distributed as dist
+from contextlib import ExitStack
 
 import warp as wp
 from instinct_rl.runners import OnPolicyRunner
@@ -60,14 +61,16 @@ def main():
         raise ValueError("Distributed training requires a CUDA device.")
 
     cli.pre_launch_video_config(env_cfg, args_cli, video_interval=args_cli.video_interval)
-    with launch_simulation(env_cfg, args_cli):
+    with launch_simulation(env_cfg, args_cli), ExitStack() as cleanup:
         # Import the simulator-dependent wrapper only after the simulator starts.
         from instinctlab.utils.wrappers.instinct_rl.vecenv_wrapper import InstinctRlVecEnvWrapper
 
+        rank = 0
         if args_cli.distributed:
             # Keep device-less Warp launches on this process's resolved distributed device.
             wp.set_device(env_cfg.sim.device)
-            dist.init_process_group(backend="nccl")
+            dist.init_process_group(backend="nccl", device_id=torch.device(env_cfg.sim.device))
+            cleanup.callback(dist.destroy_process_group)
             auto_affinity()
             rank, world_size = dist.get_rank(), dist.get_world_size()
             env_cfg.seed += rank
@@ -81,18 +84,25 @@ def main():
         )
         print(f"[INFO] Logging experiment in directory: {log_root_path}")
 
-        resume_path = None
-        if agent_cfg.resume:
-            resume_path = cli.checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
-            print(f"[INFO] Resuming experiment from checkpoint: {resume_path}")
-        log_dir = os.path.join(
-            log_root_path,
-            args_cli.log_dir_name
-            or cli.train_log_dir_name(getattr(env_cfg, "run_name", None), agent_cfg.run_name, resume_path),
-        )
+        paths = [None, None]
+        if rank == 0:
+            resume_path = None
+            if agent_cfg.resume:
+                resume_path = cli.checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
+                print(f"[INFO] Resuming experiment from checkpoint: {resume_path}")
+            log_dir = os.path.join(
+                log_root_path,
+                args_cli.log_dir_name
+                or cli.train_log_dir_name(getattr(env_cfg, "run_name", None), agent_cfg.run_name, resume_path),
+            )
+            paths = [log_dir, resume_path]
+        if args_cli.distributed:
+            dist.broadcast_object_list(paths, src=0, device=torch.device(env_cfg.sim.device))
+        log_dir, resume_path = paths
 
         env_cfg.log_dir = log_dir
-        cli.apply_video_recording(env_cfg, args_cli, os.path.join(log_dir, "videos", "train"))
+        if rank == 0:
+            cli.apply_video_recording(env_cfg, args_cli, os.path.join(log_dir, "videos", "train"))
         env = gym.make(args_cli.task, cfg=env_cfg)
 
         if isinstance(env.unwrapped.cfg, DirectMARLEnvCfg):
@@ -101,6 +111,7 @@ def main():
             env = multi_agent_to_single_agent(env)
 
         env = InstinctRlVecEnvWrapper(env)
+        cleanup.callback(env.close)
         runner_type = (
             string_to_callable(agent_cfg.runner_class_name)
             if getattr(agent_cfg, "runner_class_name", None)
@@ -113,12 +124,12 @@ def main():
             print(f"[INFO]: Loading model checkpoint from: {resume_path}")
             runner.load(resume_path)
 
-        if not args_cli.distributed or dist.get_rank() == 0:
+        if rank == 0:
             dump_yaml(os.path.join(log_dir, "params", "env.yaml"), cli.env_cfg_for_dump(env_cfg))
             dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
 
         profiler = None
-        if args_cli.cprofile:
+        if args_cli.cprofile and rank == 0:
             import cProfile
 
             profiler = cProfile.Profile()
@@ -134,9 +145,6 @@ def main():
             if profiler is not None:
                 profiler.disable()
                 profiler.dump_stats(os.path.join(log_dir, "cprofile_stats.profile"))
-            env.close()
-            if args_cli.distributed:
-                dist.destroy_process_group()
 
 
 if __name__ == "__main__":
