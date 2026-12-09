@@ -44,8 +44,15 @@ def restore_environment(runner, state):
 
 
 def contract(runner):
+    extra = dict(runner.checkpoint_extra_contract())
+    progress = runner.train_cfg.get("progress_reward")
+    if progress and progress["enabled"]:
+        extra["progress_reward"] = dict(progress)
+        # v013 stored the stairs-only contract before the all-terrain option existed.
+        if not progress.get("all_terrains"):
+            extra["progress_reward"].pop("all_terrains", None)
     return dict(
-        **runner.checkpoint_extra_contract(),
+        **extra,
         options=asdict(runner.options),
         policy=runner.train_cfg["policy"],
         num_envs=runner.env.num_envs,

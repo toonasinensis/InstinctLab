@@ -146,6 +146,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             options.collection.history_length,
             reference_frames,
             cfg["termination_softness"],
+            cfg.get("progress_reward"),
         )
         width = mdp.observation_layout.width + layout.feature_width + context.shape[-1] + mdp.critic_context_width
         with torch.random.fork_rng(devices=[device]):
@@ -220,9 +221,9 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         record.update(self._collection_fields())
         record["action_noise"] = ordinary(noise)
         action = self.policy.collect(self.observation) + noise
-        self.observation, _, done, info = self._step_and_store(
-            action, ordinary(self.rewards.state()), extra_fields=record
-        )
+        state = ordinary(self.rewards.state())
+        record.update(self.mdp.record_progress(state))
+        self.observation, _, done, info = self._step_and_store(action, state, extra_fields=record)
         self._step_metrics = {key: ordinary(value) for key, value in info["step"].items()}
         self.logger.process_env_step(self.terminal["native_reward"].sum(-1), done.bool(), info)
         return self.env.num_envs

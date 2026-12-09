@@ -16,6 +16,9 @@ class TerrainContext:
         self.outside = torch.zeros(n, dtype=torch.bool, device=device)
         self.support_z = torch.zeros(n, device=device)
         self.off_platform_steps = torch.zeros(n, device=device)
+        if command.cfg.curriculum_require_center_exit:
+            self.visited_center = torch.zeros(n, dtype=torch.bool, device=device)
+            self.crossed_center_boundary = torch.zeros_like(self.visited_center)
         self.actual_tile = torch.zeros(n, 2, dtype=torch.long, device=device)
         self.initialized = torch.zeros(n, dtype=torch.bool, device=device)
         self.column_names = []
@@ -91,6 +94,12 @@ class TerrainContext:
             self.outside.copy_(~inside | (ij != assigned).any(-1))
             away = (xy - env.scene.env_origins[:, :2]).abs().amax(-1) > c.cfg.off_platform_half_width
             self.off_platform_steps += away
+            if c.cfg.curriculum_require_center_exit:
+                self.crossed_center_boundary |= self.visited_center & away
+                self.visited_center |= ~away
+                if reset_ids is not None:
+                    self.visited_center[reset_ids] = ~away[reset_ids]
+                    self.crossed_center_boundary[reset_ids] = False
         feet = c.robot_body_pos_w[:, c.foot_ids]
         if reset_ids is not None:
             # PhysX articulation link caches may still describe the old episode

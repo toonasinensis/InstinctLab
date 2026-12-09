@@ -29,6 +29,15 @@ class WalkRunPlainRunnerCfg(WalkRunRunnerCfg):
     # whole actor-update CUDA Graph capture with SSR (validated by ssr_v3/parity.py).
     ssr_imagination_batch_size: int = 32768
     ssr_actor_cuda_graph: bool = True
+    progress_reward: dict = dict(
+        enabled=False,
+        window_s=0.32,
+        walk_speed=0.20,
+        deadband_speed=0.05,
+        full_fraction=0.5,
+        weight=0.5,
+        all_terrains=False,
+    )
     ssr: dict = dict(
         weight=2.0,
         refresh_interval=10,

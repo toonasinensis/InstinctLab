@@ -104,6 +104,8 @@ class TerrainMotion(CommandTerm):
             enable_terrain_curriculum=cfg.enable_terrain_curriculum,
             terrain_curriculum_version="max_level_resample_motion_end_v2",
         )
+        if cfg.curriculum_require_center_exit:
+            self.sampling_contract["terrain_curriculum_version"] = "max_level_resample_motion_end_exit_all_v3"
         self.sampling_contract["platform_spawn"] = dict(
             enabled=cfg.randomize_platform_spawn,
             margin=cfg.spawn_platform_margin,
@@ -328,16 +330,19 @@ class TerrainMotion(CommandTerm):
             decay = self.cfg.motion_failure_decay
             self.stratum_failure.mul_(decay).add_(counts.reshape_as(self.stratum_failure), alpha=1 - decay)
             if self.cfg.enable_terrain_curriculum and t.cfg.terrain_type == "generator":
-                # 跑满时长或参考动作正常结束，且无失败、未越界才算成功；非平地仍需离开中心平台。
+                # 跑满时长或参考动作正常结束，且无失败、未越界才算成功；按配置检查是否离开中心区域。
                 # 成功升一级、失败降一级；通过最高等级后随机分配等级，并同步出生原点。
                 completed = (
                     self.env.termination_manager.get_term("time_out")[old]
                     | self.env.termination_manager.get_term("motion_end")[old]
                 )
                 success = completed & ~failed & ~self.terrain.outside[old]
-                success &= (self.terrain.off_platform_steps[old] > self.cfg.curriculum_off_platform_steps) | (
-                    family == 0
-                )
+                if self.cfg.curriculum_require_center_exit:
+                    success &= self.terrain.crossed_center_boundary[old]
+                else:
+                    success &= (self.terrain.off_platform_steps[old] > self.cfg.curriculum_off_platform_steps) | (
+                        family == 0
+                    )
                 t.update_env_origins(old, success, failed)
         if self.cfg.randomize_terrain_on_reset:
             # Sample every terrain column and difficulty independently on each reset.
@@ -452,6 +457,7 @@ class TerrainMotionCfg(CommandTermCfg):
     off_platform_spawn_probability: float = 0.0
     off_platform_spawn_half_width: float = 3.0
     curriculum_off_platform_steps: int = 50
+    curriculum_require_center_exit: bool = False
     motion_uniform_fraction: float = 0.2
     motion_failure_decay: float = 0.99
     enable_contact_objectives: bool = True

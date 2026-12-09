@@ -197,6 +197,7 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         derivative_valid[:, 0] = self.data["derivative_valid"][:, 0]
         bodies = self.bodies_forward(all_states.flatten(0, 1), ids[:, None].expand(-1, horizon + 1).flatten())
         features = torch.stack(self.feature_rows, 1)
+        progress_history = self.data["progress_history"][:, 0].contiguous() if self.mdp.progress is not None else None
         reward, survival, means = self.rewards_forward(
             all_states,
             torch.stack(self.actions, 1).flatten(0, 1),
@@ -208,6 +209,7 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             ids,
             bodies,
             torch.stack(self.logits, 1).flatten(0, 1) if self.logits else None,
+            progress_history,
         )
         result = dict(features=features, rewards=reward, survival=survival, valid=self.valid, reward_means=means)
         return self.augment_trajectory(result, all_states, bodies)
@@ -228,6 +230,7 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         ids,
         all_bodies,
         contact_logits=None,
+        progress_history=None,
     ):
         """Batched rewards and returns; keep gradients to every imagined step."""
         batch, steps = all_states.shape[:2]
@@ -255,6 +258,12 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         rewards, reward_means = self.augment_imagined_rewards(
             rewards, successor, reward_context, ids, horizon, bodies, contact_logits, previous_bodies, derivative_valid
         )
+        if self.mdp.progress is not None:
+            reference = reward_context["ref_position"].reshape(batch, horizon, 3)
+            positions = self.mdp.progress.positions(all_states[:, 1:], reference)
+            family = reward_context["family"].reshape(batch, horizon)
+            rewards = self.mdp.progress.apply(rewards.reshape(batch, horizon, -1), progress_history, positions, family)
+            reward_means = rewards.detach().mean((0, 1))
         rewards = rewards.sum(-1).reshape(batch, horizon)
         survival = self.mdp.soft_survival(successor, supports, reward_context, bodies).reshape(batch, horizon)
         return rewards, survival, reward_means

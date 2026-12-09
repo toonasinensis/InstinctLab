@@ -9,6 +9,8 @@ class EpisodeRewards:
 
     def __init__(self, num_envs, terms, base_terms, max_seconds, device):
         self.terms, self.base_terms, self.max_seconds = tuple(terms), base_terms, max_seconds
+        analytic_end = next((i for i, name in enumerate(self.terms) if name.startswith("progress/")), len(self.terms))
+        self.analytic_slice = slice(base_terms + 4, analytic_end)
         self.running = torch.zeros(num_envs, len(terms), device=device)
         self.completed = self.running.new_zeros(len(terms))
         self.count = torch.zeros((), dtype=torch.long, device=device)
@@ -33,8 +35,9 @@ class EpisodeRewards:
         metrics = {"Episode_Reward/" + key.replace("/", "_"): float(value) for key, value in zip(self.terms, means)}
         metrics["Episode_Reward/base19"] = float(means[: self.base_terms].sum())
         metrics["Episode_Reward/contact4"] = float(means[self.base_terms : self.base_terms + 4].sum())
-        if len(self.terms) > self.base_terms + 4:
-            metrics["Episode_Reward/analytic2"] = float(means[self.base_terms + 4 :].sum())
+        analytic = means[self.analytic_slice]
+        if analytic.numel():
+            metrics["Episode_Reward/analytic2"] = float(analytic.sum())
         metrics["Episode_Reward/total"] = float(means.sum())
         metrics["Episode/completed_count"] = count
         self.completed.zero_()

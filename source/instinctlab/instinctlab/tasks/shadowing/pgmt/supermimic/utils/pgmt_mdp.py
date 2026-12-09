@@ -13,16 +13,26 @@ from instinctlab.tasks.shadowing.pgmt.tensor_math import quat_apply, quat_apply_
 
 from ..layouts import TensorLayout
 from ..pgmt_sim_context import ordinary
+from .pgmt_progress import StairProgressReward
 
 
 class PGMTMDP:
-    def __init__(self, rewards, normalizer, dynamics, history_length, reference_frames, softness):
+    def __init__(self, rewards, normalizer, dynamics, history_length, reference_frames, softness, progress_reward=None):
         self.rewards, self.normalizer, self.dynamics = rewards, normalizer, dynamics
         self.command = c = rewards.command
         self.layout = dynamics.representation.layout
         self.state_layout = self.layout.state
         self.history_length, self.reference_frames = history_length, reference_frames
         self.softness = softness
+        progress_cfg = progress_reward or {}
+        self.progress = (
+            StairProgressReward(
+                c.env.step_dt, **{key: value for key, value in progress_cfg.items() if key != "enabled"}
+            )
+            if progress_cfg.get("enabled")
+            else None
+        )
+        self.progress_history = None
         self.proprio_widths = dict(
             projected_gravity=self.layout.spatial,
             base_ang_vel=self.layout.spatial,
@@ -256,6 +266,14 @@ class PGMTMDP:
             observation[:, : self.proprio_size], tuple(self.proprio_widths.values()), self.history_length
         )
 
+    def record_progress(self, state):
+        if self.progress is None:
+            return {}
+        c = self.command
+        position = self.progress.positions(state, c.anchor_pos_w)
+        self.progress_history = self.progress.record(self.progress_history, position, c.env.episode_length_buf == 0)
+        return {"progress_history": ordinary(self.progress_history)}
+
     def capture_transition(self, foot_rewards, analytic_foot, ids, dt):
         native = self.command.env
         command = self.command
@@ -296,4 +314,15 @@ class PGMTMDP:
             analytic_foot.memory.copy_(memory)
             analytic_foot.memory[native.reset_buf.bool()] = 0
             episode_terms.append(terminal["native_analytic_reward"])
-        return terminal, torch.cat(episode_terms, -1)
+        combined = torch.cat(episode_terms, -1)
+        if self.progress is not None:
+            positions = self.progress.positions(terminal["next_state"], terminal["ref_ref_position"])
+            combined = self.progress.apply(
+                combined[:, None], self.progress_history, positions[:, None], terminal["ref_family"][:, None]
+            )[:, 0]
+            names = ["native_reward", "native_foot_reward"]
+            if analytic_foot is not None:
+                names.append("native_analytic_reward")
+            values = combined.split([term.shape[-1] for term in episode_terms] + [1], dim=-1)
+            terminal.update(zip([*names, "native_progress_reward"], values, strict=True))
+        return terminal, combined

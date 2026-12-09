@@ -28,6 +28,20 @@ walk/jog/run，无风格化动作）转成 PGMT named 格式并生成接触标�
 课程：使用本地主仓 `mdp/terrain_commands.py` 的修改，`time_out` 或 `motion_end` 都算完成
 （`max_level_resample_motion_end_v2`），其余条件不变。
 
+## 参考行进方向的进度奖励
+
+`ssr_v3.train` 的 `--progress-reward stairs` 复用 T3_27 的楼梯奖励（v013），
+`--progress-reward all` 将同一个公式用于全部地形（v014 起）。默认 `off`。
+真实步和想象步共用过去 0.32 秒的根部 XY 净位移，reset 时用新出生位置填满前史。
+参考速度至少 0.20 m/s 时，沿参考方向的实际速度从 0.05 m/s 到参考速度的一半，
+正奖励倍率从 0 线性升到 1。另加有符号进度项，系数为 0.5，按控制步长计入，倒退扣分。
+例如参考走 0.5 m/s，实际沿该方向走 0.15 m/s 时拿到一半正奖励。SSR 落脚惩罚独立结算。
+
+`--require-center-exit` 启用 v015 起的升级条件，适用于平地在内的所有地形。
+机器人须在同一 episode 内先进入或出生在中心 1 m × 1 m 的方框内，再走到框外，
+并正常完成参考动作或超时，且没有失败或越地块。v017/v018 的这两项设置为
+`--progress-reward all --require-center-exit`。此方框仅供课程和离开平台指标使用。
+
 ## 执行优化（不改奖励/学习语义）
 
 - 支撑判定预计算为 uint8 表 `[foot, 16 yaw bins, y, x]`（约 2.6GB 显存），每个候选格查一次表；
