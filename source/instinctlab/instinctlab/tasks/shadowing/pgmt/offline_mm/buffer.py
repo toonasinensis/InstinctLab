@@ -38,7 +38,7 @@ class PacketMotion(LafanNamedMotion):
         )
         self.brake = torch.zeros_like(self.stable, dtype=torch.float32)
         self.profiles = {}
-        for kind in ("walk", "stand", "turn"):
+        for kind in ("walk", "stand", "turn", "backward"):
             self.profiles[kind] = torch.tensor(
                 [i for i, clip in enumerate(self.clips) if clip["kind"] == kind], dtype=torch.long, device=self.device
             )

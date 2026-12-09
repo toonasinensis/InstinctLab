@@ -18,6 +18,7 @@ from ..actor_elevation_map import ActorElevationMap
 from ..actor_height_scan import ActorHeightScan, actor_scan_pose
 from ..config import from_dict
 from ..envs.pgmt_world_model_env import PGMTWorldModelEnv
+from ..horizontal_push import HorizontalPush
 from ..layouts import RobotLayout
 from ..learners.pgmt_learner_utils import compile_function, set_learning_rate
 from ..learners.pgmt_policy_learner import PGMTActorCriticPolicyLearner
@@ -54,12 +55,19 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         self._actor_scan_zero_mask = None
         self._actor_scan_delay = None
         self._actor_elevation_offset = None
+        self._other_flat_noise_episode = None
         cfg = SuperMimicRunnerCfg(
             max_iterations=train_cfg["max_iterations"],
             save_interval=train_cfg["save_interval"],
             run_name=train_cfg["run_name"],
             history_length=self.options.collection.history_length,
         )
+        self.horizontal_push = None
+        push_cfg = train_cfg.get("horizontal_push")
+        if push_cfg and push_cfg["max_delta_speed"] != 0:
+            generator = torch.Generator(device=self.device).manual_seed(train_cfg["seed"] + 1_000_003)
+            self.generators["horizontal_push"] = generator
+            self.horizontal_push = HorizontalPush(push_cfg, env.unwrapped.step_dt, env.num_envs, self.device, generator)
         super().__init__(env, cfg, task_id="PGMT", device=self.device)
         self.ids = torch.arange(env.num_envs, device=self.device)
         self.observation, _ = env.get_observations()
@@ -161,7 +169,10 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             value = Value(width, options.policy.critic_hidden).to(device)
         foot_rewards = FootContactRewards(rewards, cfg["foot_contact"])
         analytic_foot = AnalyticFootRewards(rewards, cfg["analytic_foot"]) if cfg["analytic_foot"]["enabled"] else None
-        if (cfg["foot_contact"]["enabled"] or analytic_foot is not None) and not options.dynamics.predict_contact:
+        needs_contact = (
+            cfg["foot_contact"]["enabled"] or analytic_foot is not None or "auxiliary/turn_contact" in rewards.terms
+        )
+        if needs_contact and not options.dynamics.predict_contact:
             raise ValueError("Enabled contact rewards require the foot probability head")
         self.policy, self.mdp, self.value = policy, mdp, value
         self.foot_rewards, self.analytic_foot = foot_rewards, analytic_foot
@@ -237,6 +248,11 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
     def checkpoint_extra_contract(self):
         progress = self.train_cfg.get("progress_reward")
         contract = {"progress_reward": progress} if progress and progress.get("enabled") else {}
+        gain = self.mdp.command.cfg.velocity_correction_gain
+        if gain != 1.0:
+            contract["velocity_correction_gain"] = gain
+        if self.horizontal_push is not None:
+            contract["horizontal_push"] = dict(self.train_cfg["horizontal_push"])
         if self.actor_height_scan is not None:
             contract["actor_height_scan_hz"] = self.train_cfg["actor_height_scan_hz"]
             contract["actor_height_scan_period_steps"] = self.actor_height_scan.period
@@ -252,6 +268,12 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
                 elevation = dict(self.train_cfg["actor_elevation_map"])
                 if not self.actor_elevation_map.standing_noise_m:
                     elevation.pop("standing_noise_m", None)
+                if not self.actor_elevation_map.flat_turn_noise_m:
+                    elevation.pop("flat_turn_noise_m", None)
+                    elevation.pop("flat_turn_noise_probability", None)
+                if not self.actor_elevation_map.other_flat_episode_probability:
+                    elevation.pop("other_flat_episode_probability", None)
+                if not self.actor_elevation_map.foot_noise_m:
                     elevation.pop("standing_foot_radius_m", None)
                 if not self.actor_elevation_map.side_noise_m:
                     elevation.pop("side_noise_m", None)
@@ -345,7 +367,21 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         )
         record["actor_elevation_offset"] = ordinary(self._actor_elevation_offset)
         seed = elevation.draw_seed(step.shape, step.device, generator)
-        pose = elevation.capture_pose(state, seed, record["motion"], record["family"])
+        if elevation.other_flat_episode_probability:
+            selected = elevation.uniform(seed, -2) < elevation.other_flat_episode_probability
+            self._other_flat_noise_episode = (
+                selected
+                if self._other_flat_noise_episode is None
+                else torch.where(step == 0, selected, self._other_flat_noise_episode)
+            )
+            record["other_flat_noise_episode"] = ordinary(self._other_flat_noise_episode)
+        pose = elevation.capture_pose(
+            state,
+            seed,
+            record["motion"],
+            record["family"],
+            self._other_flat_noise_episode if elevation.other_flat_episode_probability else False,
+        )
         scan, _ = elevation.sample(pose, self._actor_elevation_offset)
         return scan, pose, elevation.accept(seed)
 
@@ -388,6 +424,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         record.update(self._collection_fields())
         record["action_noise"] = ordinary(noise)
         action = self.policy.collect(self._collection_actor_observation(state, record)) + noise
+        if self.horizontal_push is not None:
+            record["push_applied"] = ordinary(self.horizontal_push.apply(native.scene["robot"], record["episode_step"]))
         self.observation, reward, done, info = self._step_and_store(action, state, extra_fields=record)
         self._step_metrics = {key: ordinary(value) for key, value in info["step"].items()}
         logged = reward.sum(-1) if self.mdp.progress is not None else self.terminal["native_reward"].sum(-1)

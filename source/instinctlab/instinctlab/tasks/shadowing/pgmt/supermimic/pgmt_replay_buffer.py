@@ -97,6 +97,27 @@ class PGMTReplayBuffer(ReplayBuffer):
         data["replay_age"] = age
         return data
 
+    def push_free_sequences(self, eligible, count, horizon, generator):
+        starts = self.size - horizon + 1
+        if starts < 1:
+            raise ValueError("Replay is shorter than the requested push-free window")
+        device = eligible.device
+        flags = self.data["push_applied"]
+        ids = eligible[torch.randint(len(eligible), (2 * count,), device=device, generator=generator)]
+        ages = torch.randint(starts, ids.shape, device=device, generator=generator)
+        rows = self.rows(ages[:, None] + torch.arange(horizon, device=device))
+        keep = ~flags[rows, ids[:, None]].any(dim=1)
+        ids, ages = ids[keep][:count], ages[keep][:count]
+        if len(ids) < count:
+            chronological = flags[self.rows(torch.arange(self.size, device=device))[:, None], eligible[None, :]]
+            legal = (~chronological.unfold(0, horizon, 1).any(dim=-1)).nonzero()
+            if not len(legal):
+                raise ValueError("No push-free window in this replay split")
+            extra = legal[torch.randint(len(legal), (count - len(ids),), device=device, generator=generator)]
+            ages = torch.cat((ages, extra[:, 0]))
+            ids = torch.cat((ids, eligible[extra[:, 1]]))
+        return self.sequences(ids, horizon, generator, history=False, ages=ages)
+
     def clear(self):
         self._step = self.num_transitions = 0
         self.added = 0

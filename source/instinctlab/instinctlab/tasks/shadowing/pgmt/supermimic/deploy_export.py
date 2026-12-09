@@ -139,6 +139,7 @@ def observation_metadata(env, names, scan_shape, non_terrain_width, step_s):
     ):
         raise ValueError("Unsupported history or reference settings for T3_27 heightscan export")
 
+    gain = motion_cfg.get("velocity_correction_gain", 1.0)
     terms = {
         "projected_gravity": ((history, 3), "unit_vector", "World down [0,0,-1] expressed in the pelvis frame"),
         "base_ang_vel": ((history, 3), "rad/s", "Pelvis angular velocity in the pelvis frame, XYZ"),
@@ -255,10 +256,16 @@ def observation_metadata(env, names, scan_shape, non_terrain_width, step_s):
                     "Rotate current placed reference pelvis XY minus robot pelvis XY into current reference yaw"
                 ),
                 "reference_velocity": "Rotate each future placed reference velocity into current reference yaw",
-                "gain_s_inv": 1.0,
+                "gain_s_inv": gain,
                 "gate_speed_m_s": 0.2,
                 "correction_clip_m_s_per_axis": 0.5,
-                "expression": "v_xy + clip(clip(norm(v_xy)/0.2,0,1) * position_error_xy,-0.5,0.5)",
+                "expression": (
+                    "v_xy"
+                    if gain == 0.0
+                    else "v_xy + clip(clip(norm(v_xy)/0.2,0,1) * "
+                    + ("" if gain == 1.0 else "gain_s_inv * ")
+                    + "position_error_xy,-0.5,0.5)"
+                ),
             },
         },
         "terrain_scan": {
@@ -324,6 +331,8 @@ def export_policy(checkpoint, output_dir, params_dir, weights):
     non_terrain = policy_cfg["non_terrain_width"]
     scan_width = math.prod(scan_shape)
     width = non_terrain + scan_width
+    if contract.get("velocity_correction_gain", 1.0) != env["commands"]["motion"].get("velocity_correction_gain", 1.0):
+        raise ValueError("Velocity correction gain differs between checkpoint and environment configuration")
     observations = observation_metadata(env, names, scan_shape, non_terrain, step_s)
     update_steps = contract.get("actor_height_scan_period_steps", 1)
     if type(update_steps) is not int or update_steps < 1:

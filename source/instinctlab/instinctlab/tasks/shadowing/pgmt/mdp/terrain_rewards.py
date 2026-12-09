@@ -34,10 +34,14 @@ def tracking(env, group, quantity, std):
         c.reward_errors = {}
     c.reward_errors[group + "/" + quantity] = (raw.mean(-1), effective.mean(-1))
     if c.use_flat_tracking_std:
+        flat_or_standing = c.flat_or_standing(c.terrain.family, c.motion_ids)
+        if c.cfg.relax_only_leg_pitch and group == "lower" and quantity.startswith("joint_"):
+            upper_std = env.reward_manager.get_term_cfg(quantity, "upper").params["std"]
+            return c.lower_joint_reward(effective, flat_or_standing, std, upper_std)
         aligned_std = std
         if group == "lower" and c.cfg.align_lower_std_on_flat_or_standing:
             aligned_std = env.reward_manager.get_term_cfg(quantity, "upper").params["std"]
-        std = c.tracking_std(c.flat_or_standing(c.terrain.family, c.motion_ids), std, aligned_std)
+        std = c.tracking_std(flat_or_standing, std, aligned_std)
     return torch.exp(-effective.square().mean(-1) / (std * std))
 
 

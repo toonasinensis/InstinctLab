@@ -47,3 +47,54 @@ def turn_swing_clearance(env, scale_m):
         c.terrain.support_z,
         scale_m,
     )
+
+
+class TurnFootTrackingCommand(TurnClearanceCommand):
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.turn_starts = torch.tensor([c.get("turn_start", 0) for c in self.motion.clips], device=self.device)
+        self.turn_ends = torch.tensor(
+            [c["release_tick"] if c["kind"] == "turn" else 0 for c in self.motion.clips], device=self.device
+        )
+
+    def turn_active(self, motion, frame, family):
+        tick = frame // 11
+        return (
+            (family == TERRAIN_FAMILIES["flat"]) & (tick >= self.turn_starts[motion]) & (tick < self.turn_ends[motion])
+        )
+
+    @staticmethod
+    def contact_cost(active, actual, reference, valid, swing_target):
+        swing = swing_target > 0
+        known = valid.bool() | swing
+        stance = reference.bool() & ~swing
+        mismatch = torch.where(stance, 1.0 - actual.float(), actual.float())
+        return active * (mismatch * known).sum(-1) / known.sum(-1).clamp_min(1)
+
+    @staticmethod
+    def orientation_cost(active, rotation, reference_rotation, scale_rad):
+        chord_squared = (rotation - reference_rotation).square().sum((-1, -2)) * 0.5
+        return active * (chord_squared / (chord_squared + scale_rad**2)).mean(-1)
+
+
+def turn_contact(env):
+    c = env.command_manager.get_term("motion")
+    feet = c.foot_ids
+    frame = 11 * c.motion.cursor
+    return c.contact_cost(
+        c.turn_active(c.motion_ids, frame, c.terrain.family),
+        c.contacts.contact[:, feet],
+        c.reference_contacts[:, feet],
+        c.reference_contact_valid[:, feet],
+        c.turn_swing_target(c.motion_ids, frame, c.terrain.family),
+    )
+
+
+def turn_orientation(env, scale_rad):
+    c = env.command_manager.get_term("motion")
+    return c.orientation_cost(
+        c.turn_active(c.motion_ids, 11 * c.motion.cursor, c.terrain.family),
+        matrix_from_quat(c.robot_body_quat_w[:, c.foot_ids]),
+        matrix_from_quat(c.body_quat_w[:, c.foot_ids]),
+        scale_rad,
+    )

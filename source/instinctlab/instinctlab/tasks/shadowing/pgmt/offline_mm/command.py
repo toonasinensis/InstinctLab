@@ -1,4 +1,6 @@
+import math
 import torch
+from itertools import accumulate
 
 from ..mdp.curriculum_commands import Scan187Motion
 
@@ -17,23 +19,34 @@ class PacketCommand(Scan187Motion):
         self.lanes = self.terrain.stair_lane_columns.nonzero().flatten()
         self.sampling_contract["mm_manifest"] = self.motion.motion_data_key
         self.has_turns = self.motion.profiles["turn"].numel() > 0
-        self.sampling_contract["episode_mixture"] = (
-            [0.20, 0.15, 0.20, 0.20, 0.15, 0.10] if self.has_turns else [0.30, 0.15, 0.20, 0.20, 0.15]
-        )
+        default = [0.20, 0.15, 0.20, 0.20, 0.15, 0.10] if self.has_turns else [0.30, 0.15, 0.20, 0.20, 0.15]
+        self.has_backward = self.motion.profiles["backward"].numel() > 0
+        if self.has_backward:
+            if not self.has_turns or "episode_mixture" not in self.motion.index:
+                raise ValueError("Backward packets require the seven-role MM episode mixture")
+            default = [*default, 0.0]
+        mixture = self.motion.index.get("episode_mixture", default)
+        if len(mixture) != len(default) or min(mixture) < 0 or not math.isclose(sum(mixture), 1):
+            raise ValueError("Invalid offline MM episode mixture")
+        self.sampling_contract["episode_mixture"] = mixture
+        order = [0, 5, 1, 2, 3, 4] if self.has_turns else [0, 1, 2, 3, 4]
+        if self.has_backward:
+            order.append(6)
+        self.role_order = torch.tensor(order, device=self.device)
+        self.role_boundaries = torch.tensor(list(accumulate(mixture[i] for i in order))[:-1], device=self.device)
+        self.flat_release_fraction = 0.4 * mixture[0]
 
     def assign_reset_terrain(self, ids, terrain):
         draw = torch.rand(len(ids), device=self.device)
-        role = torch.bucketize(draw, draw.new_tensor([0.30, 0.45, 0.65, 0.85]))
-        if self.has_turns:
-            role = torch.where((role == 0) & (draw >= 0.20), 5, role)
+        role = self.role_order[torch.bucketize(draw, self.role_boundaries)]
         self.role[ids] = role
         self.stop_at_bottom[ids] = (role == 4) & (torch.rand(len(ids), device=self.device) < 0.5)
         self.flat_release[ids] = torch.where(
-            draw < (0.08 if self.has_turns else 0.12), torch.randint(90, 340, role.shape, device=self.device), 99999
+            draw < self.flat_release_fraction, torch.randint(90, 340, role.shape, device=self.device), 99999
         )
         flat = self.flat_columns[torch.randint(len(self.flat_columns), role.shape, device=self.device)]
         lane = self.lanes[torch.randint(len(self.lanes), role.shape, device=self.device)]
-        terrain.terrain_types[ids] = torch.where((role < 2) | (role == 5), flat, lane)
+        terrain.terrain_types[ids] = torch.where((role < 2) | (role >= 5), flat, lane)
         terrain.env_origins[ids] = terrain.terrain_origins[terrain.terrain_levels[ids], terrain.terrain_types[ids]]
         self.reset_roles = role
         self.motion.cursor[ids] = 0
@@ -47,6 +60,10 @@ class PacketCommand(Scan187Motion):
             turns = self.motion.profiles["turn"]
             index = torch.randint(len(turns), family.shape, device=self.device)
             motion = torch.where(self.reset_roles == 5, turns[index], motion)
+        if self.has_backward:
+            backward = self.motion.profiles["backward"]
+            index = torch.randint(len(backward), family.shape, device=self.device)
+            motion = torch.where(self.reset_roles == 6, backward[index], motion)
         return motion
 
     def reset_placement(self, ids):

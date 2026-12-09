@@ -166,23 +166,28 @@ current level at each training update, including separate curves for the two ram
 and stair directions. A terrain with no matching environment has no sample for
 that update. Level 9 on this curve means at least one environment is on level 9.
 
-Use the default T3_27 training script for the configuration from DLC job 36572.
+The default T3_27 release script uses the OfflineMM TurnFootTracking PDGains
+configuration from
+`20261209015206_T3_27_4096_group1_4090_zoffset3m_pushxy1_wmcut_pd08to12_xycorr_init10000_xpgmt`.
+The deployed policy is the EMA export at iteration 28000.
 
 ```bash
 bash "$PROJECT_DIR/train_release_scripts/release_model_T3_27.sh"
 ```
 
-The script starts fresh on one GPU with 4096 environments, 30000 iterations,
-and seed 42. It uses stairs up to 25 cm in both directions, equal upper- and
-lower-body tracking weights, and lower-body tracking sigmas widened by 50%.
-Stair progress reward gating is enabled, and normal completion of the reference
-motion can advance the curriculum without a minimum episode duration. Online
-foothold adaptation is disabled.
+The script runs on one GPU with 4096 environments, 30000 iterations and seed 42.
+It initializes from `model_10000.pt` of the preceding flat-motion run and uses
+the `mm_landing_turn35_stock_20261205` offline MM dataset. The default inputs
+live in the sibling `InstinctLab-local` directory. Use `PGMT_T3_27_INIT_CHECKPOINT`
+or `PGMT_MM_PACKETS` to point to the same inputs on another host.
+`INSTINCTLAB_PYTHON`, `MAX_ITERATIONS`, `SEED` and `LOGROOT` are optional.
 
-The script uses `moving_upright_middlespeed.h5` from the sibling `supermimic`
-checkout and writes logs to the sibling `InstinctLab-local` directory by
-default. Set `PGMT_T3_27_MOTION_H5` to use a different grouped 50 Hz T3 dataset.
-`INSTINCTLAB_PYTHON`, `MAX_ITERATIONS`, `SEED`, and `LOGROOT` are optional overrides.
+The release uses XY velocity correction with gain 1.0 and startup
+randomization of PD stiffness and damping over 0.8–1.2 times their nominal
+values. Collection action noise is zero. Horizontal pushes can change speed
+by up to 1.0 m/s, and the world model samples sequences without pushes.
+The actor elevation map uses a vertical offset of up to 3.0 m and the
+training script's per-episode flat and turning noise settings.
 
 The default release actor acts at 50 Hz and samples its heightscan at 10 Hz.
 It refreshes the scan on reset and every five control steps. Each flat episode,
@@ -192,8 +197,9 @@ update each step. The critic and world model receive the current scan at every
 step. Imagination uses the held scan, episode phase, and zeroing choice from
 replay. Deployment inputs follow the cadence recorded in the checkpoint contract.
 
-`$PROJECT_DIR/train_release_scripts/release_model_T3_27_actor10hz.sh` reproduces
-DLC job 35237 with a 10 Hz actor scan and a zeroing probability of 0.
+`$PROJECT_DIR/train_release_scripts/release_model_T3_27_actor10hz.sh` runs
+the previous from-scratch setup with a 10 Hz actor scan and a zeroing
+probability of 0.
 
 Set `agent.actor_height_scan_noise_std_m` for independent Gaussian height
 noise on each actor scan and `agent.actor_height_scan_random_phase=true` for

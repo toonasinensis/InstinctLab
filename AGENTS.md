@@ -27,7 +27,7 @@
 
 训练默认使用 RTX4090。只有用户明确指定其他 GPU 时，才切换到 A100、A800 或其他资源；RTX4090 需要排队时仍提交到 RTX4090，不自动更换 GPU 类型。
 
-T3_27 默认使用 `$PROJECT_DIR/train_release_scripts/release_model_T3_27.sh` 从头训练。新建有变更的实验时，以该脚本为基线，按下文规范创建对应实验脚本。
+T3_27 默认使用 `$PROJECT_DIR/train_release_scripts/release_model_T3_27.sh` 按发版配置从指定检查点初始化训练。新建有变更的实验时，以该脚本为基线，按下文规范创建对应实验脚本。
 
 ## 本地回放
 

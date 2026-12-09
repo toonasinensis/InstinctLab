@@ -2,7 +2,8 @@ import os
 from dataclasses import asdict
 from pathlib import Path
 
-from isaaclab.managers import RewardTermCfg, TerminationTermCfg
+from isaaclab.envs.mdp import randomize_actuator_gains, randomize_rigid_body_mass
+from isaaclab.managers import EventTermCfg, RewardTermCfg, SceneEntityCfg, TerminationTermCfg
 from isaaclab.utils import configclass
 
 from instinctlab.assets.t3_27 import T3_27_ACTION_SCALE, T3_27_CFG, T3_27_JOINT_NAMES, T3_27_TRACKED_BODIES
@@ -165,6 +166,9 @@ class T3_27PGMTSuperMimicCfg(G1PGMTSuperMimicCfg):
     actor_height_scan_random_phase: bool = False
     actor_height_scan_flat_zero_probability: float = 0.0
     actor_height_scan_delay_range_ms: tuple[float, float] | None = None
+    horizontal_push: dict = dict(
+        max_delta_speed=0.0, episode_probability=0.5, first_seconds=(2.0, 4.0), repeat_seconds=(4.0, 7.0)
+    )
     resume_with_flat_transition_terrain: bool = False
     actor_elevation_map: dict = dict(
         enabled=False,
@@ -178,6 +182,9 @@ class T3_27PGMTSuperMimicCfg(G1PGMTSuperMimicCfg):
         side_noise_m=0.0,
         center_half_width_m=0.20,
         flat_noise_m=0.0,
+        flat_turn_noise_m=0.0,
+        flat_turn_noise_probability=0.5,
+        other_flat_episode_probability=0.0,
     )
     foot_contact: dict = dict(asdict(ContactRewardCfg()), max_foot_vertices=32)
     experiment_name: str = "t3_27_pgmt_supermimic"
@@ -212,6 +219,24 @@ class T3_27PGMTPacketEnvCfg(T3_27PGMTFlatTransitionStairLaneEnvCfg):
 
 
 @configclass
+class T3_27PGMTTorsoDREnvCfg(T3_27PGMTPacketEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        self.events.base_com.params["com_range"]["x"] = (-0.05, 0.05)
+        self.events.randomize_rigid_body_mass = EventTermCfg(
+            func=randomize_rigid_body_mass,
+            mode="startup",
+            params={
+                "asset_cfg": SceneEntityCfg("robot", body_names="torso_link"),
+                "mass_distribution_params": (-4.0, 4.0),
+                "operation": "add",
+                "distribution": "uniform",
+                "min_mass": 1e-6,
+            },
+        )
+
+
+@configclass
 class T3_27PGMTTurnClearanceEnvCfg(T3_27PGMTPacketEnvCfg):
     def __post_init__(self):
         super().__post_init__()
@@ -220,6 +245,44 @@ class T3_27PGMTTurnClearanceEnvCfg(T3_27PGMTPacketEnvCfg):
         self.commands.motion.class_type = TurnClearanceCommand
         self.rewards.auxiliary.turn_swing_clearance = RewardTermCfg(
             func=turn_swing_clearance, weight=-1.0, params={"scale_m": 0.02}
+        )
+
+
+@configclass
+class T3_27PGMTTurnFootTrackingEnvCfg(T3_27PGMTTorsoDREnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        from ...offline_mm.turn_clearance import (
+            TurnFootTrackingCommand,
+            turn_contact,
+            turn_orientation,
+            turn_swing_clearance,
+        )
+
+        self.commands.motion.class_type = TurnFootTrackingCommand
+        self.rewards.auxiliary.turn_contact = RewardTermCfg(func=turn_contact, weight=-1.5)
+        self.rewards.auxiliary.turn_orientation = RewardTermCfg(
+            func=turn_orientation, weight=-1.0, params={"scale_rad": 0.35}
+        )
+        self.rewards.auxiliary.turn_swing_clearance = RewardTermCfg(
+            func=turn_swing_clearance, weight=-0.5, params={"scale_m": 0.02}
+        )
+
+
+@configclass
+class T3_27PGMTTurnFootTrackingPDGainsEnvCfg(T3_27PGMTTurnFootTrackingEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        self.events.randomize_actuator_gains = EventTermCfg(
+            func=randomize_actuator_gains,
+            mode="startup",
+            params={
+                "asset_cfg": SceneEntityCfg("robot"),
+                "stiffness_distribution_params": (0.8, 1.2),
+                "damping_distribution_params": (0.8, 1.2),
+                "operation": "scale",
+                "distribution": "uniform",
+            },
         )
 
 

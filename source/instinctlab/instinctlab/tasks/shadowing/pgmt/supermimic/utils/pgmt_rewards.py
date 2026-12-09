@@ -236,6 +236,8 @@ class AnalyticRewards:
         )
         if "auxiliary/turn_swing_clearance" in self.terms:
             context["turn_swing_target"] = c.turn_swing_target(c.motion_ids, c.motion.cursor * 11, c.terrain.family)
+        if hasattr(c, "turn_active"):
+            context["turn_active"] = c.turn_active(c.motion_ids, c.motion.cursor * 11, c.terrain.family)
         if hasattr(c, "stable_reference"):
             context["stable_reference"] = c.stable_reference(c.motion_ids)
         if c.use_flat_tracking_std:
@@ -303,6 +305,7 @@ class AnalyticRewards:
         exact_surface=False,
         bodies=None,
         previous_bodies=None,
+        foot_probability=None,
     ):
         c = self.command
         position, rotation, velocity, spin = self.bodies(state, ids) if bodies is None else bodies
@@ -344,6 +347,10 @@ class AnalyticRewards:
                 key = group + "/" + name
                 std = self.terms[key].params["std"]
                 if c.use_flat_tracking_std:
+                    if c.cfg.relax_only_leg_pitch and group == "lower" and name.startswith("joint_"):
+                        upper_std = self.terms["upper/" + name].params["std"]
+                        terms[key] = c.lower_joint_reward(error, context["flat_or_standing"], std, upper_std)
+                        continue
                     aligned_std = std
                     if group == "lower" and c.cfg.align_lower_std_on_flat_or_standing:
                         aligned_std = self.terms["upper/" + name].params["std"]
@@ -356,6 +363,7 @@ class AnalyticRewards:
             corrected_planar_velocity(
                 quat_apply_inverse(heading, context["ref_velocity"]),
                 quat_apply_inverse(heading, context["ref_position"] - state[:, :3]),
+                gain=c.cfg.velocity_correction_gain,
             ),
         )
         for name, error in dict(
@@ -383,6 +391,24 @@ class AnalyticRewards:
                 state[:, 7:10],
                 velocity[:, c.foot_ids],
                 context["ref_contact"][:, c.foot_ids] * context["ref_valid"][:, c.foot_ids],
+            )
+        if "turn_active" in context:
+            feet = c.foot_ids
+            active = context["turn_active"]
+            probability = contact[:, feet] if foot_probability is None else foot_probability
+            terms["auxiliary/turn_contact"] = c.contact_cost(
+                active,
+                probability,
+                context["ref_contact"][:, feet],
+                context["ref_valid"][:, feet],
+                context["turn_swing_target"],
+            )
+            key = "auxiliary/turn_orientation"
+            terms[key] = c.orientation_cost(
+                active,
+                rotation[:, feet],
+                matrix_from_quat(context["ref_body_rotation"][:, feet]),
+                self.terms[key].params["scale_rad"],
             )
         key = "auxiliary/turn_swing_clearance"
         if key in self.terms:

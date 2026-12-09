@@ -219,8 +219,13 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             accept = True
             if self.actor_elevation_map is not None:
                 seed = self._actor_elevation_seeds[self._rollout_step - 1]
+                other_flat_episode = (
+                    self.data["other_flat_noise_episode"][:, 0]
+                    if self.actor_elevation_map.other_flat_episode_probability
+                    else False
+                )
                 pose = self.actor_elevation_map.capture_pose(
-                    self.state, seed, self.data["motion"][:, 0], self.data["family"][:, 0]
+                    self.state, seed, self.data["motion"][:, 0], self.data["family"][:, 0], other_flat_episode
                 )
                 fresh, _ = self._sample_actor_scan(pose, self._actor_elevation_offset)
                 accept = self.actor_elevation_map.accept(seed)
@@ -294,6 +299,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         )
         if "turn_swing_target" in self.contexts[0]:
             reward_keys += ("turn_swing_target",)
+        if "turn_active" in self.contexts[0]:
+            reward_keys += ("turn_active",)
         if "stable_reference" in self.contexts[0]:
             reward_keys += ("stable_reference",)
         if "flat_or_standing" in self.contexts[0]:
@@ -365,6 +372,7 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             ids[:, None].expand(-1, horizon).flatten(),
             bodies=bodies,
             previous_bodies=previous_bodies,
+            foot_probability=contact_logits.sigmoid() if "turn_active" in reward_context else None,
         )
         rewards = self.augment_imagined_rewards(
             rewards, successor, reward_context, ids, horizon, bodies, contact_logits, previous_bodies, derivative_valid

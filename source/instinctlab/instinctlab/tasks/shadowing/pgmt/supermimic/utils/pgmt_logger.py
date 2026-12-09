@@ -99,6 +99,8 @@ class PGMTLogger(Logger):
             lengths = replay.data["episode_step"][rows][done].float() + 1
             result["Episode/mean_episode_length"] = float(lengths.mean())
             result["Episode/median_episode_length"] = float(lengths.median())
+        if "push_applied" in replay.data:
+            result["Push/count"] = int(replay.data["push_applied"][rows].sum())
         command = self.command
         if "terrain_sample_fault" in replay.data:
             result["Terrain/isolated_transitions"] = int(replay.data["terrain_sample_fault"][rows].sum())

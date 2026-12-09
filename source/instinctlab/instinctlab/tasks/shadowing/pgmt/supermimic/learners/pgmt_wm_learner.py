@@ -163,6 +163,8 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
                 valid = valid & ~replay_data["terrain_sample_fault"][row, ids]
             if "terrain_ray_missed" in replay_data:
                 valid &= ~replay_data["terrain_ray_missed"][row, ids]
+            if "push_applied" in replay_data:
+                valid &= ~replay_data["push_applied"][row, ids]
             inputs.append(
                 model.inputs(data["state"], data["action"], data["previous_action"], heights, self.context[ids])[valid]
             )
@@ -181,8 +183,11 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
         selected = env_ids % self.cfg.holdout_stride == 0
         eligible = env_ids[selected if validation else ~selected]
         count = self.cfg.validation_batch if validation else self.cfg.batch_size
+        horizon = horizon or self.cfg.horizon
+        if "push_applied" in replay.data:
+            return replay.push_free_sequences(eligible, count, horizon, generator)
         ids = eligible[torch.randint(len(eligible), (count,), device=eligible.device, generator=generator)]
-        return replay.sequences(ids, horizon or self.cfg.horizon, generator, history=False)
+        return replay.sequences(ids, horizon, generator, history=False)
 
     @torch.no_grad()
     def validate(self, replay, env_ids, generator):

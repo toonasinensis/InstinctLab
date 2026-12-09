@@ -196,6 +196,8 @@ class PGMTMDP:
         )
         if "auxiliary/turn_swing_clearance" in self.rewards.terms:
             values["turn_swing_target"] = self.command.turn_swing_target(motion, frames[:, 0], start["family"])
+        if hasattr(self.command, "turn_active"):
+            values["turn_active"] = self.command.turn_active(motion, frames[:, 0], start["family"])
         if hasattr(self.command, "stable_reference"):
             values["stable_reference"] = self.command.stable_reference(motion, frames[:, 0])
         if self.command.use_flat_tracking_std:
@@ -228,7 +230,9 @@ class PGMTMDP:
         target = torch.cat((context["ref_position"][:, :2], context["ref_position"][:, 2:3] + support[:, None]), -1)
         error = (target - state[:, self.state_layout["position"]])[:, None].expand_as(context["window_velocity"])
         correction = corrected_planar_velocity(
-            quat_apply_inverse(heading, context["window_velocity"]), quat_apply_inverse(heading, error)
+            quat_apply_inverse(heading, context["window_velocity"]),
+            quat_apply_inverse(heading, error),
+            gain=self.command.cfg.velocity_correction_gain,
         )
         heights, valid = self.heightfield.local(
             state[:, self.state_layout["position"]], yaw_angle(state[:, self.state_layout["rotation"]])

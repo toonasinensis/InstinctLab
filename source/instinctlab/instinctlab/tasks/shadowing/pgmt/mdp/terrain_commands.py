@@ -130,7 +130,16 @@ class TerrainMotion(CommandTerm):
         scale = cfg.flat_standing_tracking_std_scale
         if not 0 < scale < float("inf"):
             raise ValueError("Flat or standing tracking std scale must be finite and positive")
-        self.use_flat_tracking_std = cfg.align_lower_std_on_flat_or_standing or scale != 1.0
+        self.use_flat_tracking_std = cfg.align_lower_std_on_flat_or_standing or scale != 1.0 or cfg.relax_only_leg_pitch
+        if cfg.relax_only_leg_pitch:
+            pitch_names = {
+                f"{side}_{joint}_joint" for side in ("left", "right") for joint in ("hip_pitch", "knee", "ankle_pitch")
+            }
+            lower_names = [self.robot.joint_names[i] for i in self.lower_joint_ids]
+            if missing := pitch_names.difference(lower_names):
+                raise ValueError(f"Missing leg pitch joints: {sorted(missing)}")
+            self.leg_pitch_mask = torch.tensor([name in pitch_names for name in lower_names], device=self.device)
+            self.sampling_contract["relax_only_leg_pitch"] = True
         if scale != 1.0:
             self.sampling_contract["flat_standing_tracking_std_scale"] = scale
         if cfg.align_lower_std_on_flat_or_standing:
@@ -203,6 +212,12 @@ class TerrainMotion(CommandTerm):
 
     def tracking_std(self, mask, std, aligned_std):
         return torch.where(mask, aligned_std * self.cfg.flat_standing_tracking_std_scale, std)
+
+    def lower_joint_reward(self, error, flat_or_standing, lower_std, upper_std):
+        moving_std = torch.where(self.leg_pitch_mask, lower_std, upper_std)
+        aligned_std = upper_std if self.cfg.align_lower_std_on_flat_or_standing else lower_std
+        std = self.tracking_std(flat_or_standing[:, None], moving_std, aligned_std)
+        return torch.exp(-(error / std).square().mean(-1))
 
     def flat_or_standing(self, family, motion, frame=None):
         return (family == TERRAIN_FAMILIES["flat"]) | (motion >= self.walking_clip_count)
@@ -453,7 +468,9 @@ class TerrainMotion(CommandTerm):
         q = yaw_quat(self.anchor_quat_w)[:, None].expand(-1, 11, -1)
         velocity = self._velocity(self.reference.data.base_lin_vel_w.torch)
         error = (self.anchor_pos_w - self.robot_anchor_pos_w)[:, None].expand_as(velocity)
-        return corrected_planar_velocity(quat_apply_inverse(q, velocity), quat_apply_inverse(q, error))
+        return corrected_planar_velocity(
+            quat_apply_inverse(q, velocity), quat_apply_inverse(q, error), gain=self.cfg.velocity_correction_gain
+        )
 
     @property
     def corrected_velocity_w(self):
@@ -683,6 +700,7 @@ class TerrainMotionCfg(CommandTermCfg):
     resampling_time_range: tuple = (1e9, 1e9)
     contact_labels_dir: str = ""
     motion_buffer_name: str = "LAFAN"
+    velocity_correction_gain: float = 1.0
     foot_body_names: tuple[str, str] = ("left_ankle_roll_link", "right_ankle_roll_link")
     hand_body_names: tuple[str, str] = ("left_wrist_yaw_link", "right_wrist_yaw_link")
     impact_body_names: tuple[str, ...] = ("pelvis", "torso_link")
@@ -708,6 +726,7 @@ class TerrainMotionCfg(CommandTermCfg):
     support_filter_seconds: float = 0.10  # 支撑高度的一阶平滑时间常数，单位为秒。
     foothold_adaptation: bool = False
     align_lower_std_on_flat_or_standing: bool = False
+    relax_only_leg_pitch: bool = False
     flat_standing_tracking_std_scale: float = 1.0
     flat_standing_probability: float = 0.0
     stair_top_standing_probability: float = 0.0
