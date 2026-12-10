@@ -266,34 +266,40 @@ class PGMTMDP:
             next_support=ordinary(command.terrain.support_z),
             derivative_valid=ordinary(command.contacts.valid_derivative.float()),
             action=ordinary(native.action_manager.action),
-            native_reward=ordinary(native.reward_terms(self.rewards.terms, dt)),
         )
-        terminal["native_foot_reward"] = ordinary(
-            foot_rewards(
-                terminal["next_state"],
-                terminal["next_contact"][:, command.foot_ids],
-                terminal["ref_ref_contact"],
-                terminal["ref_ref_valid"],
-                ids,
-            )
+        return terminal, capture_real_rewards(self.rewards, foot_rewards, analytic_foot, ids, dt, terminal)
+
+
+def capture_real_rewards(rewards, foot_rewards, analytic_foot, ids, dt, terminal):
+    """Use the same weighted pre-reset reward terms for PPO and SuperMimic logging."""
+    native, command = rewards.env, rewards.command
+    terminal["native_reward"] = ordinary(native.reward_terms(rewards.terms, dt))
+    terminal["native_foot_reward"] = ordinary(
+        foot_rewards(
+            terminal["next_state"],
+            terminal["next_contact"][:, command.foot_ids],
+            terminal["ref_ref_contact"],
+            terminal["ref_ref_valid"],
+            ids,
         )
-        episode_terms = [terminal["native_reward"], terminal["native_foot_reward"]]
-        if analytic_foot is not None:
-            analytic_foot.memory.mul_(terminal["derivative_valid"])
-            terminal["foot_acceleration_memory"] = analytic_foot.memory.clone()
-            bodies = self.rewards.bodies(terminal["next_state"], ids)
-            terms, memory = analytic_foot.evaluate(
-                bodies,
-                command.contacts.acceleration,
-                terminal["derivative_valid"],
-                ids,
-                analytic_foot.memory,
-                1,
-                contact=terminal["next_contact"][:, command.foot_ids],
-                hard=True,
-            )
-            terminal["native_analytic_reward"] = ordinary(terms)
-            analytic_foot.memory.copy_(memory)
-            analytic_foot.memory[native.reset_buf.bool()] = 0
-            episode_terms.append(terminal["native_analytic_reward"])
-        return terminal, torch.cat(episode_terms, -1)
+    )
+    episode_terms = [terminal["native_reward"], terminal["native_foot_reward"]]
+    if analytic_foot is not None:
+        analytic_foot.memory.mul_(terminal["derivative_valid"])
+        terminal["foot_acceleration_memory"] = analytic_foot.memory.clone()
+        bodies = rewards.bodies(terminal["next_state"], ids)
+        terms, memory = analytic_foot.evaluate(
+            bodies,
+            command.contacts.acceleration,
+            terminal["derivative_valid"],
+            ids,
+            analytic_foot.memory,
+            1,
+            contact=terminal["next_contact"][:, command.foot_ids],
+            hard=True,
+        )
+        terminal["native_analytic_reward"] = ordinary(terms)
+        analytic_foot.memory.copy_(memory)
+        analytic_foot.memory[native.reset_buf.bool()] = 0
+        episode_terms.append(terminal["native_analytic_reward"])
+    return torch.cat(episode_terms, -1)

@@ -23,8 +23,7 @@ def environment_state(runner):
     )
 
 
-def restore_environment(runner, state):
-    c, terrain = runner.command, runner.env.unwrapped.scene.terrain
+def restore_terrain_assignment(c, terrain, state):
     c.stratum_failure.copy_(state["failures"])
     c.stratum_visits.copy_(state["visits"])
     terrain.terrain_levels.copy_(state["levels"])
@@ -38,6 +37,10 @@ def restore_environment(runner, state):
     c.cfg.randomize_terrain_on_reset = c.original_randomize and not c.flat_warmup_active
     c.metrics["flat_warmup"].fill_(float(c.flat_warmup_active))
     c.started.zero_()
+
+
+def restore_environment(runner, state):
+    restore_terrain_assignment(runner.command, runner.env.unwrapped.scene.terrain, state)
     runner.env.unwrapped.termination_manager.terminated.zero_()
     runner.observation, _ = runner.env.reset()
     runner.logger.episode_rewards.running.zero_()

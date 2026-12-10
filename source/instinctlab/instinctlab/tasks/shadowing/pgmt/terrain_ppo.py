@@ -12,8 +12,11 @@ from .mdp.terrain_math import grouped_gae
 
 class TerrainStorage(RolloutStorage):
     def compute_returns(self, last_values, gamma, lam):
-        returns, advantage = grouped_gae(self.rewards, self.values, self.dones, last_values, gamma, lam)
-        self.returns.copy_(returns)
+        length = self.num_transitions_per_env
+        returns, advantage = grouped_gae(
+            self.rewards[:length], self.values[:length], self.dones[:length], last_values, gamma, lam
+        )
+        self.returns[:length].copy_(returns)
         moments = torch.stack((advantage.sum(), advantage.square().sum(), advantage.new_tensor(advantage.numel())))
         if dist.is_initialized():
             dist.all_reduce(moments)
@@ -21,7 +24,7 @@ class TerrainStorage(RolloutStorage):
         variance = (moments[1] / moments[2] - mean.square()).clamp_min(0)
         normalized = (advantage - mean) / (variance.sqrt() + 1e-8)
         # Base PPO averages the reward axis; repeating the summed advantage preserves its magnitude.
-        self.advantages.copy_(normalized.expand_as(self.advantages))
+        self.advantages[:length].copy_(normalized.expand_as(returns))
 
 
 class TerrainPPO(PPO):

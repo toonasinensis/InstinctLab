@@ -13,7 +13,7 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.config import (
     SuperMimicCfg,
 )
 
-from .agents.instinct_rl_ppo_cfg import NormalizersCfg
+from .agents.instinct_rl_ppo_cfg import AlgorithmCfg, NormalizersCfg
 from .pgmt_scan187_cfg import G1PGMTScan187EnvCfg
 
 
@@ -80,6 +80,24 @@ class G1PGMTSuperMimicCfg:
 class G1PGMTSuperMimicBaselineCfg(G1PGMTSuperMimicCfg):
     supermimic: dict = asdict(baseline_recipe())
     run_name: str = "Baseline"
+
+
+@configclass
+class Height187PPOAlgorithmCfg(AlgorithmCfg):
+    learning_rate = 3e-4
+    entropy_coef = 0.0  # Exploration has the same fixed standard deviation as Base.
+    num_mini_batches = 16
+
+
+@configclass
+class G1PGMTHeight187PPOCfg(G1PGMTSuperMimicCfg):
+    runner_class_name: str = "instinctlab.tasks.shadowing.pgmt.height187_ppo:Height187PPORunner"
+    algorithm: Height187PPOAlgorithmCfg = Height187PPOAlgorithmCfg()
+    num_steps_per_env: int = 24
+    max_iterations: int = 30000
+    save_interval: int = 100
+    experiment_name: str = "pgmt_height187_ppo"
+    run_name: str = "Height187PPO"
 
 
 @configclass

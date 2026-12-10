@@ -58,6 +58,15 @@ for suffix, agent_class in (("", "G1PGMTSuperMimicCfg"), ("Baseline", "G1PGMTSup
 
 
 register_backend_tasks(
+    "Instinct-PGMT-Height187PPO-G1",
+    env_cfg_entry_point=f"{task_entry}.pgmt_scan187_cfg:G1PGMTScan187EnvCfg",
+    play_env_cfg_entry_point=f"{task_entry}.pgmt_scan187_cfg:G1PGMTScan187EnvCfg",
+    entry_point="instinctlab.tasks.shadowing.pgmt.terrain_env:PGMTTerrainEnv",
+    instinct_rl_cfg_entry_point=f"{task_entry}.pgmt_supermimic_cfg:G1PGMTHeight187PPOCfg",
+)
+
+
+register_backend_tasks(
     "Instinct-PGMT-SuperMimicTF-G1",
     env_cfg_entry_point=f"{task_entry}.pgmt_supermimic_cfg:G1PGMTSuperMimicTFEnvCfg",
     play_env_cfg_entry_point=f"{task_entry}.pgmt_supermimic_cfg:G1PGMTSuperMimicTFEnvCfg",
