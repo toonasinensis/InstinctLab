@@ -139,7 +139,12 @@ def main():
                             viewer = window.handle if window else None
                         else:
                             with viewer.lock() if viewer else nullcontext():
-                                mujoco.mj_copyData(sim.data, sim.model, candidate.data)
+                                # The viewer holds sim.data. Transfer the reset state in place.
+                                state_spec = mujoco.mjtState.mjSTATE_INTEGRATION
+                                state = np.empty(mujoco.mj_stateSize(sim.model, state_spec))
+                                mujoco.mj_getState(sim.model, candidate.data, state, state_spec)
+                                mujoco.mj_setState(sim.model, sim.data, state, state_spec)
+                                mujoco.mj_forward(sim.model, sim.data)
                                 candidate.data = sim.data
                         sim, model = candidate, candidate.model
                         overlay = SceneOverlay(sim)
