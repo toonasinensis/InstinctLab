@@ -62,7 +62,7 @@ def contract(runner):
     )
 
 
-def save(runner, path):
+def save(runner, path, **extra_state):
     path = Path(path)
     local = dict(
         environment=environment_state(runner),
@@ -119,6 +119,7 @@ def save(runner, path):
             critic_updates=runner.policy_learner.critic_updates,
             value=runner.value.state_dict(),
         ),
+        **extra_state,
     )
     temporary = path.with_suffix(path.suffix + ".tmp")
     torch.save(output, temporary)
@@ -126,7 +127,8 @@ def save(runner, path):
 
 
 def load(runner, path):
-    payload = torch.load(path, map_location=runner.device, weights_only=True)["supermimic"]
+    saved = torch.load(path, map_location=runner.device, weights_only=True)
+    payload = saved["supermimic"]
     rank_states = payload.get("rank_states", [payload])
     if len(rank_states) != runner.world_size:
         raise ValueError(f"Checkpoint used {len(rank_states)} ranks; resume requires the same world size")
@@ -150,6 +152,7 @@ def load(runner, path):
     runner.normalize_during_warmup = payload["normalize_during_warmup"]
     restore_environment(runner, local["environment"])
     # Simulator episodes/replay restart; model, optimizer, clocks and curriculum continue.
+    return saved
 
 
 def initialize_legacy_weights(runner, path):

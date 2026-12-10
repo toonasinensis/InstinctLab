@@ -25,6 +25,7 @@ class SSRPolicyLearnerV3(PGMTActorCriticPolicyLearner):
 
 class SSRRunnerV3(SSRRunner):
     expected_motions = None  # Full walk_run_plain manifest; checked by the manifest itself.
+    supports_distributed = True
     policy_learner_type = SSRPolicyLearnerV3
 
     def __init__(self, env, train_cfg, log_dir=None, device="cpu"):

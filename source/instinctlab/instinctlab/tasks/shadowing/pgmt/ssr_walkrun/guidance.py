@@ -1,10 +1,12 @@
 """Learn real future contacts; differentiate Gaussian support expectations in SM."""
 
 import torch
+import torch.distributed as dist
 from torch import nn
 
 from isaaclab.utils.math import matrix_from_quat, yaw_quat
 
+from instinctlab.tasks.shadowing.pgmt.supermimic.distributed import world_size
 from instinctlab.tasks.shadowing.pgmt.tensor_math import quat_apply_inverse, yaw_angle
 
 from .model import ContactPredictor, PredictorCfg
@@ -121,27 +123,46 @@ class OnlineFootholdGuidance(nn.Module):
         return self.active * self.cfg["weight"] * self.rewards.dt * score
 
     def fit(self, x, target, valid, holdout, generator):
+        distributed = world_size() > 1
         train = (~holdout)[None].expand(x.shape[:2]) & valid.any(-1)
         val = holdout[None].expand(x.shape[:2]) & valid.any(-1)
-        if int(train.sum()) < 256 or int(val.sum()) < 32:
-            self.metrics = {"SSR/active": float(self.active), "SSR/train_samples": float(train.sum())}
+        counts = torch.stack((train.sum(), val.sum()))
+        if distributed:
+            dist.all_reduce(counts)
+        train_count, val_count = counts.tolist()
+        if train_count < 256 or val_count < 32:
+            self.metrics = {"SSR/active": float(self.active), "SSR/train_samples": float(train_count)}
             return
         tx, ty, tv = x[train], target[train], valid[train]
         vx, vy, vv = x[val], target[val], valid[val]
         if not self.normalized:
-            self.model.input_mean.copy_(tx.mean(0))
-            self.model.input_std.copy_(tx.std(0, unbiased=False).clamp_min(0.01))
+            self._set_normalization(tx, train_count, distributed)
             self.normalized = True
         self.model.train().requires_grad_(True)
+        params = list(self.model.parameters())
         try:
             for _ in range(self.cfg["updates_per_refresh"]):
-                ids = torch.randint(len(tx), (self.cfg["batch_size"],), device=x.device, generator=generator)
-                loss = self.model.nll(tx[ids], ty[ids], tv[ids])
-                if not torch.isfinite(loss):
+                size = self.cfg["batch_size"] if len(tx) else 0
+                ids = torch.randint(max(len(tx), 1), (size,), device=x.device, generator=generator)
+                mask = tv[ids]
+                valid_count = mask.sum()
+                if distributed:
+                    dist.all_reduce(valid_count)
+                loss = self.model.nll(tx[ids], ty[ids], mask, valid_count=valid_count)
+                global_loss = loss.detach().clone() if distributed else loss.detach()
+                if distributed:
+                    dist.all_reduce(global_loss)
+                if not torch.isfinite(global_loss):
                     raise FloatingPointError("Nonfinite real-contact prediction loss")
                 self.optimizer.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                if distributed:
+                    # Each rank already divides by the global valid-foot count. Sum the gradients before clipping.
+                    gradients = torch.nn.utils.parameters_to_vector([p.grad for p in params])
+                    dist.all_reduce(gradients)
+                    for p, gradient in zip(params, gradients.split([p.numel() for p in params]), strict=True):
+                        p.grad.copy_(gradient.view_as(p))
+                torch.nn.utils.clip_grad_norm_(params, 1.0)
                 self.optimizer.step()
                 self.updates += 1
         finally:
@@ -151,16 +172,35 @@ class OnlineFootholdGuidance(nn.Module):
             ids = torch.randperm(len(vx), device=x.device, generator=generator)[:2048]
             mean, std = self.model(vx[ids])
             mask = vv[ids]
-            error = ((mean - vy[ids]).norm(dim=-1) * mask).sum() / mask.sum().clamp_min(1)
+            error_sum = ((mean - vy[ids]).norm(dim=-1) * mask).sum()
+            totals = torch.stack((error_sum, std.sum(), mask.sum(), std.new_tensor(std.numel())))
+            if distributed:
+                dist.all_reduce(totals)
+            error = totals[0] / totals[2].clamp_min(1)
             self.active.fill_(
                 float(self.updates >= self.cfg["min_updates"] and error < self.cfg["max_validation_error"])
             )
             self.metrics = {
                 "SSR/active": float(self.active),
-                "SSR/train_samples": float(train.sum()),
-                "SSR/validation_samples": float(val.sum()),
+                "SSR/train_samples": float(train_count),
+                "SSR/validation_samples": float(val_count),
                 "SSR/validation_distance_m": float(error),
-                "SSR/predicted_std_m": float(std.mean()),
-                "SSR/nll": float(loss),
+                "SSR/predicted_std_m": float(totals[1] / totals[3].clamp_min(1)),
+                "SSR/nll": float(global_loss),
                 "SSR/predictor_updates": self.updates,
             }
+
+    def _set_normalization(self, samples, count, distributed):
+        if distributed:
+            if len(samples):
+                variance, mean = torch.var_mean(samples, dim=0, unbiased=False)
+                sums = torch.stack((mean, variance + mean.square())) * len(samples)
+            else:
+                sums = samples.new_zeros((2, samples.shape[-1]))
+            dist.all_reduce(sums)
+            mean, second_moment = sums / count
+            std = (second_moment - mean.square()).clamp_min(0).sqrt()
+        else:
+            mean, std = samples.mean(0), samples.std(0, unbiased=False)
+        self.model.input_mean.copy_(mean)
+        self.model.input_std.copy_(std.clamp_min(0.01))

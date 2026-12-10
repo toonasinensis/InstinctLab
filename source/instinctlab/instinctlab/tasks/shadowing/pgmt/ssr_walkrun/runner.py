@@ -9,6 +9,7 @@ from instinctlab.tasks.shadowing.pgmt.episode_rewards import EpisodeRewards
 from instinctlab.tasks.shadowing.pgmt.supermimic.envs.pgmt_world_model_env import PGMTWorldModelEnv
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_policy_learner import PGMTActorCriticPolicyLearner
 from instinctlab.tasks.shadowing.pgmt.supermimic.pgmt_sim_context import ordinary
+from instinctlab.tasks.shadowing.pgmt.supermimic.runners import pgmt_checkpoint
 from instinctlab.tasks.shadowing.pgmt.supermimic.runners.pgmt_runner import PGMTSuperMimicRunner
 from instinctlab.tasks.shadowing.pgmt.supermimic.utils.pgmt_logger import PGMTLogger
 
@@ -86,7 +87,7 @@ class SSRLogger(PGMTLogger):
 
 
 class SSRRunner(PGMTSuperMimicRunner):
-    # The online foothold predictor would need its own distributed updates.
+    # Only SSR v3 has been enabled for distributed training.
     supports_distributed = False
     imagination_type = SSRWorldModelEnv
     policy_learner_type = SSRPolicyLearner
@@ -117,7 +118,9 @@ class SSRRunner(PGMTSuperMimicRunner):
         self.wm_env.ssr_imagination_batch_size = self.train_cfg["ssr_imagination_batch_size"]
         if self.wm_env.ssr_imagination_batch_size < 1:
             raise ValueError("SSR imagination batch size must be positive")
-        self.ssr_generator = torch.Generator(device=self.device).manual_seed(self.train_cfg["seed"] + 19001)
+        self.ssr_generator = self.generators["ssr"] = torch.Generator(device=self.device).manual_seed(
+            self.train_cfg["seed"] + self.rank + 19001
+        )
 
     def _build_logger(self, **kwargs):
         return SSRLogger(self.env, self.mdp, self.foot_rewards, self.analytic_foot, self.log_root, **kwargs)
@@ -204,30 +207,31 @@ class SSRRunner(PGMTSuperMimicRunner):
             self.logger.ssr_episode.running.zero_()
 
     def save(self, path):
-        super().save(path)
-        saved = torch.load(path, map_location="cpu", weights_only=True)
-        saved["online_ssr"] = dict(
-            execution=dict(imagination_batch_size=self.wm_env.ssr_imagination_batch_size, shared_trajectory_fk=True),
-            model=self.guidance.model.state_dict(),
-            optimizer=self.guidance.optimizer.state_dict(),
-            active=float(self.guidance.active),
-            updates=self.guidance.updates,
-            normalized=self.guidance.normalized,
-            generator=self.ssr_generator.get_state(),
-        )
-        temporary = Path(path).with_suffix(".ssr.tmp")
-        torch.save(saved, temporary)
-        temporary.replace(path)
+        extra = {}
+        if self.rank == 0:
+            extra["online_ssr"] = dict(
+                execution=dict(
+                    imagination_batch_size=self.wm_env.ssr_imagination_batch_size, shared_trajectory_fk=True
+                ),
+                model=self.guidance.model.state_dict(),
+                optimizer=self.guidance.optimizer.state_dict(),
+                active=float(self.guidance.active),
+                updates=self.guidance.updates,
+                normalized=self.guidance.normalized,
+                generator=self.ssr_generator.get_state(),
+            )
+        pgmt_checkpoint.save(self, path, **extra)
 
     def load(self, path):
-        super().load(path)
+        saved = pgmt_checkpoint.load(self, path)["online_ssr"]
         self.logger.ssr_episode.running.zero_()
-        saved = torch.load(path, map_location=self.device, weights_only=True)["online_ssr"]
         self.guidance.model.load_state_dict(saved["model"], strict=True)
         self.guidance.optimizer.load_state_dict(saved["optimizer"])
         self.guidance.active.fill_(saved["active"])
         self.guidance.updates, self.guidance.normalized = saved["updates"], saved["normalized"]
-        self.ssr_generator.set_state(saved["generator"].cpu())
+        if self.world_size == 1:
+            # Old single-GPU checkpoints did not record this in the common RNG dictionary.
+            self.ssr_generator.set_state(saved["generator"].cpu())
 
     def initialize_filtered_experiment(self, checkpoint):
         """Explicit changed-data warm start; reset sampler/replay, preserve learned models and clocks."""

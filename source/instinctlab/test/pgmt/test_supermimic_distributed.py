@@ -10,6 +10,9 @@ from tensordict import TensorDict
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from instinctlab.tasks.shadowing.pgmt.ssr_walkrun.guidance import OnlineFootholdGuidance
+from instinctlab.tasks.shadowing.pgmt.ssr_walkrun.model import ContactPredictor, PredictorCfg
+from instinctlab.tasks.shadowing.pgmt.ssr_walkrun.runner import SSRRunner
 from instinctlab.tasks.shadowing.pgmt.supermimic import config
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_policy_learner import PGMTActorCriticPolicyLearner
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_wm_learner import PGMTWorldModelLearner
@@ -54,6 +57,35 @@ def assert_shared(module):
         expected = parameter.detach().clone()
         dist.broadcast(expected, src=0)
         torch.testing.assert_close(parameter, expected, rtol=0, atol=0)
+
+
+def fit_shared_predictor(rank, generator):
+    cfg = dict(gaussian_radius_cells=1, updates_per_refresh=2, batch_size=32, min_updates=2, max_validation_error=10.0)
+    guide = OnlineFootholdGuidance(
+        SimpleNamespace(command=SimpleNamespace(foot_ids=[0, 1])), torch.zeros(2, 1, 3), cfg, 42
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        guide.model = ContactPredictor(PredictorCfg(3)).requires_grad_(False)
+    guide.optimizer = torch.optim.Adam(guide.model.parameters(), lr=5e-4)
+    inputs = torch.linspace(-1, 1, 32 * 20 * 3).reshape(32, 20, 3)
+    x = inputs + rank
+    targets = (x[..., :2] * 0.02)[..., None, :].expand(-1, -1, 2, -1)
+    valid = torch.ones(32, 20, 2, dtype=torch.bool)
+    holdout = torch.arange(20) < 4
+    guide.fit(x, targets, valid, holdout, generator)
+    train = torch.cat((inputs[:, ~holdout], inputs[:, ~holdout] + 1)).flatten(0, 1)
+    torch.testing.assert_close(guide.model.input_mean, train.mean(0))
+    torch.testing.assert_close(guide.model.input_std, train.std(0, unbiased=False))
+    assert guide.metrics["SSR/train_samples"] == 1024 and guide.metrics["SSR/validation_samples"] == 256
+    assert_shared(guide.model)
+    # A rank with no valid footsteps still has to participate in every collective.
+    guide.fit(x, targets, valid & (rank == 0), holdout, generator)
+    assert guide.updates == 4 and guide.active.item() == 1.0
+    assert guide.metrics["SSR/train_samples"] == 512 and guide.metrics["SSR/validation_samples"] == 128
+    assert_shared(guide.model)
+    assert all(p.grad is None and not p.requires_grad for p in guide.model.parameters())
+    return guide
 
 
 def worker(rank, directory):
@@ -139,6 +171,28 @@ def worker(rank, directory):
             torch.testing.assert_close(torch.get_rng_state(), expected_rng)
             torch.testing.assert_close(generator.get_state(), expected_generator)
             assert runner.current_learning_iteration == 2
+
+            runner.ssr_generator = runner.generators["ssr"] = torch.Generator().manual_seed(504 + rank)
+            runner.guidance = fit_shared_predictor(rank, runner.ssr_generator)
+            runner.wm_env = SimpleNamespace(ssr_imagination_batch_size=128)
+            runner.logger = SimpleNamespace(ssr_episode=SimpleNamespace(running=torch.ones(1)))
+            expected_model = {key: value.clone() for key, value in runner.guidance.model.state_dict().items()}
+            expected_ssr_rng = runner.ssr_generator.get_state()
+            path = directory / "ssr_model_2.pt"
+            save.reset_mock()
+            SSRRunner.save(runner, path)
+            writes = [call.args[1] for call in save.call_args_list if isinstance(call.args[1], Path)]
+            assert writes == ([path.with_suffix(".pt.tmp")] if rank == 0 else [])
+            dist.barrier()
+
+            runner.ssr_generator.manual_seed(99)
+            runner.guidance.model.input_mean.zero_()
+            runner.guidance.active.zero_()
+            runner.guidance.updates = 0
+            SSRRunner.load(runner, path)
+            torch.testing.assert_close(runner.ssr_generator.get_state(), expected_ssr_rng)
+            torch.testing.assert_close(runner.guidance.model.state_dict(), expected_model)
+            assert runner.guidance.updates == 4 and runner.guidance.active.item() == 1.0
     finally:
         dist.destroy_process_group()
 

@@ -32,10 +32,11 @@ class ContactPredictor(nn.Module):
         std = self.cfg.min_std + (self.cfg.max_std - self.cfg.min_std) * raw[..., 2].sigmoid()
         return raw[..., :2], std
 
-    def nll(self, features, target, valid):
+    def nll(self, features, target, valid, *, valid_count=None):
         mean, std = self(features)
         loss = (target - mean).square().sum(-1) / (2 * std.square()) + 2 * std.log()
-        return (loss * valid).sum() / valid.sum().clamp_min(1)
+        count = valid.sum() if valid_count is None else valid_count
+        return (loss * valid).sum() / count.clamp_min(1)
 
     def payload(self, metadata):
         return {
