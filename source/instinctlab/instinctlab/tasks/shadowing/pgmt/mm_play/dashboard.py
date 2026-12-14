@@ -3,7 +3,7 @@ import numpy as np
 from functools import lru_cache
 
 from ..msic.pgmt_terrain import yaw_rotation
-from . import spiral_staircase
+from . import escalator, spiral_staircase
 from .stair_course import STAIR_COURSES, stair_course_layout
 
 TERRAINS = {
@@ -11,6 +11,7 @@ TERRAINS = {
     "stairs_up": "上楼梯",
     "stairs_down": "下楼梯",
     "spiral_staircase": "室外天桥回转楼梯",
+    "escalator": "双向自动扶梯",
     **{kind: f"先上后下楼梯（上 {up} 级 · 下 {down} 级）" for kind, (up, down, _) in STAIR_COURSES.items()},
     "slope_up": "上坡",
     "slope_down": "下坡",
@@ -19,7 +20,7 @@ SCAN_MODES = ("real", "flat", "off", "shuffled")
 
 
 class SceneCatalog:
-    display_commands = ("lidar_points",)
+    display_commands = ("lidar_points", "velocity_correction")
     height_sources = {"truth": "地形真值", "lidar": "雷达点云估计"}
 
     def __init__(self, terrain, seed, files):
@@ -35,6 +36,7 @@ class SceneCatalog:
             stair_courses=list(STAIR_COURSES),
             levels=list(range(10)),
             staircase_stops=spiral_staircase.LABELS,
+            escalator_stops=escalator.LABELS,
             height_sources=self.height_sources,
         )
 
@@ -46,6 +48,8 @@ class SceneCatalog:
             raise ValueError("难度必须为整数")
         if kind == "spiral_staircase":
             return spiral_staircase.layout(int(level))
+        if kind == "escalator":
+            return escalator.layout(int(level))
         if kind in STAIR_COURSES:
             return stair_course_layout(kind)
         return self.terrain.terrain_layout(kind, 0 if kind == "flat" else int(level), self.seed)
@@ -72,7 +76,7 @@ class SceneCatalog:
         else:
             info = self.layout(kind, settings.get("level"))
             bound = info["tile_size_m"] / 2 - 0.1
-            bounds, level = [[-bound, bound]] * 2, info["level"]
+            bounds, level = info.get("spawn_bounds", [[-bound, bound]] * 2), info["level"]
         return dict(
             terrain=kind,
             level=level,
@@ -93,13 +97,15 @@ class SceneCatalog:
         xy = np.stack((x, y), axis=-1)
         if kind == "spiral_staircase":
             heights = spiral_staircase.spawn_heights(xy, info["level"])
+        elif kind == "escalator":
+            heights = escalator.preview_heights(xy, info["level"])
         else:
             heights = self.terrain.layout_heights(info, xy)
         return dict(
             terrain=info["kind"],
             level=info["level"],
             bounds=[[-extent, extent]] * 2,
-            spawn_bounds=[[0.1 - extent, extent - 0.1]] * 2,
+            spawn_bounds=info.get("spawn_bounds", [[0.1 - extent, extent - 0.1]] * 2),
             center=info.get("start_xy", [0.0, 0.0]),
             heading_deg=info.get("start_heading", 0),
             heights=heights.tolist(),
@@ -133,6 +139,7 @@ def state(sim, window, step, update, mode, revision, result, timer, last_reset):
         lidar_points_drawn=window.drawn_returns,
         lidar_points_error=window.lidar_error,
         height_source=sim.height_source,
+        velocity_correction=sim.velocity_correction,
         lidar_frame_age_s=lidar_frame_age,
         scan_mode=mode,
         reset_seconds=sim.reset_seconds,

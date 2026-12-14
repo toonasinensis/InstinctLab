@@ -291,9 +291,10 @@ class PGMTMuJoCo:
         gate = np.clip(
             np.linalg.norm(vel[:, :2], axis=-1, keepdims=True) / self.command_cfg["velocity_gate_speed"], 0, 1
         )
+        gain = self.command_cfg.get("velocity_correction_gain", self.command_cfg["velocity_gain"])
         corrected = np.zeros_like(vel)
         corrected[:, :2] = vel[:, :2] + np.clip(
-            gate * self.command_cfg["velocity_gain"] * error[:2],
+            gate * gain * error[:2],
             -self.command_cfg["velocity_cap"],
             self.command_cfg["velocity_cap"],
         )

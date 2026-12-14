@@ -8,17 +8,34 @@ from ..msic.mujoco_robot import name_to_actuator_ids, name_to_body_ids, name_to_
 from ..msic.observations import ImuReader, TermMajorHistory, fallback_prop_terms
 from ..msic.pgmt_runtime import resolve, rotate, yaw_quat
 from ..msic.pgmt_terrain import yaw_rotation
+from .escalator import LIDAR_GROUPS, Escalators
 from .motion import CONTROL_DT, POINTS
 
 
 class Simulation:
-    def __init__(self, model, cfg, scanner, matcher, terrain, start_xy, heading, reset_seconds, height_source="truth"):
+    def __init__(
+        self,
+        model,
+        cfg,
+        scanner,
+        matcher,
+        terrain,
+        start_xy,
+        heading,
+        reset_seconds,
+        height_source="truth",
+        *,
+        velocity_correction=False,
+    ):
         self.model = model
         self.data = mujoco.MjData(model)
         self.reference = mujoco.MjData(model)
         self.scanner = scanner
         self.scan_shape = tuple(len(np.unique(axis)) for axis in scanner.xy.T)
         self.preview_rays = None
+        self.velocity_correction = velocity_correction
+        self.escalators = Escalators(model) if terrain["kind"] == "escalator" else None
+        self.lidar_groups = LIDAR_GROUPS if self.escalators is not None else ()
         self.height_source = height_source
         self.height_scanner = self.make_height_scanner(height_source)
         self.matcher = matcher
@@ -48,7 +65,8 @@ class Simulation:
             root_joint < 0
             or model.jnt_type[root_joint] != mujoco.mjtJoint.mjJNT_FREE
             or model.jnt_qposadr[root_joint] != 0
-            or model.nq != 7 + len(self.qpos)
+            or set(self.qpos) != set(range(7, 7 + len(self.qpos)))
+            or (self.escalators is None and model.nq != 7 + len(self.qpos))
         ):
             raise ValueError("Expected a T3_27 model with a free pelvis and named actuated joints")
         robot = cfg["scene"]["robot"]
@@ -92,7 +110,7 @@ class Simulation:
         if source == "lidar":
             from .lidar import LidarHeightScanner
 
-            return LidarHeightScanner(self.model, self.scanner.xy)
+            return LidarHeightScanner(self.model, self.scanner.xy, self.lidar_groups)
         raise ValueError(f"Unknown height source {source!r}")
 
     def set_height_source(self, source):
@@ -109,7 +127,7 @@ class Simulation:
         if self.preview_rays is None:
             from .lidar.scanner import LidarRays
 
-            self.preview_rays = LidarRays(self.model)
+            self.preview_rays = LidarRays(self.model, self.lidar_groups)
         frame = int((self.data.time + 1e-9) / self.preview_rays.period)
         if frame != self.preview_frame:
             _, self.preview_points = self.preview_rays.cast(self.data, frame)
@@ -159,6 +177,8 @@ class Simulation:
         half = 0.45 * np.diff(bounds, axis=1).ravel()
         self.data.qpos[self.qpos] = np.clip(self.joints[0], mid - half, mid + half)
         self.data.qpos[2] += 0.075
+        if self.escalators is not None:
+            self.escalators.drive(self.data)
         for _ in range(60):
             mujoco.mj_forward(self.model, self.data)
             depth = max(
@@ -174,13 +194,20 @@ class Simulation:
 
     def ground_body(self, contact):
         first, second = self.model.geom_bodyid[[contact.geom1, contact.geom2]]
-        if (first == 0) != (second == 0):
-            return first + second
+        first_robot, second_robot = self.model.body_rootid[[first, second]] == self.pelvis
+        if first_robot != second_robot:
+            return first if first_robot else second
         return None
 
     def step(self, action, axes, buttons):
         self.data.ctrl[self.actuators] = action * self.scale + self.init_joints
-        mujoco.mj_step(self.model, self.data, nstep=self.decimation)
+        if self.escalators is None:
+            mujoco.mj_step(self.model, self.data, nstep=self.decimation)
+        else:
+            for _ in range(self.decimation):
+                self.escalators.drive(self.data)
+                mujoco.mj_step(self.model, self.data)
+            self.escalators.drive(self.data)
         mujoco.mj_forward(self.model, self.data)
         if not np.isfinite(self.data.qpos).all() or not np.isfinite(self.data.qvel).all():
             raise FloatingPointError("Nonfinite MuJoCo state")
@@ -221,13 +248,17 @@ class Simulation:
         ori = matrix_from_quat(quat_mul(quat_inv(quat[0]), self.quat[:-1]))[:, :, :2]
         ref_yaw = yaw_quat(self.quat[0])
         vel = quat_apply_inverse(ref_yaw, self.linear_vel)[:, :2]
-        error = quat_apply_inverse(ref_yaw, self.pos[0] - self.root_pos)[:2]
-        gate = np.clip(np.linalg.norm(vel, axis=1, keepdims=True) / self.command["velocity_gate_speed"], 0, 1)
-        cap = self.command["velocity_cap"]
-        corrected_vel = np.zeros_like(self.linear_vel)
-        corrected_vel[:, :2] = vel + np.clip(gate * self.command["velocity_gain"] * error, -cap, cap)
+        reference_vel = np.zeros_like(self.linear_vel)
+        reference_vel[:, :2] = vel
+        if self.velocity_correction:
+            error = quat_apply_inverse(ref_yaw, self.pos[0] - self.root_pos)[:2]
+            gate = np.clip(np.linalg.norm(vel, axis=1, keepdims=True) / self.command["velocity_gate_speed"], 0, 1)
+            cap = self.command["velocity_cap"]
+            gain = self.command.get("velocity_correction_gain") or self.command["velocity_gain"]
+            reference_vel[:, :2] += np.clip(gate * gain * error, -cap, cap)
+        joint_pos_ref = self.joints[:-1] - self.init_joints
         reference = np.concatenate(
-            (self.joints[:-1].ravel(), self.joint_vel.ravel(), ori.ravel(), self.pos[:-1, 2], corrected_vel.ravel())
+            (joint_pos_ref.ravel(), self.joint_vel.ravel(), ori.ravel(), self.pos[:-1, 2], reference_vel.ravel())
         )
         return dict(prop=prop, rbt_cmd_mf=reference[None].astype(np.float32), terrain=self.scan)
 

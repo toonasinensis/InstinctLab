@@ -116,6 +116,8 @@ class PGMTMDP:
             level=c.terrain.level.clone(),
             family=c.terrain.family.clone(),
         )
+        if c.episode_velocity_gain is not None:
+            values["velocity_correction_gain"] = c.episode_velocity_gain.clone()
         if c.terrain.has_stair_lanes:
             values.update(zip(STAIR_LANE_FIELDS, c.terrain.stair_lane_parameters(), strict=True))
             if c.cfg.stair_top_standing_probability:
@@ -194,6 +196,8 @@ class PGMTMDP:
             family=start["family"],
             phase=frames[:, 0].float() / lengths[:, 0],
         )
+        if self.command.episode_velocity_gain is not None:
+            values["velocity_correction_gain"] = start["velocity_correction_gain"]
         if "auxiliary/turn_swing_clearance" in self.rewards.terms:
             values["turn_swing_target"] = self.command.turn_swing_target(motion, frames[:, 0], start["family"])
         if hasattr(self.command, "turn_active"):
@@ -232,7 +236,7 @@ class PGMTMDP:
         correction = corrected_planar_velocity(
             quat_apply_inverse(heading, context["window_velocity"]),
             quat_apply_inverse(heading, error),
-            gain=self.command.cfg.velocity_correction_gain,
+            gain=context.get("velocity_correction_gain", self.command.cfg.velocity_correction_gain),
         )
         heights, valid = self.heightfield.local(
             state[:, self.state_layout["position"]], yaw_angle(state[:, self.state_layout["rotation"]])

@@ -234,6 +234,8 @@ class AnalyticRewards:
             level=c.terrain.level,
             family=c.terrain.family,
         )
+        if c.episode_velocity_gain is not None:
+            context["velocity_correction_gain"] = c.episode_velocity_gain.clone()
         if "auxiliary/turn_swing_clearance" in self.terms:
             context["turn_swing_target"] = c.turn_swing_target(c.motion_ids, c.motion.cursor * 11, c.terrain.family)
         if hasattr(c, "turn_active"):
@@ -363,7 +365,7 @@ class AnalyticRewards:
             corrected_planar_velocity(
                 quat_apply_inverse(heading, context["ref_velocity"]),
                 quat_apply_inverse(heading, context["ref_position"] - state[:, :3]),
-                gain=c.cfg.velocity_correction_gain,
+                gain=context.get("velocity_correction_gain", c.cfg.velocity_correction_gain),
             ),
         )
         for name, error in dict(

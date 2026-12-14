@@ -35,6 +35,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
     @staticmethod
     def start(data):
         names = ("motion", "frame", "placement_position", "placement_rotation", "level", "family")
+        if "velocity_correction_gain" in data:
+            names += ("velocity_correction_gain",)
         if "stair_lane_enabled" in data:
             names += STAIR_LANE_FIELDS
         if "standing_top_bounds" in data:
@@ -297,6 +299,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             "level",
             "family",
         )
+        if "velocity_correction_gain" in self.contexts[0]:
+            reward_keys += ("velocity_correction_gain",)
         if "turn_swing_target" in self.contexts[0]:
             reward_keys += ("turn_swing_target",)
         if "turn_active" in self.contexts[0]:

@@ -18,8 +18,9 @@ class LidarRays:
         [0.033324459504576145, 0.9993838849336025, 0.0019589800118928196, -0.010839434074752031]
     )
 
-    def __init__(self, model):
+    def __init__(self, model, extra_groups=()):
         self.model = model
+        self.robot_root = model.body("pelvis").id
         self.waist = model.body("waist_yaw_link").id
         self.housing = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
         self.mount = np.empty(9)
@@ -34,6 +35,7 @@ class LidarRays:
         self.ids = np.empty(self.rays_per_scan, np.int32)
         self.distances = np.empty(self.rays_per_scan)
         self.groups = np.array([1, 0, 0, 1, 0, 0], dtype=np.uint8)
+        self.groups[list(extra_groups)] = 1
         self.hfields = np.flatnonzero((model.geom_type == mujoco.mjtGeom.mjGEOM_HFIELD) & (model.geom_group == 0))
         self.ray_model = copy.copy(model) if self.hfields.size else model
         if self.hfields.size:
@@ -81,18 +83,19 @@ class LidarRays:
             )
         hit = (self.distances > self.blind_range) & (self.distances <= self.maximum_range)
         hit &= self.ids >= 0
-        hit[hit] = self.model.geom_bodyid[self.ids[hit]] == 0
+        bodies = self.model.geom_bodyid[self.ids[hit]]
+        hit[hit] = self.model.body_rootid[bodies] != self.robot_root
         points = origin + self.distances[hit, None] * beams[hit]
         return origin, points
 
 
 class LidarHeightScanner:
-    def __init__(self, model, xy):
+    def __init__(self, model, xy, extra_groups=()):
         self.xy = np.asarray(xy, dtype=np.float64)
         if self.xy.shape != (187, 2):
             raise ValueError("MID-360 height sampling requires a 17 x 11 PGMT policy grid")
         self.pelvis = model.body("pelvis").id
-        self.rays = LidarRays(model)
+        self.rays = LidarRays(model, extra_groups)
         self.map = RollingElevationMap()
         self.reset()
 

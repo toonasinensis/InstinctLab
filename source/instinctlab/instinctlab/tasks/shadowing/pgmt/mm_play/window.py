@@ -67,7 +67,7 @@ class Window:
             glfw.terminate()
 
     def set_model(self, model):
-        scene = mujoco.MjvScene(model, maxgeom=2000)
+        scene = mujoco.MjvScene(model, maxgeom=max(2000, model.ngeom + 1400))
         font_scale = mujoco.mjtFontScale.mjFONTSCALE_100
         if self.context is not None:
             self.context.free()
@@ -81,7 +81,8 @@ class Window:
         self.model, self.scene, self.context = model, scene, context
 
     def aim_from_spawn(self, sim):
-        if sim.terrain["kind"] == "spiral_staircase":
+        self.options.geomgroup[4:6] = sim.escalators is not None
+        if sim.terrain["kind"] in ("escalator", "spiral_staircase"):
             self.camera.azimuth = np.degrees(sim.heading)
             self.camera.elevation = -12
             self.camera.distance = 3.5
@@ -149,9 +150,13 @@ class Window:
         )
         if self.ghost:
             start = self.scene.ngeom
+            groups = self.options.geomgroup[4:6].copy()
+            if sim.escalators is not None:
+                self.options.geomgroup[4:6] = 0
             mujoco.mjv_addGeoms(
                 self.model, sim.reference, self.options, self.perturbation, mujoco.mjtCatBit.mjCAT_DYNAMIC, self.scene
             )
+            self.options.geomgroup[4:6] = groups
             for index in range(start, self.scene.ngeom):
                 self.scene.geoms[index].rgba[:] = (0.25, 0.95, 0.85, 0.28)
         if self.scan:

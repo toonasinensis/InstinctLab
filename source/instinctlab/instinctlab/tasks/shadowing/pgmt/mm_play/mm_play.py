@@ -13,6 +13,7 @@ def parser():
     args.add_argument("--checkpoint", type=Path, required=True)
     args.add_argument("--playback-dir", type=Path, help="T3_27 msic-flat directory (default: beside checkpoint)")
     args.add_argument("--mm-package", type=Path, default=os.environ.get("MM_PACKAGE"))
+    args.add_argument("--symmetric-turns", action="store_true", help="Mirror T3_27 pure-turn poses for left turns")
     args.add_argument("--mm-library", type=Path, default=os.environ.get("MM_PLAY_LIBRARY"))
     args.add_argument("--robot-xml", type=Path, help="Override the MJCF in the T3_27 playback directory")
     args.add_argument(
@@ -24,6 +25,7 @@ def parser():
             "stairs_up_down",
             "stairs_up_down_9_12",
             "spiral_staircase",
+            "escalator",
             "slope_up",
             "slope_down",
         ),
@@ -37,6 +39,9 @@ def parser():
     args.add_argument("--heading-deg", type=float)
     args.add_argument("--scan-mode", choices=("real", "flat", "off", "shuffled"), default="real")
     args.add_argument("--height-source", choices=("truth", "lidar"), default="truth", help="Policy height map source")
+    args.add_argument(
+        "--velocity-correction", action="store_true", help="Apply XY position feedback to the reference velocity"
+    )
     args.add_argument("--reset-seconds", type=float, default=0.0)
     args.add_argument("--speed", type=float, default=1.0)
     args.add_argument("--port", type=int, default=6030, help="Dashboard port in windowed mode (0: auto)")
@@ -88,7 +93,7 @@ def main():
     from ..msic.file_terrain import FileTerrainScanner, TerrainFiles
     from ..msic.pgmt_terrain import yaw_rotation
     from ..msic.scene_model import build_scene_model
-    from . import spiral_staircase
+    from . import escalator, spiral_staircase
     from .dashboard import SCAN_MODES, SceneCatalog, state
     from .motion import CONTROL_DT, NEUTRAL, MotionMatcher
     from .simulation import Simulation
@@ -105,9 +110,9 @@ def main():
     initial_terrain = files.initial or args.terrain
 
     @contextmanager
-    def simulation(kind, level, start_xy, heading, reset_seconds, height_source):
+    def simulation(kind, level, start_xy, heading, reset_seconds, height_source, velocity_correction):
         if level is None:
-            level = 0 if kind == "spiral_staircase" else 9
+            level = 0 if kind in ("escalator", "spiral_staircase") else 9
         if kind == "spiral_staircase":
             info = spiral_staircase.layout(level)
             start_xy = info["start_xy"] if start_xy is None else start_xy
@@ -116,6 +121,15 @@ def main():
             model, _, _ = build_scene_model(info, cfg["sim"]["dt"], xml, spiral_staircase.add_staircase)
             rays = terrain.TerrainScanner(model, cfg["height_scan"], {"kind": "flat"}, cfg["heightfield_resolution"])
             scanner = spiral_staircase.StaircaseScanner(rays, model)
+        elif kind == "escalator":
+            info = escalator.layout(level)
+            start_xy = info["start_xy"] if start_xy is None else start_xy
+            heading = info["start_heading"] if heading is None else heading
+            if any(not lo <= value <= hi for value, (lo, hi) in zip(start_xy, info["spawn_bounds"], strict=True)):
+                raise ValueError("请选择当前扶梯入口的平台范围内的起点")
+            model, _, _ = build_scene_model(info, cfg["sim"]["dt"], xml, escalator.add_hall)
+            rays = terrain.TerrainScanner(model, cfg["height_scan"], {"kind": "flat"}, cfg["heightfield_resolution"])
+            scanner = escalator.EscalatorScanner(rays, model)
         elif kind in files:
             surface = files.get(kind)
             start_xy = surface.start_xy if start_xy is None else start_xy
@@ -136,10 +150,24 @@ def main():
                 )
                 scan_layout = info
             scanner = terrain.TerrainScanner(model, cfg["height_scan"], scan_layout, cfg["heightfield_resolution"])
-        matcher = MotionMatcher(args.mm_library.resolve(), args.mm_package)
+        matcher_type = MotionMatcher
+        if args.symmetric_turns:
+            from ..online_mm.symmetric_turn import T3SymmetricTurnMatcher
+
+            matcher_type = T3SymmetricTurnMatcher
+        matcher = matcher_type(args.mm_library.resolve(), args.mm_package)
         with matcher.open(policy.joint_names):
             yield Simulation(
-                model, cfg, scanner, matcher, info, start_xy, math.radians(heading or 0.0), reset_seconds, height_source
+                model,
+                cfg,
+                scanner,
+                matcher,
+                info,
+                start_xy,
+                math.radians(heading or 0.0),
+                reset_seconds,
+                height_source,
+                velocity_correction=velocity_correction,
             )
 
     axes = (*args.stick, 0.0, 0.0, 0.0) if args.stick else NEUTRAL
@@ -154,15 +182,21 @@ def main():
 
     print(f"[POLICY] T3_27 PGMT checkpoint {policy.update}: {checkpoint}", flush=True)
     print(
-        f"[MM] {args.mm_package} | 50 Hz | {files.labels.get(initial_terrain, initial_terrain)} "
-        f"| height source {args.height_source} | scan {mode}",
+        f"[MM] {args.mm_package} | 50 Hz | {files.labels.get(initial_terrain, initial_terrain)} | height source"
+        f" {args.height_source} | scan {mode} | XY velocity correction {'on' if args.velocity_correction else 'off'}",
         flush=True,
     )
     with ExitStack() as resources:
         active = resources.enter_context(ExitStack())
         sim = active.enter_context(
             simulation(
-                initial_terrain, args.level, args.start_xy, args.heading_deg, args.reset_seconds, args.height_source
+                initial_terrain,
+                args.level,
+                args.start_xy,
+                args.heading_deg,
+                args.reset_seconds,
+                args.height_source,
+                args.velocity_correction,
             )
         )
         window = dashboard = None
@@ -207,6 +241,8 @@ def main():
                         elif command in ("pause", "ghost", "scan", "lidar_points"):
                             field = "paused" if command == "pause" else command
                             setattr(window, field, not getattr(window, field))
+                        elif command == "velocity_correction":
+                            sim.velocity_correction = not sim.velocity_correction
                         elif command in SCAN_MODES:
                             mode = command
                         continue
@@ -242,6 +278,7 @@ def main():
                                         settings["heading_deg"],
                                         sim.reset_seconds,
                                         sim.height_source,
+                                        sim.velocity_correction,
                                     )
                                 )
                                 window.set_model(candidate.model)

@@ -14,6 +14,8 @@ RUN="$PROJECT_DIR/../InstinctLab-local/playback/<run>"
 
 启动器默认使用 `$HOME/AWE/tars_bfm` 的 `active_adaptation/mm_online/third_party/mm_core_sdk` 和 `dataset/mm_online/mmrp-1f61305125736dd4`。可分别用 `TARS_BFM_DIR`、`MM_CORE_SDK` 和 `--mm-package` 指定路径。项目同级的 `InstinctLab-local` 保存编译出的共享库和默认回放环境。可用 `PGMT_LOCAL_DIR` 指定该目录，用 `PGMT_MUJOCO_PYTHON` 指定 Python，或用 `MM_PLAY_LIBRARY` 复用已编译的桥接库。
 
+回放默认关闭 XY 速度纠偏，策略接收参考航向坐标系中的 11 帧原始平移速度。点击控制面板的「XY 速度纠偏」可即时切换，重置或更换场景会沿用当前选择。启动时可加 `--velocity-correction` 开启。开启后使用模型配置的纠偏增益；模型未设置增益或增益为零时，使用回放适配器的标准增益。
+
 默认场景为平地。窗口模式启动后可在 `http://127.0.0.1:6030` 打开控制面板，通过地图设置出生点，通过表单切换地形、难度、朝向、扫描模式和自动重置时间。应用场景后回到 MuJoCo 窗口使用键盘。可用 `--port` 修改网页端口。
 
 可用 `--terrain` 选择启动时的地形，配合 `--level`、`--start-xy X Y` 和 `--heading-deg` 设置初始位置。复杂地形的跟踪效果取决于 checkpoint 和 MM 动作包覆盖的动作。
@@ -23,6 +25,8 @@ RUN="$PROJECT_DIR/../InstinctLab-local/playback/<run>"
 选择「先上后下楼梯（上 9 级 · 下 12 级）」或用 `--terrain stairs_up_down_9_12` 启动长楼梯。入口、楼梯宽度、踏面进深和平台长度与短楼梯相同。上行每级升高 0.20 米，第 9 级进入 1.80 米高的平台。下行每级降低 0.15 米，第 12 级回到与入口等高的平地。
 
 选择「室外天桥回转楼梯」或用 `--terrain spiral_staircase` 启动，可加载 [原始 MJCF 场景](spiral_staircase/staircase.xml)。四段直梯各 10 级，踏面深 0.27 米，每级升高 0.15125 米，经三个 180° 回转平台到达 6.05 米高的天桥。入口在 (−0.90, −0.75) 米，朝 +X。控制面板的「起始楼层」可选择入口、三个平台或天桥出口，再调整 XY 和朝向并应用。`--level 0` 至 `--level 4` 对应这五个位置。地图显示选定起始楼层及其下一段上行梯段的可放置表面。真值扫描从机器人骨盆高度向下测距，雷达使用三维碰撞几何，包括栏杆、玻璃与顶棚。
+
+选择「双向自动扶梯」进入原双梯大厅。默认从地下层进入左侧上行梯，可在「起点」切到一层的下行入口。两个出口平台高差为 5.5 m，踏板沿坡段以约 0.5 m/s 运行，参与实体碰撞和高程扫描。命令行可用 `--terrain escalator`，并通过 `--level 0` 或 `--level 1` 选择入口。
 
 MuJoCo 窗口默认显示地面高程扫描点，颜色随扫描范围内的相对高程变化。按 `H` 或点击网页的「策略高程点」可开关，暂停复位时也会显示新位置的扫描点。
 

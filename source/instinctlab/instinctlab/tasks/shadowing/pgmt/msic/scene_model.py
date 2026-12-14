@@ -40,12 +40,11 @@ def build_scene_model(info, dt, mjcf, add_geometry=None):
             rgba=" ".join(map(str, box["rgba"])),
             friction="1.0 0.005 0.0001",
         )
-    if add_geometry is not None:
-        add_geometry(root, world)
+    assets = add_geometry(root, world) if add_geometry is not None else None
     if "file_surface" in info:
         info["file_surface"].add_heightfield(root, world)
     xml = ET.tostring(root, encoding="unicode")
-    model = mujoco.MjModel.from_xml_string(xml)
+    model = mujoco.MjModel.from_xml_string(xml, assets=assets)
     model.dof_frictionloss[:] = 0
     model.dof_damping[:] = 0
     return model, xml, info

@@ -70,6 +70,11 @@ class TerrainMotion(CommandTerm):
         self.offset = torch.zeros(self.num_envs, 3, device=self.device)
         self.rotation = torch.zeros(self.num_envs, 4, device=self.device)
         self.rotation[:, 3] = 1
+        self.episode_velocity_gain = None
+        if cfg.shuffle_half_xy_correction:
+            gains = (torch.arange(self.num_envs, device=self.device) < self.num_envs // 2).float()
+            permutation = torch.randperm(self.num_envs, device=self.device)
+            self.episode_velocity_gain = gains[permutation] * cfg.velocity_correction_gain
         self.started = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.motion_ids = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         # 类别ID保持稳定，动作轴按实际选中的manifest子集建立。
@@ -469,7 +474,11 @@ class TerrainMotion(CommandTerm):
         velocity = self._velocity(self.reference.data.base_lin_vel_w.torch)
         error = (self.anchor_pos_w - self.robot_anchor_pos_w)[:, None].expand_as(velocity)
         return corrected_planar_velocity(
-            quat_apply_inverse(q, velocity), quat_apply_inverse(q, error), gain=self.cfg.velocity_correction_gain
+            quat_apply_inverse(q, velocity),
+            quat_apply_inverse(q, error),
+            gain=(
+                self.cfg.velocity_correction_gain if self.episode_velocity_gain is None else self.episode_velocity_gain
+            ),
         )
 
     @property
@@ -551,6 +560,9 @@ class TerrainMotion(CommandTerm):
         """结算上一轮、采样参考片段，并将机器人放置到所分配地形块的出生位置。"""
         if isinstance(ids, slice):
             ids = torch.arange(self.num_envs, device=self.device)[ids]
+        if self.episode_velocity_gain is not None:
+            shuffled = ids[torch.randperm(len(ids), device=self.device)]
+            self.episode_velocity_gain[ids] = self.episode_velocity_gain[shuffled]
         old = ids[self.started[ids] & ~self.terrain.sample_fault[ids]]
         t = self.env.scene.terrain
         if len(old):
@@ -701,6 +713,7 @@ class TerrainMotionCfg(CommandTermCfg):
     contact_labels_dir: str = ""
     motion_buffer_name: str = "LAFAN"
     velocity_correction_gain: float = 1.0
+    shuffle_half_xy_correction: bool = False
     foot_body_names: tuple[str, str] = ("left_ankle_roll_link", "right_ankle_roll_link")
     hand_body_names: tuple[str, str] = ("left_wrist_yaw_link", "right_wrist_yaw_link")
     impact_body_names: tuple[str, ...] = ("pelvis", "torso_link")

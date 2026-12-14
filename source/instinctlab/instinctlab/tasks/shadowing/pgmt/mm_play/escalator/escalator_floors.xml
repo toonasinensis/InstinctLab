@@ -1,0 +1,59 @@
+<mujoco model="Scan-sized B1 to 1F escalator hall">
+  <compiler angle="degree" />
+  <option timestep="0.005" integrator="implicitfast" />
+  <visual>
+    <global offwidth="1440" offheight="900" fovy="43" />
+    <quality shadowsize="4096" />
+    <headlight ambient=".24 .24 .25" diffuse=".22 .23 .23" specular=".1 .1 .1" />
+    <rgba haze=".86 .89 .89 1" />
+    <map shadowclip="1.5" shadowscale="1.3" znear=".005" />
+  </visual>
+  <default>
+    <geom type="box" contype="1" conaffinity="0" friction="1 .01 .001" />
+    <default class="trim">
+      <geom contype="0" conaffinity="0" group="2" />
+    </default>
+  </default>
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1=".51 .65 .70" rgb2=".88 .90 .86" width="256" height="1536" />
+    <texture name="tile" type="2d" builtin="checker" mark="edge" rgb1=".72 .70 .64" rgb2=".69 .67 .61" markrgb=".69 .67 .60" width="512" height="512" />
+    <material name="stone" texture="tile" texuniform="true" texrepeat=".5 .5" reflectance="0" specular=".06" />
+    <material name="concrete" rgba=".73 .76 .75 1" specular=".05" />
+    <material name="teal" rgba=".09 .44 .45 1" />
+    <material name="upper_floor" texture="tile" texuniform="true" texrepeat=".5 .5" rgba=".85 .96 1 1" specular=".06" />
+    <material name="light_tread" rgba=".56 .63 .64 1" specular=".12" />
+    <material name="deck" rgba=".51 .57 .59 1" specular=".25" />
+    <material name="comb_metal" rgba=".81 .64 .31 1" specular=".25" />
+    <material name="riser" rgba=".21 .27 .30 1" specular=".10" />
+    <material name="metal" rgba=".26 .32 .33 1" />
+    <material name="rubber" rgba=".075 .11 .12 1" />
+    <material name="step_metal" rgba=".44 .51 .51 1" specular=".15" />
+    <material name="amber" rgba="1 .73 .17 1" />
+    <material name="glass" rgba=".48 .78 .77 .28" specular=".55" />
+  </asset>
+  <worldbody>
+    <light pos="-7 -9 17" dir=".4 .5 -1" directional="true" diffuse=".60 .58 .55" specular=".12 .12 .12" />
+    <light pos="9 6 14" dir="-.4 -.3 -1" directional="true" castshadow="false" diffuse=".22 .24 .26" />
+    <geom name="floor_1f_west" pos="-11.25 0 -0.1" size="3.75 15 0.1" material="stone" />
+    <geom name="floor_1f_east" pos="6.26757 0 -0.1" size="8.73243 15 0.1" material="stone" />
+    <geom name="pit_south" pos="-4.98243 -8.3125 -0.1" size="2.51757 6.6875 0.1" material="stone" group="1" />
+    <geom name="pit_north" pos="-4.98243 8.3125 -0.1" size="2.51757 6.6875 0.1" material="stone" />
+    <geom name="pit_divider" pos="-4.98243 0 -0.1" size="2.51757 0.035 0.1" material="stone" />
+    <geom name="pit_base" pos="-4.98243 0 -1.51225" size="2.51757 1.625 0.1" material="concrete" />
+    <geom name="east_2f" pos="11.25 0 5.4" size="3.75 15 0.1" material="upper_floor" />
+    <geom name="upper_pit_south" pos="6.575 -8.3125 5.4" size="0.925 6.6875 0.1" material="upper_floor" />
+    <geom name="upper_pit_north" pos="6.575 8.3125 5.4" size="0.925 6.6875 0.1" material="upper_floor" />
+    <geom name="upper_pit_divider" pos="6.575 0 5.4" size="0.925 0.035 0.1" material="upper_floor" />
+    <geom name="west_2f" pos="-12.575 0 5.4" size="2.425 15 0.1" material="upper_floor" group="3" />
+    <geom name="north_2f" pos="-2.25 9.3 5.4" size="7.9 5.7 0.1" material="upper_floor" />
+    <geom name="south_2f" pos="-2.25 -9.3 5.4" size="7.9 5.7 0.1" material="upper_floor" group="3" />
+    <geom name="rear_wall" pos="0 14.8 6.25" size="15 .2 .75" material="concrete" />
+    <geom name="east_wall" pos="14.8 0 6.25" size=".2 14.6 .75" material="concrete" />
+    <geom name="west_wall" pos="-14.8 0 6.25" size=".2 14.6 .75" material="concrete" group="3" />
+    <geom name="front_wall" pos="0 -14.8 6.25" size="15 .2 .75" material="concrete" group="3" />
+    <site name="up_approach_1f" pos="-9.15 0.745 0" size=".04" group="5" />
+    <site name="up_exit_2f" pos="9.15 0.745 5.5" size=".04" group="5" />
+    <site name="down_approach_2f" pos="9.15 -0.745 5.5" euler="0 0 180" size=".04" group="5" />
+    <site name="down_exit_1f" pos="-9.15 -0.745 0" euler="0 0 180" size=".04" group="5" />
+  </worldbody>
+</mujoco>

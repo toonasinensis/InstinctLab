@@ -8,7 +8,7 @@ mapLayer.width = canvas.width;
 mapLayer.height = canvas.height;
 const mapCtx = mapLayer.getContext("2d");
 const plotLeft = 50, plotTop = 12, plotSize = 400;
-const buttons = ["pause", "reset", "ghost", "scan", "lidar_points"];
+const buttons = ["pause", "reset", "ghost", "scan", "lidar_points", "velocity_correction"];
 const modeButtons = document.querySelectorAll("#scan_mode [data-mode]");
 const modeHelp = {
   real: "策略使用当前来源的高程图。",
@@ -41,13 +41,20 @@ async function get(path, payload) {
   return result;
 }
 
+function spawnLabels(terrain) {
+  return {
+    spiral_staircase: catalog.staircase_stops,
+    escalator: catalog.escalator_stops,
+  }[terrain];
+}
+
 function selectors(terrain, level) {
   const fixed = catalog.fixed_levels.includes(terrain);
   $("terrain_select").value = terrain;
-  const staircase = terrain === "spiral_staircase";
-  const labels = staircase ? catalog.staircase_stops : catalog.levels.map(n => `L${n}`);
+  const stops = spawnLabels(terrain);
+  const labels = stops || catalog.levels.map(n => `L${n}`);
   $("level_select").replaceChildren(...labels.map((label, n) => new Option(label, n)));
-  document.querySelector('label[for="level_select"]').textContent = staircase ? "起始楼层" : "难度";
+  document.querySelector('label[for="level_select"]').textContent = stops ? "起点" : "难度";
   $("level_select").value = fixed ? 0 : level;
   $("level_select").disabled = fixed;
 }
@@ -216,13 +223,13 @@ $("timer_form").addEventListener("submit", async event => {
 
 $("terrain_select").addEventListener("change", () => {
   const terrain = $("terrain_select").value;
-  selectors(terrain, terrain === "spiral_staircase" ? 0 : $("level_select").value);
+  selectors(terrain, spawnLabels(terrain) ? 0 : $("level_select").value);
   if (catalog.stair_courses.includes(terrain)) {
     for (const id of ["spawn_x", "spawn_y", "spawn_heading"]) $(id).value = 0;
   }
-  updatePreview(terrain === "spiral_staircase");
+  updatePreview(Boolean(spawnLabels(terrain)));
 });
-$("level_select").addEventListener("change", () => updatePreview($("terrain_select").value === "spiral_staircase"));
+$("level_select").addEventListener("change", () => updatePreview(Boolean(spawnLabels($("terrain_select").value))));
 for (const id of ["spawn_x", "spawn_y", "spawn_heading"]) $(id).addEventListener("input", drawMap);
 $("heading_slider").addEventListener("input", event => {
   $("spawn_heading").value = event.target.value;
@@ -321,6 +328,7 @@ async function refresh() {
       : "定时重置已关闭";
     for (const id of buttons) $(id).disabled = false;
     $("pause").textContent = state.paused ? "继续" : "暂停";
+    $("velocity_correction").setAttribute("aria-pressed", state.velocity_correction);
     $("ghost").setAttribute("aria-pressed", state.reference_visible);
     $("scan").setAttribute("aria-pressed", state.scan_visible);
     $("lidar_points").setAttribute("aria-pressed", state.lidar_points_visible);
@@ -358,7 +366,8 @@ async function refresh() {
       ? `正在录制 · ${record.seconds.toFixed(1)} s · 按 V 保存`
       : record.file ? "视频已保存" : "在 MuJoCo 窗口按 V 开始或停止录制。"), Boolean(record.error));
     feedback("status", `${state.paused ? "已暂停" : "实时连接"} · step ${state.step}`);
-    const terrainLabel = catalog.terrains[scene.terrain] + (scene.terrain === "spiral_staircase" ? ` · 起点：${catalog.staircase_stops[scene.level]}` : state.automatic_reset ? ` L${scene.level}` : "");
+    const stops = spawnLabels(scene.terrain);
+    const terrainLabel = catalog.terrains[scene.terrain] + (stops ? ` · 起点：${stops[scene.level]}` : state.automatic_reset ? ` L${scene.level}` : "");
     $("scene_current").textContent = `当前地形 ${terrainLabel} · 实际位置 (${state.root_pos[0].toFixed(2)}, ${state.root_pos[1].toFixed(2)}) m`;
     $("update").textContent = state.checkpoint;
     $("terrain").textContent = terrainLabel;

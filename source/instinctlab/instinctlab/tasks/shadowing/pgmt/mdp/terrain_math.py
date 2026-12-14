@@ -18,6 +18,8 @@ def corrected_planar_velocity(reference_velocity, position_error, gain=1.0, cap=
     """Inputs/outputs in the SAME reference yaw frame; per-axis correction clipping."""
     speed = reference_velocity[..., :2].norm(dim=-1, keepdim=True)
     gate = (speed / gate_speed).clamp(0, 1)
+    if isinstance(gain, torch.Tensor):
+        gain = gain.reshape((-1,) + (1,) * (reference_velocity.ndim - 1))
     result = torch.zeros_like(reference_velocity)
     result[..., :2] = reference_velocity[..., :2] + (gate * gain * position_error[..., :2]).clamp(-cap, cap)
     return result

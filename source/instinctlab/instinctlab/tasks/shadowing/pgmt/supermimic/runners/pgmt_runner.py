@@ -249,6 +249,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         progress = self.train_cfg.get("progress_reward")
         contract = {"progress_reward": progress} if progress and progress.get("enabled") else {}
         gain = self.mdp.command.cfg.velocity_correction_gain
+        if self.command.cfg.shuffle_half_xy_correction:
+            contract["shuffle_half_xy_correction"] = True
         if gain != 1.0:
             contract["velocity_correction_gain"] = gain
         if self.horizontal_push is not None:
