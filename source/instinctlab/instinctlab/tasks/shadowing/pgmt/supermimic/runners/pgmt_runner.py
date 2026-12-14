@@ -331,7 +331,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         )
 
     def _update_policy(self, train_actor):
-        data = self.wm_env.sample_initial_states(initial_frame_only=True)
+        data = self.wm_env.sample_initial_states(initial_frame_only=not self.options.policy.window_clip_keep_failures)
         inputs = self.wm_env.prepare(data, self.generators["observation"])
         return self.policy_learner.update(inputs, train_actor=train_actor)
 

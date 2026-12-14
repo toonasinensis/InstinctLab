@@ -187,3 +187,20 @@ python scripts/pgmt/evaluate.py \
 `--smoke --num-envs 32 --steps 20` enables within-step state/RNG purity checks. Independent
 GPU physics runs are not assumed bitwise deterministic. Retain the same settings preset when
 comparing results across evaluator versions; the new default no longer selects that cohort.
+
+## Height187 policy defaults
+
+Height187 SuperMimic uses L3b by default. Suffix clipping uses terrain family and level,
+with motion phase updates disabled. The previous batch's 75th percentile sets a floor,
+so a sudden jump can still clip more than 25% of a batch. The factor 0.5 scales only the
+actor gradient through the terminal value. The forward value and critic targets stay unchanged.
+
+To reproduce the original Base or resume a pre-L3b Base checkpoint, append these overrides:
+
+```bash
+'agent.supermimic.policy.window_clip="none"' \
+'agent.supermimic.policy.window_clip_threshold="family"' \
+agent.supermimic.policy.window_clip_phase_rate=0.02 \
+agent.supermimic.policy.window_clip_max_fraction=0.0 \
+agent.supermimic.policy.terminal_value_gradient=1.0
+```

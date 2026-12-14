@@ -5,7 +5,7 @@ import torch.distributed as dist
 from dataclasses import asdict
 from pathlib import Path
 
-from ..config import DISTRIBUTED_CUDA_GRAPH_FLAGS
+from ..config import DISTRIBUTED_CUDA_GRAPH_FLAGS, PolicyLearnerCfg
 
 SCHEMA = "pgmt-supermimic-upstream-v2"
 
@@ -145,6 +145,11 @@ def load(runner, path):
     if len(rank_states) != runner.world_size:
         raise ValueError(f"Checkpoint used {len(rank_states)} ranks; resume requires the same world size")
     saved_contract = payload["contract"]
+    # Pre-clipping checkpoints used the default policy gradient without these fields.
+    saved_policy = saved_contract["options"].get("policy", {})
+    for key, default in asdict(PolicyLearnerCfg()).items():
+        if key.startswith("window_clip") or key == "terminal_value_gradient":
+            saved_policy.setdefault(key, default)
     expected_contract = contract(runner)
     # Retaining actor activations changes their lifetime, with the same model and optimizer state.
     for settings in (saved_contract, expected_contract):

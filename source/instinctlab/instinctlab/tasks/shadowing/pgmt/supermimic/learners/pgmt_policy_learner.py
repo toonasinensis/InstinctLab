@@ -7,6 +7,7 @@ remain outside captured optimizer updates.
 
 import copy
 import torch
+import torch.distributed as dist
 from tensordict import TensorDict
 
 from instinctlab.tasks.shadowing.pgmt.supermimic.distributed import DDP_CAPTURE_WARMUP, distributed_objective
@@ -23,6 +24,17 @@ from .learner_utils import _capture_stream_and_pool
 from .pgmt_learner_utils import build_optimizers, hidden_matrices, optimize
 from .policy_learner import gae_returns
 
+WINDOW_CLIP_FAMILIES = 8
+WINDOW_CLIP_EPSILON = 1e-12
+# Context-relative thresholds: (family, level) cells and (motion, phase bin) cells.
+# Indices beyond the table are clamped into the last row/column.
+WINDOW_CLIP_LEVELS = 10
+WINDOW_CLIP_MOTIONS = 256
+WINDOW_CLIP_PHASES = 1024
+WINDOW_CLIP_FRAME_HZ = 50  # replay ``frame`` advances one reference frame per 0.02 s control step
+WINDOW_CLIP_STAIRS = 2
+WINDOW_CLIP_PHASE_PRIOR = 16.0  # pseudo-count that shrinks rarely seen (motion, phase) cells to b = 0
+
 
 class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
     def __init__(self, policy, value, wm_env, cfg, actor_cfg, critic_cfg, execution, generator, gradient_generator):
@@ -30,18 +42,34 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         self.cfg, self.actor_cfg, self.critic_cfg = cfg, actor_cfg, critic_cfg
         self.generator, self.gradient_generator = generator, gradient_generator
         self.execution = execution
+        # EMA of the per-family median window action-gradient norm (0 = not seen yet -> no clipping).
+        device = next(value.parameters()).device
+        self.window_clip_median = torch.zeros(WINDOW_CLIP_FAMILIES, device=device)
+        # Context mode: log threshold = a[family, level] + b[motion, phase] (see PolicyLearnerCfg).
+        self.window_clip_level = torch.zeros(WINDOW_CLIP_FAMILIES, WINDOW_CLIP_LEVELS, device=device)
+        self.window_clip_level_seen = torch.zeros(WINDOW_CLIP_FAMILIES, WINDOW_CLIP_LEVELS, device=device)
+        self.window_clip_phase = torch.zeros(WINDOW_CLIP_MOTIONS, WINDOW_CLIP_PHASES, device=device)
+        # log-space floor from the previous update (window_clip_max_fraction); -inf = no floor yet.
+        self.window_clip_floor = torch.full((WINDOW_CLIP_FAMILIES, WINDOW_CLIP_LEVELS), float("-inf"), device=device)
+        self.window_clip_phase_frames = max(1, round(cfg.window_clip_phase_seconds * WINDOW_CLIP_FRAME_HZ))
+        self._window_clip = None
         super().__init__(policy.network, value, wm_env, cfg, device=str(next(value.parameters()).device))
         self.actor_optimizer, self.value_optimizer = self.actor_optimizers[0], self.critic_optimizers[0]
         self._actor_update = self._captured_update
-        actor_capture_stream = None
+        actor_stream = None
         if execution.distributed_actor_cuda_graph:
-            actor_capture_stream, _ = _capture_stream_and_pool(next(policy.network.parameters()).device)
-        self.actor_objective = distributed_objective(policy.network, self.imagine, capture_stream=actor_capture_stream)
-        capture_stream = None
+            actor_stream, _ = _capture_stream_and_pool(next(policy.network.parameters()).device)
+        if cfg.window_clip == "exact":
+            # The exact path reduces actor gradients during its surrogate backward.
+            self.recompute_objective = distributed_objective(
+                policy.network, self._window_clip_surrogate, capture_stream=actor_stream
+            )
+        else:
+            self.actor_objective = distributed_objective(policy.network, self.imagine, capture_stream=actor_stream)
+        critic_stream = None
         if execution.distributed_critic_cuda_graph:
-            capture_stream, _ = _capture_stream_and_pool(next(value.parameters()).device)
-        self.critic_objective = distributed_objective(value, self._critic_objective, capture_stream=capture_stream)
-
+            critic_stream, _ = _capture_stream_and_pool(device)
+        self.critic_objective = distributed_objective(value, self._critic_objective, capture_stream=critic_stream)
         self.ema = copy.deepcopy(policy.network).eval().requires_grad_(False)
         self.value_forward = compile_function(value.forward, execution.compile != "none")
         self.objective_forward = compile_function(self.objective, execution.compile != "none")
@@ -105,7 +133,18 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         return graph_state(
             [self.policy.network, self.policy.normalizer, self.value, env.dynamics, env.dynamics.terrain],
             [self.actor_optimizer],
-        ) + [env.xi, env.foot_rewards.scale]
+        ) + [env.xi, env.foot_rewards.scale] + self._window_clip_tables()
+
+    def _window_clip_tables(self):
+        if self.cfg.window_clip == "none":
+            return []
+        return [
+            self.window_clip_median,
+            self.window_clip_level,
+            self.window_clip_level_seen,
+            self.window_clip_phase,
+            self.window_clip_floor,
+        ]
 
     def update(self, inputs, *, train_actor=True):
         self.policy.network.train()
@@ -148,20 +187,54 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             imagination_survival=result["survival"],
             reward_means=result["reward_means"],
             **{key: value for key, value in critic.items() if key.startswith("ValueGradient/")},
-            **{key: value for key, value in result.items() if key.startswith(("Encoder/",))}
+            **{key: value for key, value in result.items() if key.startswith(("Encoder/", "WindowClip/"))}
         )
 
     def imagine(self, inputs):
         """The learner owns actor execution, value bootstrap and return targets."""
+        clip = self.cfg.window_clip != "none" and torch.is_grad_enabled()
         observation = self.wm_env.reset(inputs)
+        if clip:
+            data = inputs["data"]
+            family = data["family"][:, 0].long().clamp(0, WINDOW_CLIP_FAMILIES - 1)
+            level = data["level"][:, 0].long().clamp(0, WINDOW_CLIP_LEVELS - 1)
+            motion = data["motion"][:, 0].long().clamp(0, WINDOW_CLIP_MOTIONS - 1)
+            phase = (data["frame"][:, 0].long() // self.window_clip_phase_frames).clamp(0, WINDOW_CLIP_PHASES - 1)
+            threshold = self._window_clip_threshold(family, level, motion, phase)
+            self._window_clip = dict(
+                family=family,
+                level=level,
+                motion=motion,
+                phase=phase,
+                threshold=threshold,
+                energy=torch.zeros_like(threshold),
+                actions=[],
+                actor_inputs=[],
+            )
+            if self.cfg.window_clip_keep_failures:
+                # Match the offline keepfail rule on the recorded policy horizon.
+                failure = inputs["data", "failure"][:, : self.cfg.horizon].flatten(1).any(dim=1)
+                self._window_clip["protected_failures"] = failure
+                self._window_clip["threshold"] = threshold.masked_fill(failure, float("inf"))
         for _ in range(self.cfg.horizon):
             action = self.policy(observation["actor"])
+            if clip and self.cfg.window_clip == "suffix":
+                action.register_hook(
+                    self._suffix_hook(self._window_clip["threshold"], self._window_clip["energy"], self.cfg.window_clip_soft)
+                )
+            elif clip:
+                self._window_clip["actor_inputs"].append(observation["actor"])
+                self._window_clip["actions"].append(action)
             observation, _, _, _ = self.wm_env.step(action)
         trajectory = self.wm_env.evaluate_trajectory()
         features = trajectory.pop("features")
         terminal_value = self.value_forward(features[:, -1])
         if self.cfg.value_upper_bound is not None:
             terminal_value = terminal_value.clamp(max=self.cfg.value_upper_bound)
+        scale = self.cfg.terminal_value_gradient
+        if scale != 1.0:
+            # Same objective value, scaled actor gradient through V(s_H) (its state gradient is unreliable).
+            terminal_value = scale * terminal_value + (1.0 - scale) * terminal_value.detach()
         with torch.no_grad():
             values = self.value_forward(features.detach())
         loss, targets = self.objective_forward(trajectory["rewards"], trajectory["survival"], terminal_value, values)
@@ -202,7 +275,9 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             inputs = inputs.clone()
             initial = inputs["data", "state"][:, 0].detach().requires_grad_()
             inputs["data", "state"] = torch.cat((initial[:, None], inputs["data", "state"][:, 1:]), 1)
-        result = self.actor_objective(inputs)
+        exact = self.cfg.window_clip == "exact"
+        # The exact mode reduces gradients across ranks in its surrogate backward, not here.
+        result = self.imagine(inputs) if exact else self.actor_objective(inputs)
         torch._assert_async(result["valid"].all(), "Imagined rollout left valid reference/terrain domain")
         if self.cfg.value_gradient_weight:
             target = torch.autograd.grad(-len(initial) * result["loss"], initial, retain_graph=True)[0]
@@ -218,9 +293,33 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
                 .std(0)
                 .clamp_min(self.cfg.gradient_scale_floor),
             )
-        result["grad_norm"] = optimize(
-            self.actor_optimizer, result["loss"], list(self.policy.network.parameters()), self.actor_cfg
-        )
+        loss = result["loss"]
+        if exact:
+            clip = self._window_clip
+            gradient = torch.stack(torch.autograd.grad(loss, clip["actions"]), 1).float()  # (B, H, A) of d loss / d a_t
+            norm = gradient.flatten(1).norm(dim=1)
+            weight = self._window_weight(norm, clip["threshold"], self.cfg.window_clip_soft)
+            weighted = (weight[:, None, None] * gradient).transpose(0, 1)  # (H, B, A)
+            loss = self.recompute_objective(torch.stack(clip["actor_inputs"]), weighted.detach())
+        result["grad_norm"] = optimize(self.actor_optimizer, loss, list(self.policy.network.parameters()), self.actor_cfg)
+        if self.cfg.window_clip != "none":
+            clip, self._window_clip = self._window_clip, None
+            if not exact:
+                norm = clip["energy"].sqrt()
+                weight = self._window_weight(norm, clip["threshold"], self.cfg.window_clip_soft)
+            result.update(
+                self._update_window_clip(
+                    norm,
+                    weight,
+                    clip["family"],
+                    level=clip["level"],
+                    motion=clip["motion"],
+                    phase=clip["phase"],
+                    threshold=clip["threshold"],
+                )
+            )
+            if self.cfg.window_clip_keep_failures:
+                result["WindowClip/protected_failure_fraction"] = clip["protected_failures"].float().mean()
         encoder = getattr(self.policy.network, "encoder", None)
         if encoder is not None:
             gradients = [p.grad.square().sum() for p in encoder.parameters() if p.grad is not None]
@@ -307,6 +406,138 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             cosine = torch.nn.functional.cosine_similarity(predicted, target, dim=-1).mean()
         return (u * jacobian).sum(), error.detach(), cosine
 
+    @staticmethod
+    def _window_weight(norm, threshold, soft):
+        """Per-window weight: min(1, thr/|g|), or 1/sqrt(1 + (|g|/thr)^2) when soft; thr = inf gives 1."""
+        if soft:
+            return torch.rsqrt(1 + (norm / threshold).square())
+        return (threshold / norm.clamp_min(WINDOW_CLIP_EPSILON)).clamp(max=1.0)
+
+    @staticmethod
+    def _suffix_hook(threshold, energy, soft=False):
+        """Backward visits t = H-1 .. 0, so ``energy`` holds |g_{i,t:H}|^2 when step t's hook runs."""
+
+        def hook(gradient):
+            energy.add_(gradient.detach().float().square().sum(-1))
+            if soft:
+                scale = torch.rsqrt(1 + energy / threshold.square())
+            else:
+                scale = (threshold / energy.sqrt().clamp_min(WINDOW_CLIP_EPSILON)).clamp(max=1.0)
+            return gradient * scale.to(gradient.dtype)[:, None]
+
+        return hook
+
+    def _window_clip_threshold(self, family, level, motion, phase):
+        mult = self.cfg.window_clip_mult
+        floor = self.window_clip_floor[family, level].exp()  # 0 when no floor is set (or the cap is off)
+        if self.cfg.window_clip_threshold == "context":
+            seen = self.window_clip_level_seen[family, level] > 0
+            base = torch.maximum(mult * self.window_clip_level[family, level].exp(), floor)
+            threshold = base * self.window_clip_phase[motion, phase].exp()
+            return torch.where(seen, threshold, torch.full_like(threshold, float("inf")))
+        median = self.window_clip_median[family]
+        return torch.where(median > 0, torch.maximum(mult * median, floor), torch.full_like(median, float("inf")))
+
+    def _window_clip_surrogate(self, actor_inputs, weighted_gradient):
+        # d/dtheta sum_t <mu_theta(o_t), w_i g_{i,t}> = sum_i w_i dLoss_i/dtheta, with o_t held fixed.
+        # One actor call per step keeps the rollout's batch shape (compiled kernels, conv workspace).
+        return sum(
+            (self.policy(observation.detach()) * gradient).sum()
+            for observation, gradient in zip(actor_inputs.unbind(0), weighted_gradient.unbind(0))
+        )
+
+    @staticmethod
+    def _gather_windows(*values):
+        """Concatenate per-window tensors over DDP ranks (fixed shapes, CUDA-graph capturable with NCCL), so every
+        rank updates its threshold tables from the same global batch and the tables stay identical."""
+        if not dist.is_initialized() or dist.get_world_size() == 1:
+            return values
+        local = torch.stack([value.float() for value in values])
+        world = dist.get_world_size()
+        if dist.get_backend() == "nccl":
+            gathered = local.new_empty((world,) + local.shape)
+            dist.all_gather_into_tensor(gathered, local)
+        else:
+            parts = [torch.empty_like(local) for _ in range(world)]
+            dist.all_gather(parts, local)
+            gathered = torch.stack(parts)
+        merged = gathered.transpose(0, 1).flatten(1)
+        return tuple(row if value.is_floating_point() else row.long() for row, value in zip(merged, values))
+
+    @torch.no_grad()
+    def _update_window_clip(self, norm, weight, family, level=None, motion=None, phase=None, threshold=None):
+        values = [norm, weight, family] + [v for v in (level, motion, phase, threshold) if v is not None]
+        values = iter(self._gather_windows(*values))
+        norm, weight, family = next(values), next(values), next(values)
+        level, motion, phase, threshold = (None if v is None else next(values) for v in (level, motion, phase, threshold))
+        decay = self.cfg.window_clip_decay
+        ids = torch.arange(WINDOW_CLIP_FAMILIES, device=norm.device)[:, None]
+        median = torch.where(family[None] == ids, norm[None], torch.full_like(norm[None], float("nan"))).nanquantile(0.5, dim=1)
+        previous = self.window_clip_median
+        blended = torch.where(previous > 0, decay * previous + (1 - decay) * median, median)
+        previous.copy_(torch.where(median.isnan(), previous, blended))
+        if self.cfg.window_clip_threshold == "context":
+            self._update_context_tables(norm, family, level, motion, phase)
+        if self.cfg.window_clip_max_fraction > 0:
+            self._update_window_clip_floor(norm, family, level, motion, phase)
+        energy = norm.square()
+        clipped = (weight < 1) if threshold is None else (norm > threshold)
+        stats = {
+            "WindowClip/clipped_fraction": clipped.float().mean(),
+            "WindowClip/removed_energy": 1 - (weight.square() * energy).sum() / energy.sum().clamp_min(WINDOW_CLIP_EPSILON),
+        }
+        for index in range(5):
+            stats[f"WindowClip/median_family{index}"] = previous[index].clone()
+        if level is not None:
+            stairs = family == WINDOW_CLIP_STAIRS
+            for name, mask in (("stairs_L0_4", stairs & (level < 5)), ("stairs_L5_9", stairs & (level >= 5))):
+                stats[f"WindowClip/clipped_fraction_{name}"] = (clipped & mask).float().sum() / mask.float().sum().clamp_min(1)
+        return stats
+
+    def _update_window_clip_floor(self, norm, family, level, motion, phase):
+        """floor = log of the (1 - max_fraction) quantile of this update's norms, per family (family mode, shared by
+        all levels) or per (family, level) after removing the phase residual (context mode); kept where absent."""
+        q = 1 - self.cfg.window_clip_max_fraction
+        log_norm = norm.clamp_min(WINDOW_CLIP_EPSILON).log()
+        floor = self.window_clip_floor
+        if self.cfg.window_clip_threshold == "context":
+            cell = family * WINDOW_CLIP_LEVELS + level
+            values = log_norm - self.window_clip_phase[motion, phase]
+            ids = torch.arange(floor.numel(), device=norm.device)[:, None]
+            quantile = torch.where(cell[None] == ids, values[None], torch.full_like(values[None], float("nan"))).nanquantile(q, dim=1)
+            floor.view(-1).copy_(torch.where(quantile.isnan(), floor.view(-1), quantile))
+        else:
+            ids = torch.arange(WINDOW_CLIP_FAMILIES, device=norm.device)[:, None]
+            quantile = torch.where(family[None] == ids, log_norm[None], torch.full_like(log_norm[None], float("nan"))).nanquantile(q, dim=1)
+            floor.copy_(torch.where(quantile.isnan()[:, None], floor, quantile[:, None].expand_as(floor)))
+
+    def _update_context_tables(self, norm, family, level, motion, phase):
+        """Fixed-shape (CUDA-graph safe) update of log|g| ~ a[family, level] + b[motion, phase].
+
+        a: EMA (decay per update) of the per-cell median of log|g| (the family threshold split by level).
+        b: running median of the residual log|g| - a: each update moves b by
+        window_clip_phase_rate * n / (n + WINDOW_CLIP_PHASE_PRIOR) * (2 * fraction above b - 1) for a cell
+        with n windows in the batch, so rare phases stay near 0 and tiny gradients of windows that end early
+        cannot drag b down the way a mean of logs would.  a does not see b, so the split cannot drift.
+        """
+        decay = self.cfg.window_clip_decay
+        log_norm = norm.clamp_min(WINDOW_CLIP_EPSILON).log()
+        level_cell = family * WINDOW_CLIP_LEVELS + level
+        phase_cell = motion * WINDOW_CLIP_PHASES + phase
+        a, seen, b = self.window_clip_level.view(-1), self.window_clip_level_seen.view(-1), self.window_clip_phase.view(-1)
+        ids = torch.arange(a.numel(), device=norm.device)[:, None]
+        median = torch.where(level_cell[None] == ids, log_norm[None], torch.full_like(log_norm[None], float("nan"))).nanquantile(0.5, dim=1)
+        present = ~median.isnan()
+        blended = torch.where(seen > 0, decay * a + (1 - decay) * median, median)
+        a.copy_(torch.where(present, blended, a))
+        seen.copy_(torch.where(present, torch.ones_like(seen), seen))
+        if self.cfg.window_clip_phase_rate == 0:
+            return
+        above = (log_norm - a[level_cell] > b[phase_cell]).float()
+        signs = torch.zeros_like(b).index_add_(0, phase_cell, 2 * above - 1)
+        count = torch.zeros_like(b).index_add_(0, phase_cell, torch.ones_like(above))
+        b.add_(self.cfg.window_clip_phase_rate * signs / (count + WINDOW_CLIP_PHASE_PRIOR))
+
     @torch.no_grad()
     def update_ema(self):
         torch._foreach_lerp_(
@@ -316,7 +547,7 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             averaged.copy_(current)
 
     def state_dict(self):
-        return dict(
+        state = dict(
             actor=self.policy.network.state_dict(),
             value=self.value.state_dict(),
             ema=self.ema.state_dict(),
@@ -325,6 +556,13 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             actor_updates=self.actor_updates,
             critic_updates=self.critic_updates,
         )
+        if self.cfg.window_clip != "none":
+            state["window_clip_median"] = self.window_clip_median.clone()
+            state["window_clip_level"] = self.window_clip_level.clone()
+            state["window_clip_level_seen"] = self.window_clip_level_seen.clone()
+            state["window_clip_phase"] = self.window_clip_phase.clone()
+            state["window_clip_floor"] = self.window_clip_floor.clone()
+        return state
 
     def load_state_dict(self, state):
         if isinstance(self._actor_update, CapturedUpdate):
@@ -338,3 +576,7 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         self.actor_optimizer.load_state_dict(state["actor_optimizer"])
         self.value_optimizer.load_state_dict(state["value_optimizer"])
         self.actor_updates, self.critic_updates = state["actor_updates"], state["critic_updates"]
+        names = ("window_clip_median", "window_clip_level", "window_clip_level_seen", "window_clip_phase", "window_clip_floor")
+        for name in names:
+            if name in state:
+                getattr(self, name).copy_(state[name])

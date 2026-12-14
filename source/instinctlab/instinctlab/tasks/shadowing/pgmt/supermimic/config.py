@@ -76,6 +76,29 @@ class PolicyLearnerCfg:
     gradient_scale_floor: float = 1e-3
     denominator_epsilon: float = 1e-12
     ema_decay: float = 0.995
+    # Per-window BPTT gradient clipping (off = base behaviour). "suffix": one backward, action-gradient
+    # hooks scale step t by min(1, c*m_f / |g_{i,t:H}|); "exact": two-stage VJP, whole-window weights.
+    # m_f is an EMA of the per-family median window action-gradient norm.
+    window_clip: str = "none"
+    window_clip_mult: float = 2.0
+    window_clip_decay: float = 0.99
+    window_clip_keep_failures: bool = False
+    # "family": threshold = c * m_f (above). "context": threshold = c * exp(a[family, level] + b[motion, phase]),
+    # a = EMA of the per-(family, level) median of log|g|, b = running median of log|g| - a per (motion, phase bin
+    # of window_clip_phase_seconds), moved at most window_clip_phase_rate (log units) per update; only outliers
+    # within their own context are clipped.
+    window_clip_threshold: str = "family"
+    window_clip_phase_seconds: float = 1.0
+    window_clip_phase_rate: float = 0.02
+    # Smooth weight 1/sqrt(1 + (|g|/threshold)^2) instead of min(1, threshold/|g|).
+    window_clip_soft: bool = False
+    # Cap on the clipped share (0 = off): the threshold never drops below the (1 - max_fraction) quantile of the
+    # previous update's norms in the same family (context mode: same family and level, after the phase residual),
+    # so a sudden jump of all gradient norms cannot get most windows clipped while the EMA catches up.
+    window_clip_max_fraction: float = 0.0
+    # Scale on the actor gradient that flows through the bootstrapped terminal value V(s_H) (1 = base behaviour,
+    # 0 = V(s_H) still enters the objective value but gives no actor gradient). Critic targets are unchanged.
+    terminal_value_gradient: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -178,6 +201,20 @@ class SuperMimicCfg:
         )
         if captures_policy and self.policy.value_gradient_weight:
             raise ValueError("Value-gradient updates currently require eager optimizer updates")
+        if self.policy.window_clip not in ("none", "suffix", "exact"):
+            raise ValueError("policy.window_clip must be one of none, suffix, exact")
+        if self.policy.window_clip != "none" and self.policy.value_gradient_weight:
+            raise ValueError("Window gradient clipping does not support value-gradient updates")
+        if self.policy.window_clip_mult <= 0 or not 0 <= self.policy.window_clip_decay < 1:
+            raise ValueError("window_clip_mult must be positive and window_clip_decay in [0, 1)")
+        if self.policy.window_clip_threshold not in ("family", "context"):
+            raise ValueError("policy.window_clip_threshold must be family or context")
+        if not 0 <= self.policy.window_clip_max_fraction < 1:
+            raise ValueError("policy.window_clip_max_fraction must be in [0, 1)")
+        if not 0 <= self.policy.terminal_value_gradient <= 1:
+            raise ValueError("policy.terminal_value_gradient must be in [0, 1]")
+        if self.policy.window_clip_phase_seconds <= 0 or self.policy.window_clip_phase_rate < 0:
+            raise ValueError("policy.window_clip_phase_seconds must be positive and window_clip_phase_rate >= 0")
 
 
 def from_dict(values: dict) -> SuperMimicCfg:

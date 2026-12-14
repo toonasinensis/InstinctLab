@@ -30,3 +30,25 @@ def test_pose_is_required_and_legacy_pelvis_task_is_not_registered():
     with pytest.raises(TypeError):
         recipe.HeadDepthSensorCfg()
     assert not any(task.startswith("Instinct-PGMT-SuperMimicDepth-G1") for task in gym.registry)
+
+
+def test_l3b_defaults_only_for_height187_supermimic():
+    from instinctlab.tasks.shadowing.pgmt.config.g1 import pgmt_supermimic_cfg as cfg
+    from instinctlab.tasks.shadowing.pgmt.ssr_v3.config import Height187RunnerCfg
+
+    for agent in (cfg.G1PGMTSuperMimicCfg, recipe.G1PGMTHeightContact5SMCfg):
+        policy = agent().supermimic["policy"]
+        assert policy["window_clip"] == "suffix"
+        assert policy["window_clip_threshold"] == "context"
+        assert policy["window_clip_phase_rate"] == 0.0
+        assert policy["window_clip_max_fraction"] == 0.25
+        assert policy["terminal_value_gradient"] == 0.5
+    for agent in (
+        cfg.G1PGMTSuperMimicBaselineCfg,
+        cfg.G1PGMTHeight187PPOCfg,
+        recipe.G1PGMTHeadDepthSMCfg,
+        Height187RunnerCfg,
+    ):
+        policy = agent().supermimic["policy"]
+        assert policy["window_clip"] == "none"
+        assert policy["terminal_value_gradient"] == 1.0

@@ -28,12 +28,23 @@ class FourGlimpseActorCfg:
     class_name: str = "instinctlab.tasks.shadowing.pgmt.models.terrain:TerrainActor"
 
 
-def full_recipe():
-    """Current F recipe; algorithm choices are explicit and independent of execution."""
+def full_recipe(*, l3b=True):
+    """Height187 defaults to L3b. Other backends can reuse the original optimizer recipe."""
     cfg = SuperMimicCfg()
+    policy = cfg.policy
+    if l3b:
+        policy = replace(
+            policy,
+            window_clip="suffix",
+            window_clip_threshold="context",
+            window_clip_phase_rate=0.0,
+            window_clip_max_fraction=0.25,
+            terminal_value_gradient=0.5,
+        )
     lr = 2e-4 * math.sqrt(2)
     return replace(
         cfg,
+        policy=policy,
         actor_optimizer=replace(cfg.actor_optimizer, lr=lr),
         wm_optimizer=replace(cfg.wm_optimizer, lr=lr),
         critic_optimizer=replace(cfg.critic_optimizer, lr=lr),
@@ -41,7 +52,7 @@ def full_recipe():
 
 
 def baseline_recipe():
-    cfg = full_recipe()
+    cfg = full_recipe(l3b=False)
     return replace(
         cfg,
         representation=RepresentationCfg(kind="delta", loss_scale="running"),
@@ -93,6 +104,7 @@ class Height187PPOAlgorithmCfg(AlgorithmCfg):
 @configclass
 class G1PGMTHeight187PPOCfg(G1PGMTSuperMimicCfg):
     runner_class_name: str = "instinctlab.tasks.shadowing.pgmt.height187_ppo:Height187PPORunner"
+    supermimic: dict = asdict(full_recipe(l3b=False))
     algorithm: Height187PPOAlgorithmCfg = Height187PPOAlgorithmCfg()
     num_steps_per_env: int = 24
     max_iterations: int = 30000

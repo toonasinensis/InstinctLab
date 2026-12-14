@@ -24,7 +24,7 @@ from instinctlab.utils.noise import DepthNormalizationCfg, GaussianBlurNoiseCfg
 from instinctlab.utils.urdf import urdf_importer_link_prim_path
 
 from .pgmt_scan187_cfg import G1PGMTScan187EnvCfg
-from .pgmt_supermimic_cfg import G1PGMTSuperMimicCfg
+from .pgmt_supermimic_cfg import G1PGMTSuperMimicCfg, full_recipe
 from .pgmt_terrain_recipe_cfg import G1PGMTTerrainRecipeEnvCfg
 
 
@@ -170,6 +170,7 @@ class G1PGMTHeightLafanBoxEnvCfg(G1PGMTScan187EnvCfg):
 @configclass
 class G1PGMTHeadDepthSMCfg(G1PGMTSuperMimicCfg):
     runner_class_name: str = "instinctlab.tasks.shadowing.pgmt.supermimic.runners.pgmt_depth_runner:PGMTDepthRunner"
+    supermimic: dict = asdict(full_recipe(l3b=False))
     policy: DepthActorCfg = DepthActorCfg()
     foot_contact: dict = asdict(replace(ContactRewardCfg(), penetration=0.0))
     experiment_name: str = "pgmt_supermimic_depth"
