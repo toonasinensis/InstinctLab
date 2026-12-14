@@ -1,6 +1,7 @@
 """IsaacLab/Newton task specialization of the copied SuperMimic runner."""
 
 import copy
+import os
 import torch
 import torch.distributed as dist
 from dataclasses import replace
@@ -16,7 +17,7 @@ from instinctlab.tasks.shadowing.pgmt.analytic_foot_rewards import AnalyticFootR
 from instinctlab.tasks.shadowing.pgmt.foot_rewards import FootContactRewards
 from instinctlab.tasks.shadowing.pgmt.heightfield import HeightField
 
-from ..config import from_dict
+from ..config import DISTRIBUTED_CUDA_GRAPH_FLAGS, from_dict
 from ..distributed import world_size
 from ..envs.pgmt_world_model_env import PGMTWorldModelEnv
 from ..layouts import RobotLayout
@@ -43,6 +44,11 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         self.options = from_dict(train_cfg["supermimic"])
         self.world_size = world_size()
         self.rank = dist.get_rank() if self.world_size > 1 else 0
+        if any(getattr(self.options.execution, name) for name in DISTRIBUTED_CUDA_GRAPH_FLAGS):
+            if self.world_size < 2 or dist.get_backend() != "nccl":
+                raise ValueError("Distributed CUDA Graph requires a multi-GPU NCCL process group")
+            if os.environ.get("TORCH_NCCL_ASYNC_ERROR_HANDLING") != "0":
+                raise ValueError("Set TORCH_NCCL_ASYNC_ERROR_HANDLING=0 before initializing NCCL for graph capture")
         if self.world_size > 1:
             if not self.supports_distributed:
                 raise ValueError(f"Distributed training is not supported by {type(self).__name__}")
@@ -69,6 +75,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             history_length=self.options.collection.history_length,
         )
         super().__init__(env, cfg, task_id="PGMT", device=self.device)
+        self.replay_buffer.store_diagnostics = train_cfg.get("store_replay_diagnostics", True)
         self.ids = torch.arange(env.num_envs, device=self.device)
         self.observation, _ = env.get_observations()
         self.env.unwrapped.add_transition_observer(self._capture_transition)
@@ -311,7 +318,12 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         return torch.stack(
             [
                 TensorDict(
-                    self.world_model_learner.sample(self.replay_buffer, self.ids, self.generators["replay"]),
+                    self.world_model_learner.sample(
+                        self.replay_buffer,
+                        self.ids,
+                        self.generators["replay"],
+                        fields=self.world_model_learner.training_fields,
+                    ),
                     batch_size=[],
                 )
                 for _ in range(self.options.world_model.num_batches)
@@ -319,7 +331,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         )
 
     def _update_policy(self, train_actor):
-        data = self.wm_env.sample_initial_states()
+        data = self.wm_env.sample_initial_states(initial_frame_only=True)
         inputs = self.wm_env.prepare(data, self.generators["observation"])
         return self.policy_learner.update(inputs, train_actor=train_actor)
 
@@ -399,6 +411,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         self.run()
 
     def _cleanup(self):
+        self.policy_learner.release_distributed_graphs()
+        self.world_model_learner.release_distributed_graph()
         self.env.unwrapped.remove_transition_observer(self._capture_transition)
         self.logger.close()
 

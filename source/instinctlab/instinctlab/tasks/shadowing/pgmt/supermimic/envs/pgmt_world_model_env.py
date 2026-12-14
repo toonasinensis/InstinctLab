@@ -35,9 +35,10 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
 
     def prepare(self, data, generator):
         batch = len(data["env_id"])
-        contexts = [
-            TensorDict(self.mdp.context(self.start(data), step), batch_size=[batch]) for step in range(self.horizon + 1)
-        ]
+        steps = self.horizon + 1
+        start = TensorDict(self.start(data), batch_size=[batch]).expand(steps, batch).reshape(-1)
+        offsets = torch.arange(steps, device=self.device).repeat_interleave(batch)[:, None]
+        contexts = TensorDict(self.mdp.context(start, offsets), batch_size=[steps * batch]).reshape(steps, batch)
         observation = [self.mdp.draw_noise(batch, self.mdp.observation_widths, generator)]
         proprio = []
         for _ in range(self.horizon):
@@ -48,7 +49,7 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
                 data=TensorDict(data, batch_size=[]),
                 prev_action=data["previous_action"][:, 0],
                 sim_ctx=self.xi[data["env_id"]],
-                contexts=torch.stack(contexts),
+                contexts=contexts,
                 proprio_noise=torch.stack([TensorDict(n, batch_size=[batch]) for n in proprio]),
                 observation_noise=torch.stack([TensorDict(n, batch_size=[batch]) for n in observation]),
             ),
@@ -285,7 +286,7 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         combined = torch.cat(terms, -1)
         return combined, combined.detach().mean(0)
 
-    def sample_initial_states(self):
+    def sample_initial_states(self, *, initial_frame_only=False):
         cfg, wm_cfg = self.options.policy, self.options.world_model
         generator = self.sample_generator
         command = self.mdp.command
@@ -312,9 +313,10 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             pieces.append((ids[selected], ages[selected]))
             total += len(selected)
             if total == cfg.batch_size:
+                # The actor imagines its own successors. Eligibility still uses the full window.
                 return self.replay_buffer.sequences(
                     torch.cat([part[0] for part in pieces]),
-                    horizon,
+                    1 if initial_frame_only else horizon,
                     generator,
                     ages=torch.cat([part[1] for part in pieces]),
                 )

@@ -65,6 +65,7 @@ class G1PGMTSuperMimicCfg:
     termination_softness: dict = dict(height_m=0.03, tilt_cos=0.04, body_m=0.04)
     flat_warmup_updates: int = 2000
     terrain_gate_ramp: int = 1
+    store_replay_diagnostics: bool = True
     initialize_checkpoint: str | None = None
     max_iterations: int = 1000000000
     save_interval: int = 1000

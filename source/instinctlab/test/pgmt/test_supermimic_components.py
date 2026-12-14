@@ -8,7 +8,13 @@ from tensordict import TensorDict
 
 from _legacy_source import legacy_module
 
-from instinctlab.tasks.shadowing.pgmt.supermimic.config import OptimizerCfg, RepresentationCfg, ScheduleCfg
+from instinctlab.tasks.shadowing.pgmt.supermimic.config import (
+    DynamicsCfg,
+    ExecutionCfg,
+    OptimizerCfg,
+    RepresentationCfg,
+    ScheduleCfg,
+)
 from instinctlab.tasks.shadowing.pgmt.supermimic.layouts import RobotLayout
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_learner_utils import (
     CapturedUpdate,
@@ -18,8 +24,22 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_learner_utils imp
     optimize,
     set_learning_rate,
 )
+from instinctlab.tasks.shadowing.pgmt.supermimic.pgmt_models import PGMTDynamics, PGMTPolicy
 from instinctlab.tasks.shadowing.pgmt.supermimic.pgmt_replay_buffer import PGMTReplayBuffer as ReplayBuffer
 from instinctlab.tasks.shadowing.pgmt.supermimic.pgmt_representation import REPRESENTATIONS
+
+
+class PrecisionTests(unittest.TestCase):
+    def test_wm_bf16_is_independent_of_actor_precision(self):
+        rep = REPRESENTATIONS["velocity"](RobotLayout(29), RepresentationCfg(), 0.02, 4, torch.zeros(3))
+        cfg = DynamicsCfg(hidden_width=16, hidden_layers=1, terrain_widths=(8,))
+        for opt_in in (False, True):
+            execution = ExecutionCfg(wm_bf16=opt_in)
+            dynamics = PGMTDynamics(rep, None, cfg, 2, (0, 1), 5, execution)
+            policy = PGMTPolicy(torch.nn.Identity(), torch.nn.Identity(), execution)
+            self.assertEqual(dynamics.execution.bf16, opt_in)
+            self.assertFalse(dynamics.execution.bf16_heads)
+            self.assertFalse(policy.network.amp)
 
 
 class RepresentationTests(unittest.TestCase):
@@ -74,6 +94,25 @@ class RepresentationTests(unittest.TestCase):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_projected_batch_keeps_the_terminal_mask_after_wrap(self):
+        full = ReplayBuffer(capacity=4, history_length=3)
+        compact = ReplayBuffer(capacity=4, history_length=3)
+        compact.store_diagnostics = False
+        for step in range(6):
+            record = dict(state=torch.tensor([[step]]), done=torch.tensor([step == 3]), action_noise=torch.ones(1, 2))
+            full.insert(record)
+            compact.insert(record)
+
+        ids = torch.tensor([0])
+        self.assertIn("action_noise", full.data)
+        self.assertNotIn("action_noise", compact.data)
+        original = full.sequences(ids, 4, None, history=False, ages=ids)
+        projected = compact.sequences(ids, 4, None, history=False, ages=ids, fields=("state",))
+        self.assertEqual(set(projected), {"state", "mask", "env_id", "replay_age"})
+        for key, value in projected.items():
+            torch.testing.assert_close(value, original[key])
+        torch.testing.assert_close(projected["mask"], torch.tensor([[1.0, 1.0, 0.0, 0.0]]))
+
     def test_terminal_step_reset_history_and_ring_wrap(self):
         replay = ReplayBuffer(capacity=5, history_length=3)
         histories = []

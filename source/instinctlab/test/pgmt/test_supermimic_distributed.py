@@ -99,6 +99,7 @@ def worker(rank, directory):
         optimizer = config.OptimizerCfg(lr=0.05)
         dynamics = torch.nn.Module()
         dynamics.trunk = torch.nn.Sequential(torch.nn.Linear(1, 1))
+        dynamics.contact_indices = (0,)
         dynamics.representation = ToyNetwork()
         world_model = ToyWorldModel(dynamics, torch.zeros(1), config.WorldModelLearnerCfg(), optimizer, execution)
         policy = SimpleNamespace(network=ToyNetwork(), normalizer=torch.nn.Identity())
@@ -153,8 +154,11 @@ def worker(rank, directory):
         path = directory / "model_2.pt"
         local = {"level": torch.tensor([rank])}
         expected_rng, expected_generator = torch.get_rng_state(), generator.get_state()
+        execution = {"actor_recompute": True, "bf16": False}
         with (
-            patch.object(pgmt_checkpoint, "contract", return_value={}),
+            patch.object(
+                pgmt_checkpoint, "contract", side_effect=lambda _: {"options": {"execution": execution.copy()}}
+            ),
             patch.object(pgmt_checkpoint, "environment_state", return_value=local),
             patch.object(pgmt_checkpoint, "restore_environment") as restore,
             patch.object(torch, "save", wraps=torch.save) as save,
@@ -166,11 +170,25 @@ def worker(rank, directory):
             torch.manual_seed(99)
             generator.manual_seed(99)
             runner.current_learning_iteration = 0
+            execution["actor_recompute"] = False
             pgmt_checkpoint.load(runner, path)
             torch.testing.assert_close(restore.call_args.args[1]["level"], local["level"])
             torch.testing.assert_close(torch.get_rng_state(), expected_rng)
             torch.testing.assert_close(generator.get_state(), expected_generator)
             assert runner.current_learning_iteration == 2
+
+            execution["wm_bf16"] = True
+            pgmt_checkpoint.load(runner, path)
+            mixed_path = directory / "mixed.pt"
+            pgmt_checkpoint.save(runner, mixed_path)
+            dist.barrier()
+            execution["wm_bf16"] = False
+            with unittest.TestCase().assertRaisesRegex(ValueError, "Resume configuration differs"):
+                pgmt_checkpoint.load(runner, mixed_path)
+            execution["bf16"] = True
+            with unittest.TestCase().assertRaisesRegex(ValueError, "Resume configuration differs"):
+                pgmt_checkpoint.load(runner, path)
+            execution["bf16"] = False
 
             runner.ssr_generator = runner.generators["ssr"] = torch.Generator().manual_seed(504 + rank)
             runner.guidance = fit_shared_predictor(rank, runner.ssr_generator)
@@ -198,6 +216,21 @@ def worker(rank, directory):
 
 
 class DistributedTests(unittest.TestCase):
+    def test_world_model_precision_is_separate_from_actor_checkpoint_options(self):
+        runner = SimpleNamespace(
+            env=SimpleNamespace(num_envs=1, unwrapped=SimpleNamespace(cfg=SimpleNamespace())),
+            command=SimpleNamespace(sampling_contract={}),
+            rewards=SimpleNamespace(contract={}),
+            train_cfg=dict(policy={}, foot_contact={}, analytic_foot={}, flat_warmup_updates=0, termination_softness=0),
+            checkpoint_extra_contract=dict,
+        )
+        for enabled in (True, False):
+            runner.options = config.SuperMimicCfg(execution=config.ExecutionCfg(wm_bf16=enabled))
+            saved = pgmt_checkpoint.contract(runner)
+            self.assertEqual(saved.get("wm_bf16", False), enabled)
+            self.assertNotIn("wm_bf16", saved["options"]["execution"])
+            self.assertFalse(saved["options"]["execution"]["bf16"])
+
     def test_two_rank_training_and_resume(self):
         with tempfile.TemporaryDirectory() as directory:
             mp.spawn(worker, args=(directory,), nprocs=2)

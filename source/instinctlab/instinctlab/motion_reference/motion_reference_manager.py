@@ -104,10 +104,7 @@ class MotionReferenceManagerBase(SensorBase):
         """The reference state of all the articulations in the scene at current time step.
         (Acquired passively)
         """
-        outdated_mask = torch.logical_or(
-            (self._reference_frame_timestamp - self._timestamp_torch).abs() > 1e-6,
-            self._reference_frame_timestamp < 1e-6,
-        )
+        outdated_mask = (self._reference_frame_timestamp - self._timestamp_torch).abs() > 1e-6
         if outdated_mask.any():
             env_ids_to_update = self._ALL_INDICES[outdated_mask]
             for name, buffer in self._motion_buffers.items():
@@ -652,7 +649,7 @@ class MotionReferenceManagerBase(SensorBase):
             **make_empty_data_kwargs,
         )
         # Add an additional timestamp to the reference frame data, which is used for lazy update of the reference frame.
-        self._reference_frame_timestamp = torch.zeros(self.count, device=self.device)
+        self._reference_frame_timestamp = torch.full((self.count,), -torch.inf, device=self.device)
 
         make_empty_state_kwargs = self._prepare_state_class_kwargs()
 
@@ -837,6 +834,8 @@ class MotionReferenceManagerBase(SensorBase):
         """Reset the reference data / reference frame for the given env_ids."""
         self._data.reset(env_ids)
         self._reference_frame.reset(env_ids)
+        # A new episode can select another motion at the same timestamp, including zero.
+        self._reference_frame_timestamp[env_ids] = -torch.inf
 
     def _resample_buffer_collate_params(self, env_ids: torch.Tensor | None = None):
         """Resample values for motion collate behaviors for the given env_ids. E.g. frame_interval_s,

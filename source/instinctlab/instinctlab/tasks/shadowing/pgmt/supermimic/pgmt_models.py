@@ -106,7 +106,8 @@ class PGMTDynamics(SuperMimicDynamics):
         execution: ExecutionCfg,
     ):
         nn.Module.__init__(self)
-        self.representation, self.cfg, self.execution = representation, cfg, execution
+        self.representation, self.cfg = representation, cfg
+        self.execution = replace(execution, bf16=True) if execution.wm_bf16 else execution
         self.context_width = context_width
         object.__setattr__(self, "terrain", terrain)
         layout = representation.layout

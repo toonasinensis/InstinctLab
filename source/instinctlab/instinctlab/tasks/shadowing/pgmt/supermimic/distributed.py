@@ -1,9 +1,14 @@
 """DDP boundaries for training objectives that call networks across a rollout."""
 
+from contextlib import nullcontext
+
 import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel
+
+# NCCL DDP requires at least 11 eager warmup iterations for full backward capture.
+DDP_CAPTURE_WARMUP = 11
 
 
 def world_size():
@@ -22,14 +27,24 @@ class TrainingObjective(nn.Module):
             return self.objective(*inputs)
 
 
-def distributed_objective(network, objective):
+def distributed_objective(network, objective, *, capture_stream=None):
     if world_size() == 1:
         return objective
     device = next(network.parameters()).device
-    return DistributedDataParallel(
-        TrainingObjective(network, objective),
-        device_ids=[device.index] if device.type == "cuda" else None,
-        broadcast_buffers=False,
-        find_unused_parameters=True,
-        gradient_as_bucket_view=True,
-    )
+    context = nullcontext()
+    if capture_stream is not None:
+        current_stream = torch.cuda.current_stream(device)
+        capture_stream.wait_stream(current_stream)
+        context = torch.cuda.stream(capture_stream)
+    with context:
+        wrapped = DistributedDataParallel(
+            TrainingObjective(network, objective),
+            device_ids=[device.index] if device.type == "cuda" else None,
+            broadcast_buffers=False,
+            # Captured objectives use every trainable parameter on each backward.
+            find_unused_parameters=capture_stream is None,
+            gradient_as_bucket_view=True,
+        )
+    if capture_stream is not None:
+        current_stream.wait_stream(capture_stream)
+    return wrapped

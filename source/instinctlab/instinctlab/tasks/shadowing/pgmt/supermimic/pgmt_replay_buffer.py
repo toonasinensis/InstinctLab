@@ -11,8 +11,13 @@ from .replay_buffer import FieldSpec, ReplayBuffer
 
 
 class PGMTReplayBuffer(ReplayBuffer):
+    # The runner regenerates reference targets from motion IDs, frames and placement.
+    # PGMT uses previous_action for learning. prev_action is the native runner's copy.
+    diagnostic_fields = frozenset(("previous_ref_velocity", "prev_action", "action_noise", "motion_time"))
+
     def __init__(self, capacity, history_length):
         self.history_length = history_length
+        self.store_diagnostics = True
         self.capacity = capacity
         self._storage = None
         self._step = self.num_transitions = 0
@@ -40,8 +45,11 @@ class PGMTReplayBuffer(ReplayBuffer):
     @torch.no_grad()
     def insert(self, record):
         record = dict(record)
+        if not self.store_diagnostics:
+            record = {
+                k: v for k, v in record.items() if k not in self.diagnostic_fields and not k.startswith("ref_ref_")
+            }
         if "history" in record:
-            record = dict(record)
             history = record.pop("history")
             record["proprio"] = history[:, -1]
             if self.size == 0:
@@ -74,7 +82,7 @@ class PGMTReplayBuffer(ReplayBuffer):
         ]
         return torch.where((history_ages < 0)[..., None], prefix, values)
 
-    def sequences(self, env_ids, horizon, generator, history=True, ages=None):
+    def sequences(self, env_ids, horizon, generator, history=True, ages=None, *, fields=None):
         if not 1 <= horizon <= self.size:
             raise ValueError("WM replay does not yet contain the requested horizon")
         device = env_ids.device
@@ -84,10 +92,12 @@ class PGMTReplayBuffer(ReplayBuffer):
             else torch.randint(self.size - horizon + 1, env_ids.shape, device=device, generator=generator)
         )
         rows = self.rows(age[:, None] + torch.arange(horizon, device=device))
-        data = {key: value[rows, env_ids[:, None]] for key, value in self.data.items()}
+        storage = self.data
+        data = {key: storage[key][rows, env_ids[:, None]] for key in (storage if fields is None else fields)}
         if history and self.history_prefix is not None:
             data["history"] = self.histories(age[:, None] + torch.arange(horizon, device=device), env_ids[:, None])
-        alive = (~data["done"]).float().cumprod(1)
+        done = data["done"] if "done" in data else storage["done"][rows, env_ids[:, None]]
+        alive = (~done).float().cumprod(1)
         data["mask"] = torch.cat((torch.ones_like(alive[:, :1]), alive[:, :-1]), 1)
         data["env_id"] = env_ids
         data["replay_age"] = age

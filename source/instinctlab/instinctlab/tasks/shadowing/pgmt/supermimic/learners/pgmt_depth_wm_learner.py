@@ -11,6 +11,8 @@ class DepthPrediction(Prediction):
 
 
 class DepthWorldModelLearner(PGMTWorldModelLearner):
+    training_fields = PGMTWorldModelLearner.training_fields + ("image_valid", "next_image_valid")
+
     @property
     def visual(self):
         return self.dynamics.visual
@@ -87,8 +89,8 @@ class DepthWorldModelLearner(PGMTWorldModelLearner):
             "Perception/latent_mean": row[6],
         }
 
-    def sample(self, replay, env_ids, generator, *, validation=False, horizon=None):
-        data = super().sample(replay, env_ids, generator, validation=validation, horizon=horizon)
+    def sample(self, replay, env_ids, generator, *, validation=False, horizon=None, fields=None):
+        data = super().sample(replay, env_ids, generator, validation=validation, horizon=horizon, fields=fields)
         length = data["action"].shape[1]
         data["image_window"] = replay.image_windows(data, length)
         if not validation:

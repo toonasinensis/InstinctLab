@@ -148,7 +148,9 @@ class AnalyticRewards:
         self.env, self.heightfield = env, heightfield
         self.command = c = env.command_manager.get_term("motion")
         self.dt = env.step_dt
-        self.foot_ids = torch.tensor(c.foot_ids, device=env.device)
+        self.foot_ids = torch.tensor(c.foot_ids, device=env.device, dtype=torch.long)
+        self.ee_ids = torch.tensor(c.foot_ids + c.hand_ids, device=env.device, dtype=torch.long)
+        self.impact_ids = torch.tensor(c.impact_ids, device=env.device, dtype=torch.long)
         self.upper_ids = torch.tensor(c.upper_ids, device=env.device)
         self.lower_ids = torch.tensor(c.lower_ids, device=env.device)
         self.upper_joint_ids = torch.tensor(c.upper_joint_ids, device=env.device)
@@ -352,7 +354,7 @@ class AnalyticRewards:
         terms["auxiliary/vertical_acceleration"] = (
             acceleration[:, c.motion_anchor_body_index, 2].square() * derivative_valid
         )
-        ee = c.foot_ids + c.hand_ids
+        ee = self.ee_ids
         terms["auxiliary/ee_acceleration"] = (acceleration[:, ee] - ref_acceleration[:, ee]).square().sum(-1).mean(
             -1
         ) * derivative_valid
@@ -363,7 +365,7 @@ class AnalyticRewards:
             (limits[..., 0] - joints).clamp_min(0) + (joints - limits[..., 1]).clamp_min(0)
         ).sum(-1)
         reference, valid = context["ref_contact"], context["ref_valid"]
-        feet = c.foot_ids
+        feet = self.foot_ids
         if contact is not None:
             unexpected = ((1 - reference) * valid).clone()
             unexpected[:, feet] = 0
@@ -382,9 +384,9 @@ class AnalyticRewards:
             touchdown = contact[:, feet] * (1 - previous_contact[:, feet]) * derivative_valid[:, None]
             terms["terrain/touchdown"] = (quality * touchdown * surface_valid).mean(-1)
         if force is not None:
-            impact_unexpected = (1 - reference[:, c.impact_ids]) * valid[:, c.impact_ids]
+            impact_unexpected = (1 - reference[:, self.impact_ids]) * valid[:, self.impact_ids]
             terms["auxiliary/impact"] = (
-                force[:, c.impact_ids].norm(dim=-1).sub(100).clamp_min(0).square() * impact_unexpected
+                force[:, self.impact_ids].norm(dim=-1).sub(100).clamp_min(0).square() * impact_unexpected
             ).sum(-1)
             foot_force = force[:, feet]
             terms["terrain/force"] = foot_force.square().sum((-1, -2))

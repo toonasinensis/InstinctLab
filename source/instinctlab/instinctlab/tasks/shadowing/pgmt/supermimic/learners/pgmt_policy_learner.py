@@ -9,7 +9,7 @@ import copy
 import torch
 from tensordict import TensorDict
 
-from instinctlab.tasks.shadowing.pgmt.supermimic.distributed import distributed_objective
+from instinctlab.tasks.shadowing.pgmt.supermimic.distributed import DDP_CAPTURE_WARMUP, distributed_objective
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_learner_utils import (
     CapturedUpdate,
     compile_function,
@@ -19,6 +19,7 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.learners.policy_learner import 
     ActorCriticPolicyLearner as SuperMimicPolicyLearner,
 )
 
+from .learner_utils import _capture_stream_and_pool
 from .pgmt_learner_utils import build_optimizers, hidden_matrices, optimize
 from .policy_learner import gae_returns
 
@@ -32,14 +33,32 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         super().__init__(policy.network, value, wm_env, cfg, device=str(next(value.parameters()).device))
         self.actor_optimizer, self.value_optimizer = self.actor_optimizers[0], self.critic_optimizers[0]
         self._actor_update = self._captured_update
-        self.actor_objective = distributed_objective(policy.network, self.imagine)
-        self.critic_objective = distributed_objective(value, self._critic_objective)
+        actor_capture_stream = None
+        if execution.distributed_actor_cuda_graph:
+            actor_capture_stream, _ = _capture_stream_and_pool(next(policy.network.parameters()).device)
+        self.actor_objective = distributed_objective(policy.network, self.imagine, capture_stream=actor_capture_stream)
+        capture_stream = None
+        if execution.distributed_critic_cuda_graph:
+            capture_stream, _ = _capture_stream_and_pool(next(value.parameters()).device)
+        self.critic_objective = distributed_objective(value, self._critic_objective, capture_stream=capture_stream)
+
         self.ema = copy.deepcopy(policy.network).eval().requires_grad_(False)
         self.value_forward = compile_function(value.forward, execution.compile != "none")
         self.objective_forward = compile_function(self.objective, execution.compile != "none")
         self.actor_updates = self.critic_updates = 0
         self.gradient_data = None
-        self._critic_update = self._capture(self._critic, lambda: graph_state([value], [self.value_optimizer]))
+
+        def critic_state():
+            return graph_state([value], [self.value_optimizer])
+
+        if execution.distributed_critic_cuda_graph:
+            self._critic_update = CapturedUpdate(
+                self._critic, critic_state, max(execution.capture_warmup, DDP_CAPTURE_WARMUP)
+            )
+        elif execution.cuda_graph:
+            self._critic_update = CapturedUpdate(self._critic, critic_state, execution.capture_warmup)
+        else:
+            self._critic_update = self._critic
 
     def _build_optimizers(self, module):
         if module is self.value:
@@ -54,6 +73,8 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         return module
 
     def _capture(self, fn, state):
+        if self.execution.distributed_actor_cuda_graph:
+            return CapturedUpdate(fn, state, max(self.execution.capture_warmup, DDP_CAPTURE_WARMUP))
         return CapturedUpdate(fn, state, self.execution.capture_warmup) if self.execution.cuda_graph else fn
 
     def _value_bound(self):
@@ -72,6 +93,13 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             for name, update in (("actor", self._actor_update), ("critic", self._critic_update))
         }
 
+    def release_distributed_graphs(self):
+        # Release recorded collectives before the training entry point destroys NCCL.
+        if self.execution.distributed_critic_cuda_graph:
+            self._critic_update.reset()
+        if self.execution.distributed_actor_cuda_graph:
+            self._actor_update.reset()
+
     def graph_state(self):
         env = self.wm_env
         return graph_state(
@@ -89,7 +117,7 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             parameter.grad = None
         try:
             if train_actor:
-                result = super().update(torch.stack([inputs]))
+                result = super().update(inputs.unsqueeze(0))
                 self.actor_updates += 1
             else:
                 with torch.no_grad():
@@ -147,7 +175,13 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         )
 
     def objective(self, rewards, survival, terminal_value, values):
-        discount = (self.cfg.gamma * survival).cumprod(1)
+        discount = self.cfg.gamma * survival
+        # CUDA cumprod backward reads a scalar on the host. A parallel prefix
+        # product stays on the device and preserves gradients when survival is zero.
+        stride = 1
+        while stride < discount.shape[1]:
+            discount = torch.cat((discount[:, :stride], discount[:, stride:] * discount[:, :-stride]), dim=1)
+            stride *= 2
         before = torch.cat((discount.new_ones(len(discount), 1), discount[:, :-1]), 1)
         objective = (before * rewards).sum(1) + discount[:, -1] * terminal_value
         with torch.no_grad():

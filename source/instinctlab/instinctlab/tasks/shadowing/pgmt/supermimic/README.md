@@ -66,6 +66,21 @@ torchrun --standalone --nproc-per-node=2 scripts/instinct_rl/train.py \
   --task Instinct-PGMT-SuperMimic-G1-Newton-v0 --num_envs 2048 --run_name height187-ddp
 ```
 
+To reuse compiler artifacts between runs, place the wrapper before the training command.
+Pass a new cache directory for each run. The first launch creates the four compiler caches.
+A later launch can copy a completed cache from the same hardware and software stack.
+The training command selects the checkpoint and training settings independently.
+
+```bash
+python scripts/instinct_rl/with_compile_cache.py /runs/first/cache \
+  torchrun --standalone --nproc-per-node=4 scripts/instinct_rl/train.py \
+  --task Instinct-PGMT-SuperMimic-G1-Newton-v0 --num_envs 2048
+python scripts/instinct_rl/with_compile_cache.py --from-cache /runs/first/cache /runs/next/cache \
+  torchrun --standalone --nproc-per-node=4 scripts/instinct_rl/train.py \
+  --task Instinct-PGMT-SuperMimic-G1-Newton-v0 --num_envs 2048 \
+  agent.resume=true "agent.load_run=$TRAIN_LOG_DIR" agent.load_checkpoint=model_2400.pt
+```
+
 Environment counts and learner batch sizes are per GPU. DDP averages the actor, critic and
 world-model gradients across ranks before optimizer steps. The warmup policy normalizer pools
 observations across ranks. Configured learning rates apply directly.
@@ -75,6 +90,12 @@ Rank zero writes its training metrics and the shared checkpoint, which also stor
 and RNG state for each rank. Resume with the same number of GPUs and the same per-rank configuration.
 This path covers the heightscan runner. Depth and SSR require separate synchronization for their
 encoder and online predictor, respectively.
+
+For heightscan training, `agent.supermimic.execution.wm_bf16=true` enables BF16 autocast
+in the world model while the policy keeps its configured precision. With the default
+`bf16_heads=false`, its prediction heads stay in FP32. A full FP32 checkpoint can opt
+into this mode on resume. Keep the option enabled on subsequent resumes. The saved actor precision
+settings remain compatible with the original heightscan evaluator.
 
 ## G1 head-depth training
 

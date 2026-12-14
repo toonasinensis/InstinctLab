@@ -5,6 +5,8 @@ import torch.distributed as dist
 from dataclasses import asdict
 from pathlib import Path
 
+from ..config import DISTRIBUTED_CUDA_GRAPH_FLAGS
+
 SCHEMA = "pgmt-supermimic-upstream-v2"
 
 
@@ -48,9 +50,16 @@ def restore_environment(runner, state):
 
 
 def contract(runner):
-    return dict(
+    options = asdict(runner.options)
+    # These flags change how updates are launched, so they need not match on resume.
+    for flag in DISTRIBUTED_CUDA_GRAPH_FLAGS:
+        options["execution"].pop(flag, None)
+    # Existing actor evaluators unpack execution into the older policy config.
+    # Record world-model precision separately from those actor-facing settings.
+    wm_bf16 = options["execution"].pop("wm_bf16", False)
+    settings = dict(
         **runner.checkpoint_extra_contract(),
-        options=asdict(runner.options),
+        options=options,
         policy=runner.train_cfg["policy"],
         num_envs=runner.env.num_envs,
         sampling=runner.command.sampling_contract,
@@ -60,6 +69,9 @@ def contract(runner):
         flat_warmup_updates=runner.train_cfg["flat_warmup_updates"],
         termination_softness=runner.train_cfg["termination_softness"],
     )
+    if wm_bf16:
+        settings["wm_bf16"] = True
+    return settings
 
 
 def save(runner, path, **extra_state):
@@ -132,7 +144,19 @@ def load(runner, path):
     rank_states = payload.get("rank_states", [payload])
     if len(rank_states) != runner.world_size:
         raise ValueError(f"Checkpoint used {len(rank_states)} ranks; resume requires the same world size")
-    if payload["schema"] != SCHEMA or payload["contract"] != contract(runner):
+    saved_contract = payload["contract"]
+    expected_contract = contract(runner)
+    # Retaining actor activations changes their lifetime, with the same model and optimizer state.
+    for settings in (saved_contract, expected_contract):
+        execution = settings.get("options", {}).get("execution", {})
+        for flag in (*DISTRIBUTED_CUDA_GRAPH_FLAGS, "actor_recompute"):
+            execution.pop(flag, None)
+        # Early WM-only checkpoints stored the flag beside the policy precision.
+        if execution.pop("wm_bf16", False):
+            settings["wm_bf16"] = True
+    if expected_contract.get("wm_bf16", False):
+        saved_contract["wm_bf16"] = True
+    if payload["schema"] != SCHEMA or saved_contract != expected_contract:
         raise ValueError("Resume configuration differs; use explicit weight initialization for a changed experiment")
     runner.policy_learner.load_state_dict(payload["policy"])
     runner.world_model_learner.load_state_dict(payload["world_model"])

@@ -120,17 +120,22 @@ class PGMTMDP:
         joint, joint_velocity = read("joint_pos"), read("joint_vel")
         placement = start["placement_rotation"]
         future_rotation = placement[:, None].expand_as(q)
-        body_q = read("link_quat_w")[:, 0]
+
+        # Body targets use only the current frame, even when the policy sees a future window.
+        def read_body(name):
+            return getattr(self.bank, name)[motion, frames[:, 0]].to(ids.device)
+
+        body_q = read_body("link_quat_w")
         body_rotation = placement[:, None].expand_as(body_q)
         offset = torch.cat((start["placement_position"][:, :2], p.new_zeros(len(ids), 1)), -1)
         labels = self.command.label_starts[motion] + frames[:, 0]
         return dict(
             ref_position=quat_apply(placement, p[:, 0]) + offset,
             ref_rotation=quat_mul(placement, q[:, 0]),
-            ref_body_position=quat_apply(body_rotation, read("link_pos_w")[:, 0] - p[:, :1]),
+            ref_body_position=quat_apply(body_rotation, read_body("link_pos_w") - p[:, :1]),
             ref_body_rotation=quat_mul(body_rotation, body_q),
-            ref_body_velocity=quat_apply(body_rotation, read("link_lin_vel_w")[:, 0]),
-            ref_body_angular=quat_apply(body_rotation, read("link_ang_vel_w")[:, 0]),
+            ref_body_velocity=quat_apply(body_rotation, read_body("link_lin_vel_w")),
+            ref_body_angular=quat_apply(body_rotation, read_body("link_ang_vel_w")),
             ref_velocity=quat_apply(placement, v[:, 0]),
             ref_q=joint[:, 0],
             ref_qd=joint_velocity[:, 0],
@@ -231,14 +236,14 @@ class PGMTMDP:
         )
         errors = (target - position).norm(dim=-1)
         lower = tolerance_error(
-            errors[:, c.lower_ids],
+            errors[:, self.rewards.lower_ids],
             context["level"],
             context["family"],
             c.cfg.tolerance_position_m,
             c.cfg.tolerance_alpha if c.cfg.enable_tolerance else 0,
         )
         errors = errors.clone()
-        errors[:, c.lower_ids] = lower
+        errors[:, self.rewards.lower_ids] = lower
         root, reference = matrix_from_quat(state[:, self.state_layout["rotation"]]), matrix_from_quat(
             context["ref_rotation"]
         )

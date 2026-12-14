@@ -8,7 +8,7 @@ import torch
 from torch.nn import functional as F
 from typing import TypedDict
 
-from instinctlab.tasks.shadowing.pgmt.supermimic.distributed import distributed_objective
+from instinctlab.tasks.shadowing.pgmt.supermimic.distributed import DDP_CAPTURE_WARMUP, distributed_objective
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_learner_utils import (
     CapturedUpdate,
     compile_function,
@@ -19,6 +19,7 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.learners.wm_learner import (
 )
 from instinctlab.tasks.shadowing.pgmt.tensor_math import yaw_angle
 
+from .learner_utils import _capture_stream_and_pool
 from .pgmt_learner_utils import build_optimizers, hidden_matrices, optimize
 
 
@@ -32,11 +33,19 @@ class Prediction(TypedDict):
 
 
 class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
+    training_fields = ("state", "action", "previous_action", "next_state", "next_contact")
+
     def __init__(self, dynamics, context, cfg, optimizer_cfg, execution):
         self.context, self.optimizer_cfg, self.execution = context, optimizer_cfg, execution
+        self.contact_ids = torch.as_tensor(dynamics.contact_indices, device=context.device, dtype=torch.long)
         super().__init__(dynamics, dynamics.representation, cfg, device=str(context.device))
         self.optimizer = self.optimizers[0]
-        self.loss_forward = distributed_objective(dynamics, compile_function(self.loss, execution.compile != "none"))
+        capture_stream = None
+        if execution.distributed_wm_cuda_graph:
+            capture_stream, _ = _capture_stream_and_pool(next(dynamics.parameters()).device)
+        self.loss_forward = distributed_objective(
+            dynamics, compile_function(self.loss, execution.compile != "none"), capture_stream=capture_stream
+        )
         self.updates = 0
         self.frozen_validation = None
 
@@ -55,7 +64,13 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
         return compile_function(fn, self.execution.compile != "none")
 
     def _capture(self, fn, state):
+        if self.execution.distributed_wm_cuda_graph:
+            return CapturedUpdate(fn, self.graph_state, max(self.execution.capture_warmup, DDP_CAPTURE_WARMUP))
         return CapturedUpdate(fn, self.graph_state, self.execution.capture_warmup) if self.execution.cuda_graph else fn
+
+    def release_distributed_graph(self):
+        if self.execution.distributed_wm_cuda_graph:
+            self._captured_update.reset()
 
     def _prepare_batches(self, batches):
         return batches
@@ -76,7 +91,7 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
         return {"wm": isinstance(self._captured_update, CapturedUpdate) and self._captured_update.captured}
 
     def graph_state(self):
-        return graph_state([self.dynamics, self.dynamics.terrain], [self.optimizer]) + [self.context]
+        return graph_state([self.dynamics, self.dynamics.terrain], [self.optimizer]) + [self.context, self.contact_ids]
 
     def update(self, batches):
         result = super().update(batches)
@@ -110,7 +125,7 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
             error = rep.state_error(state, data["next_state"][:, step])
             loss = (error / scale).square().mean(-1)
             if logits is not None:
-                target = data["next_contact"][:, step, model.contact_indices]
+                target = data["next_contact"][:, step].index_select(-1, self.contact_ids)
                 loss = loss + model.cfg.contact_bce_weight * F.binary_cross_entropy_with_logits(
                     logits, target, reduction="none"
                 ).mean(-1)
@@ -141,7 +156,7 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
         metric = result["loss"].new_zeros(())
         if p is not None:
             with torch.no_grad():
-                target = data["next_contact"][:, : p.shape[1], self.dynamics.contact_indices]
+                target = data["next_contact"][:, : p.shape[1]].index_select(-1, self.contact_ids)
                 epsilon = self.dynamics.cfg.probability_epsilon
                 bce = F.binary_cross_entropy(p.clamp(epsilon, 1 - epsilon), target, reduction="none").mean(-1)
                 metric = (bce * mask).sum() / mask.sum().clamp_min(1)
@@ -171,12 +186,12 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
             model.error_norm.update(torch.cat(errors))
         replay.added = 0
 
-    def sample(self, replay, env_ids, generator, *, validation=False, horizon=None):
+    def sample(self, replay, env_ids, generator, *, validation=False, horizon=None, fields=None):
         selected = env_ids % self.cfg.holdout_stride == 0
         eligible = env_ids[selected if validation else ~selected]
         count = self.cfg.validation_batch if validation else self.cfg.batch_size
         ids = eligible[torch.randint(len(eligible), (count,), device=eligible.device, generator=generator)]
-        return replay.sequences(ids, horizon or self.cfg.horizon, generator, history=False)
+        return replay.sequences(ids, horizon or self.cfg.horizon, generator, history=False, fields=fields)
 
     @torch.no_grad()
     def validate(self, replay, env_ids, generator):
@@ -212,7 +227,7 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
                 )
                 if result["probabilities"] is not None:
                     predicted = result["probabilities"][:, length - 1] > self.dynamics.cfg.contact_threshold
-                    actual = data["next_contact"][:, length - 1, self.dynamics.contact_indices].bool()
+                    actual = data["next_contact"][:, length - 1].index_select(-1, self.contact_ids).bool()
                     denominator = mean(predicted.sum(-1) + actual.sum(-1))
                     metrics[prefix + "foot_contact_f1"] = float(
                         2 * mean((predicted & actual).sum(-1)) / denominator.clamp_min(torch.finfo(weight.dtype).eps)

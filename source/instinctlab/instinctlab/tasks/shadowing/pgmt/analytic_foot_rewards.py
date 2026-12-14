@@ -11,11 +11,14 @@ class AnalyticFootRewards:
 
     def __init__(self, rewards, cfg):
         self.rewards, self.cfg = rewards, cfg
-        self.feet = rewards.command.foot_ids
+        self.feet = rewards.foot_ids
         vertices = collision_vertices(rewards.command.reference.cfg.robot_model_path)
         names = rewards.command.reference.cfg.link_of_interests
         points = torch.stack(
-            [torch.as_tensor(vertices[names[i]], device=rewards.env.device, dtype=torch.float32) for i in self.feet]
+            [
+                torch.as_tensor(vertices[names[i]], device=rewards.env.device, dtype=torch.float32)
+                for i in rewards.command.foot_ids
+            ]
         )
         lo, hi = points.amin(1), points.amax(1)
         u, v = torch.meshgrid(

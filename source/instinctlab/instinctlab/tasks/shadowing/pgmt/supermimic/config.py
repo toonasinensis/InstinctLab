@@ -14,15 +14,27 @@ class OptimizerCfg:
     clip_grad_value: float = 0.0
 
 
+DISTRIBUTED_CUDA_GRAPH_FLAGS = (
+    "distributed_actor_cuda_graph",
+    "distributed_critic_cuda_graph",
+    "distributed_wm_cuda_graph",
+)
+
+
 @dataclass(frozen=True)
 class ExecutionCfg:
     compile: Literal["none", "selective", "chain"] = "selective"
     cuda_graph: bool = True
+    # Opt in for NCCL DDP. Set TORCH_NCCL_ASYNC_ERROR_HANDLING=0 before initializing the group.
+    distributed_actor_cuda_graph: bool = False
+    distributed_critic_cuda_graph: bool = False
+    distributed_wm_cuda_graph: bool = False
     capture_warmup: int = 3
     actor_recompute: bool = True
     wm_recompute: bool = True
     bf16: bool = False
     bf16_heads: bool = False
+    wm_bf16: bool = False  # Enable dynamics autocast independently of policy precision.
 
 
 @dataclass(frozen=True)
@@ -159,7 +171,12 @@ class SuperMimicCfg:
             raise ValueError("Lambda and minimum LR factor must be in [0, 1]")
         if self.world_model.holdout_stride < 2:
             raise ValueError("WM holdout must leave training environments")
-        if self.execution.cuda_graph and self.policy.value_gradient_weight:
+        captures_policy = (
+            self.execution.cuda_graph
+            or self.execution.distributed_actor_cuda_graph
+            or self.execution.distributed_critic_cuda_graph
+        )
+        if captures_policy and self.policy.value_gradient_weight:
             raise ValueError("Value-gradient updates currently require eager optimizer updates")
 
 
