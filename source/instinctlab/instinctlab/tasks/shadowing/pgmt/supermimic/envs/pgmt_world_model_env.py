@@ -12,6 +12,11 @@ from ..learners.pgmt_learner_utils import compile_function
 from .motion_tracking_env import MotionTrackingEnv
 
 
+def match_rollout(original, replay):
+    """Use the rollout value with the replay derivative, avoiding tiny-batch drift at contacts."""
+    return original.detach() + (replay - replay.detach())
+
+
 class PGMTWorldModelEnv(MotionTrackingEnv):
     def __init__(self, dynamics, mdp, context, replay, foot_rewards, analytic_foot, options):
         self.dynamics, self.mdp, self.xi, self.replay_buffer = dynamics, mdp, context, replay
@@ -60,6 +65,10 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         obs, valid = self.mdp.observations(state, history, support, context, noise)
         return self.mdp.value_features(state, obs, support, context, self.xi[ids]), obs, valid
 
+    def replay_path(self, step, rows):
+        """Views of the recorded trajectory. Gather only selected rows inside the compiled step."""
+        return rows, self.actions[step].detach(), self.states[step + 1].detach(), self.supports[step].detach()
+
     def transition(
         self,
         state,
@@ -72,23 +81,33 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         ids,
         proprio_noise,
         observation_noise,
+        replay=None,
     ):
+        if replay is not None:
+            rows, actions, states, supports = replay
+            action = match_rollout(actions[rows], action)
         successor, logits = self.dynamics.predict_transition(
             state,
             action,
             previous_action,
             observation[:, self.mdp.observation_layout["terrain"]],
             self.xi[ids],
-            recompute=self.execution.wm_recompute,
+            recompute=replay is None and self.execution.wm_recompute,
         )
+        if replay is not None:
+            successor = match_rollout(states[rows], successor)
         return self.finish_transition(
-            successor, logits, history, support, action, context, ids, proprio_noise, observation_noise
+            successor, logits, history, support, action, context, ids, proprio_noise, observation_noise,
+            replay_support=None if replay is None else supports[rows],
         )
 
     def finish_transition(
-        self, successor, logits, history, support, action, context, ids, proprio_noise, observation_noise
+        self, successor, logits, history, support, action, context, ids, proprio_noise, observation_noise,
+        replay_support=None,
     ):
         next_support, support_valid = self.rewards.support_from_state(successor, support, context, ids)
+        if replay_support is not None:
+            next_support = match_rollout(replay_support, next_support)
         history = torch.cat(
             (history[:, 1:], self.mdp.proprioception(successor, action, ids, proprio_noise)[:, None]), 1
         )

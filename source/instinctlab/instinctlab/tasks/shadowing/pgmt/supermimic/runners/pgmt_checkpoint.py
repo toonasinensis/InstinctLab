@@ -57,7 +57,9 @@ def contract(runner):
     # Existing actor evaluators unpack execution into the older policy config.
     # Record world-model precision separately from those actor-facing settings.
     wm_bf16 = options["execution"].pop("wm_bf16", False)
+    sparse = options["policy"]["window_clip_dynamic"] or options["policy"]["window_clip_split_survival"]
     settings = dict(
+        **({"window_clip_fast": True} if sparse else {}),
         **runner.checkpoint_extra_contract(),
         options=options,
         policy=runner.train_cfg["policy"],
@@ -147,6 +149,9 @@ def load(runner, path):
     saved_contract = payload["contract"]
     # Pre-clipping checkpoints used the default policy gradient without these fields.
     saved_policy = saved_contract["options"].get("policy", {})
+    # Earlier R6 checkpoints stored the sparse algorithm marker in the policy config.
+    if saved_policy.pop("window_clip_fast", False):
+        saved_contract["window_clip_fast"] = True
     for key, default in asdict(PolicyLearnerCfg()).items():
         if key.startswith("window_clip") or key == "terminal_value_gradient":
             saved_policy.setdefault(key, default)

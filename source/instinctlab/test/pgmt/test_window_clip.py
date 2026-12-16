@@ -13,6 +13,8 @@ from torch import nn
 
 from instinctlab.tasks.shadowing.pgmt.supermimic.config import PolicyLearnerCfg, SuperMimicCfg
 from instinctlab.tasks.shadowing.pgmt.supermimic.distributed import distributed_objective
+from instinctlab.tasks.shadowing.pgmt.supermimic.envs.pgmt_world_model_env import PGMTWorldModelEnv
+from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_survival import SurvivalReplay, survival_rows
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_policy_learner import (
     configure_retained_backward,
     WINDOW_CLIP_FAMILIES,
@@ -403,6 +405,231 @@ class WindowClipTests(unittest.TestCase):
             SuperMimicCfg(policy=PolicyLearnerCfg(terminal_value_gradient=1.5)).validate()
         SuperMimicCfg(policy=PolicyLearnerCfg(window_clip="suffix", terminal_value_gradient=0.0)).validate()
         self.assertEqual(PolicyLearnerCfg().window_clip, "none")
+
+
+class RiskEnv(PGMTWorldModelEnv):
+    """Exercise the actual replay path, including action history, noise and support."""
+
+    def __init__(self, n):
+        identity = nn.Identity()
+        self.representation = SimpleNamespace(extract_aux_state=identity, represent=identity, joint_state=identity)
+        self.execution = SimpleNamespace(wm_recompute=False)
+        self.xi = torch.zeros(n, 1)
+        self.dynamics = self.mdp = self.rewards = self
+        self.observation_layout = {"terrain": slice(0, 1)}
+        self.step_forward, self.features_forward = self.transition, self.features
+        self.bodies_forward = lambda state, ids: (state,)
+
+    def predict_transition(self, state, action, previous, terrain, xi, recompute):
+        return state + torch.cat((action - 0.2 * previous, terrain), 1).tanh(), None
+
+    def support_from_state(self, state, support, context, ids):
+        return support * 0.5 + state[:, 0], context["reference_valid"]
+
+    def proprioception(self, state, action, ids, noise):
+        return state + noise["x"]
+
+    def observations(self, state, history, support, context, noise):
+        return state + 0.1 * history.mean(1) + noise["x"] + support[:, None], context["reference_valid"]
+
+    def value_features(self, state, *args):
+        return state
+
+    def soft_survival(self, states, supports, contexts, bodies):
+        return (2.0 + 0.1 * supports - bodies[0][:, 1]).sigmoid()
+
+    def evaluate_trajectory(self):
+        features = torch.stack(self.states, 1)
+        states = features[:, 1:].flatten(0, 1)
+        rewards = -features[:, 1:].square().mean(-1)
+        survival = self.soft_survival(states, torch.stack(self.supports, 1).flatten(), {}, (states,))
+        return dict(
+            features=features,
+            rewards=rewards,
+            survival=survival.view_as(rewards),
+            valid=self.valid,
+            reward_means=rewards.detach().mean(),
+        )
+
+
+def risk_batch(n, seed=14):
+    rng = torch.Generator().manual_seed(seed)
+    data = TensorDict(
+        dict(
+            state=torch.randn(n, 1, D, generator=rng),
+            history=torch.zeros(n, 1, 2, D),
+            support=torch.zeros(n, 1),
+            previous_action=torch.zeros(n, 1, A),
+            env_id=torch.arange(n),
+            motion=torch.zeros(n, 1),
+            frame=torch.zeros(n, 1),
+            family=torch.full((n, 1), 2),
+            level=torch.full((n, 1), 8),
+        ),
+        batch_size=[],
+    )
+    contexts = TensorDict(
+        {key: torch.ones(H + 1, n) for key in ("ref_position", "ref_rotation", "ref_body_position", "family", "level")},
+        batch_size=[H + 1, n],
+    )
+    contexts["reference_valid"] = torch.ones(H + 1, n, dtype=torch.bool)
+
+    def noise(k):
+        return TensorDict({"x": torch.randn(k, n, D, generator=rng) * 0.03}, batch_size=[k, n])
+
+    return TensorDict(
+        dict(
+            data=data,
+            prev_action=data["previous_action"][:, 0],
+            sim_ctx=torch.zeros(n, 1),
+            contexts=contexts,
+            observation_noise=noise(H + 1),
+            proprio_noise=noise(H),
+        ),
+        batch_size=[],
+    )
+
+
+def risk_learner(n, dynamic, split):
+    learner = make_learner(
+        "suffix",
+        batch_size=n,
+        window_clip_threshold="context",
+        window_clip_phase_rate=0.0,
+        window_clip_dynamic=dynamic,
+        window_clip_split_survival=split,
+        terminal_value_gradient=0.5,
+    )
+    learner.wm_env = RiskEnv(n)
+    if dynamic:
+        learner.window_clip_p85 = torch.zeros(5)
+    if split:
+        learner.survival_replay = SurvivalReplay(learner.wm_env, torch.device("cpu"), False)
+        learner.actor_objective = learner._sparse_objective
+    return learner
+
+
+def dense_reference(learner, batch, limit):
+    """Differentiate two full batches independently. No replay, surrogate or reused graph."""
+
+    def component(survival_only):
+        wm = learner.wm_env
+        obs = wm.reset(batch)
+        energy = torch.zeros(len(obs))
+        for _ in range(H):
+            action = learner.policy(obs["actor"])
+            action.register_hook(learner._suffix_hook(limit, energy))
+            obs, *_ = wm.step(action)
+        trajectory = wm.evaluate_trajectory()
+        reward, survival = trajectory["rewards"], trajectory["survival"]
+        value = learner.value_forward(trajectory["features"][:, -1])
+        value = 0.5 * (value + value.detach())
+        p = 1 - survival.detach().prod(1)
+        selected = torch.zeros_like(p, dtype=torch.bool)
+        selected[torch.topk(p * (1 - p), len(p) // 32).indices] = True
+        if survival_only:
+            reward, value = reward.detach(), value.detach()
+        keep = selected if survival_only else ~selected
+        discount = (torch.where(keep[:, None], survival, survival.detach()) * learner.cfg.gamma).cumprod(1)
+        total = reward[:, 0] + (discount[:, :-1] * reward[:, 1:]).sum(1) + discount[:, -1] * value
+        parts = torch.autograd.grad(-total.mean(), learner.policy.network.parameters())
+        return torch.cat([g.flatten() for g in parts]), energy
+
+    primary, main_energy = component(False)
+    extra, extra_energy = component(True)
+    assert extra.norm() > 0
+    return primary + extra, (main_energy + extra_energy).sqrt()
+
+
+def sparse_worker(rank, directory):
+    torch.set_num_threads(1)
+    learner = risk_learner(64, True, True)
+    learner.window_clip_level_seen.fill_(1)
+    learner.window_clip_level.fill_(torch.tensor(0.0005).log())
+    learner.window_clip_p85.fill_(1.0)
+    batch = risk_batch(64, seed=42 + rank)
+    expected, norm = dense_reference(learner, batch, torch.tensor(0.002))
+    dist.init_process_group("gloo", init_method=f"file://{directory}/rendezvous", rank=rank, world_size=2)
+    try:
+        learner.actor_objective = distributed_objective(learner.policy.network, learner._sparse_objective)
+        learner._train_batch(batch)
+        dist.all_reduce(expected)
+        torch.testing.assert_close(grads(learner), expected / 2, rtol=1e-5, atol=1e-7)
+        norms = [torch.empty_like(norm) for _ in range(2)]
+        dist.all_gather(norms, norm)
+        torch.testing.assert_close(learner.window_clip_p85[3], torch.cat(norms).quantile(0.85))
+    finally:
+        dist.destroy_process_group()
+
+
+class SparseClippingTests(unittest.TestCase):
+    def test_split_ddp_matches_dense_reference_and_global_percentile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mp.spawn(sparse_worker, args=(directory,), nprocs=2)
+
+    def test_all_windows_without_clipping_match_joint_gradient(self):
+        from unittest.mock import patch
+        from instinctlab.tasks.shadowing.pgmt.supermimic.learners import pgmt_policy_learner
+
+        batch = risk_batch(64)
+        joint, split = risk_learner(64, False, False), risk_learner(64, False, True)
+        joint._train_batch(batch)
+        with patch.object(pgmt_policy_learner, "survival_rows", return_value=torch.arange(64)):
+            result = split._train_batch(batch)
+        self.assertEqual(result["WindowClip/split_fraction"], 1.0)
+        torch.testing.assert_close(grads(split), grads(joint), rtol=1e-5, atol=1e-6)
+
+    def test_selection_and_stair_bounds(self):
+        risk = torch.linspace(0, 1, 4096)
+        rows = survival_rows(risk)
+        self.assertEqual(rows.unique().numel(), 128)
+        self.assertEqual(int((rows < 2048).sum()), 64)
+        self.assertLess(float((risk[rows] - 0.5).abs().max()), 0.02)
+        p85 = PolicyLearner._stair_p85(torch.ones(191), torch.tensor([5] * 96 + [6] * 95))
+        torch.testing.assert_close(p85, torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0]))
+        levels = torch.tensor([4, 5, 6, 5])
+        new = PolicyLearner._raise_stair_threshold(torch.ones(4), torch.tensor([2, 2, 2, 1]), levels, 3 * p85)
+        torch.testing.assert_close(new, torch.tensor([1.0, 2.0, 1.0, 1.0]))
+
+    def test_unclipped_split_matches_joint_gradient_and_targets(self):
+        batch = risk_batch(128)
+        joint = risk_learner(128, False, False)
+        expected = joint._train_batch(batch)
+        for dynamic, split in ((True, False), (False, True), (True, True)):
+            learner = risk_learner(128, dynamic, split)
+            SuperMimicCfg(policy=learner.cfg).validate()
+            result = learner._train_batch(batch)
+            torch.testing.assert_close(grads(learner), grads(joint), rtol=1e-5, atol=1e-6)
+            torch.testing.assert_close(result["targets"], expected["targets"])
+            if split:
+                self.assertEqual(result["WindowClip/split_fraction"], 1 / 32)
+                self.assertEqual(result["WindowClip/replay_survival_max_error"], 0)
+            if dynamic:
+                self.assertGreater(learner.window_clip_p85[3], 0)
+                self.assertEqual(result["WindowClip/raised_fraction"], 0)
+                learner.window_clip_level.fill_(-12)
+                self.assertEqual(learner._train_batch(batch)["WindowClip/raised_fraction"], 1)
+
+    def test_dynamic_state_roundtrip(self):
+        learner = risk_learner(128, True, False)
+        learner.ema = nn.Linear(D, A)
+        learner._actor_update = learner._critic_update = None
+        learner.actor_optimizer = learner.actor_optimizer.optimizers[0]
+        learner.value_optimizer = torch.optim.Adam(learner.value.parameters())
+        learner.actor_updates = learner.critic_updates = 1
+        table = learner.window_clip_p85
+        table.copy_(torch.arange(5.0))
+        saved = learner.state_dict()
+        table.zero_()
+        learner.load_state_dict(saved)
+        self.assertIs(table, learner.window_clip_p85)
+        torch.testing.assert_close(table, torch.arange(5.0))
+
+    def test_invalid_options(self):
+        policy = risk_learner(128, False, True).cfg
+        for changes in (dict(batch_size=33), dict(window_clip="exact"), dict(window_clip_soft=True)):
+            with self.assertRaises(ValueError):
+                SuperMimicCfg(policy=replace(policy, **changes)).validate()
 
 
 def distributed_worker(rank, directory, mode, threshold_kind="family"):

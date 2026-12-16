@@ -96,6 +96,9 @@ class PolicyLearnerCfg:
     # previous update's norms in the same family (context mode: same family and level, after the phase residual),
     # so a sudden jump of all gradient norms cannot get most windows clipped while the EMA catches up.
     window_clip_max_fraction: float = 0.0
+    # Independently raise hard-stair thresholds and separate uncertain survival gradients.
+    window_clip_dynamic: bool = False
+    window_clip_split_survival: bool = False
     # Scale on the actor gradient that flows through the bootstrapped terminal value V(s_H) (1 = base behaviour,
     # 0 = V(s_H) still enters the objective value but gives no actor gradient). Critic targets are unchanged.
     terminal_value_gradient: float = 1.0
@@ -203,6 +206,13 @@ class SuperMimicCfg:
             raise ValueError("Value-gradient updates currently require eager optimizer updates")
         if self.policy.window_clip not in ("none", "suffix", "exact"):
             raise ValueError("policy.window_clip must be one of none, suffix, exact")
+        if self.policy.window_clip_split_survival and self.policy.batch_size % 32:
+            raise ValueError("Sparse survival replay requires a policy batch divisible by 32")
+        if self.policy.window_clip_dynamic or self.policy.window_clip_split_survival:
+            if self.policy.window_clip != "suffix" or self.policy.window_clip_threshold != "context":
+                raise ValueError("Dynamic and split clipping require suffix clipping with context thresholds")
+            if self.policy.window_clip_keep_failures or self.policy.window_clip_soft:
+                raise ValueError("Dynamic and split clipping use hard clipping without failure overrides")
         if self.policy.window_clip != "none" and self.policy.value_gradient_weight:
             raise ValueError("Window gradient clipping does not support value-gradient updates")
         if self.policy.window_clip_mult <= 0 or not 0 <= self.policy.window_clip_decay < 1:
