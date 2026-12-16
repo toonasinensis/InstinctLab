@@ -6,6 +6,8 @@ import platform
 import re
 import subprocess
 import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -246,6 +248,12 @@ def evaluate(env, rows, checkpoints, outputs, eval_seed, run_meta, log=print):
     system = system_info(device)
     results = []
     for path, out in zip(checkpoints, outputs):
+        out = Path(out)
+        if out.exists() and any(out.iterdir()):
+            raise FileExistsError(f"{out} is not empty: every execution writes a fresh directory")
+        # Identity of this physical execution (distinct from the checkpoint identity).
+        execution_id = uuid.uuid4().hex
+        started_at = datetime.now(timezone.utc).isoformat()
         saved = torch.load(path, map_location="cpu", weights_only=True)
         with open(path, "rb") as f:
             checkpoint_sha = hashlib.file_digest(f, "sha256").hexdigest()
@@ -293,12 +301,18 @@ def evaluate(env, rows, checkpoints, outputs, eval_seed, run_meta, log=print):
         valid = int(np.sum(np.isfinite(record["reward"]) & (record["steps"] >= 1) & (record["steps"] <= spec.HORIZON_STEPS)))
         if valid != len(rows):
             raise AssertionError(f"Only {valid}/{len(rows)} cases produced a valid record")
-        out = Path(out)
         out.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(out / "episodes.npz", **record)
+        np.savez_compressed(out / "episodes.npz", execution_id=np.array(execution_id), **record)
+        with open(out / "episodes.npz", "rb") as f:
+            episodes_sha = hashlib.file_digest(f, "sha256").hexdigest()
         meta = dict(
             version=spec.VERSION,
             spec_sha256=spec.spec_hash(),
+            execution_spec_sha256=spec.execution_spec_hash(),
+            execution_id=execution_id,
+            started_at=started_at,
+            finished_at=datetime.now(timezone.utc).isoformat(),
+            outputs={"episodes.npz": episodes_sha},
             **run_meta,
             run_rows_sha256=starts.table_hash(rows),
             order_sha256=starts.order_hash([r["case_id"] for r in rows]),

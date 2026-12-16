@@ -1,11 +1,15 @@
-"""Frozen definition of evaluation protocol v1. Change only by adding a new version."""
+"""Frozen definition of the SuperPGMT evaluation protocol. Change only by adding a new version."""
 
 import hashlib
 import json
 import math
 from dataclasses import asdict, dataclass, field
 
-VERSION = "superpgmt-eval-v1.1"
+VERSION = "superpgmt-eval-v1.2"
+# v1.2 (2026-12-17): main score = case-level mean of two independent unperturbed executions; execution
+# identity (execution_id, output hashes, link/copy guards); stability diagnostics; repeat tolerances
+# recalibrated for single, double and paired-difference comparisons; execution-only spec hash so that
+# analysis constants (gates, tolerances) do not invalidate executions. The start table is unchanged.
 # v1.1 (2026-12-17): S1 takes one random stratum per adjacent pair; HS-Cross; unperturbed main table;
 # keyed observation noise and unified reference-command timers in the evaluator; S3 partial coverage;
 # screening vs formal comparisons; run metadata re-verified on load.
@@ -111,8 +115,24 @@ STAIRS_STEP_WIDTH_M = 0.3
 HS_CROSS_MIN_STEPS = 1
 # Main table: unperturbed replicate. Replicate 1 (1 cm spawn offset) is reported separately.
 MAIN_REPLICATE = 0
-# Same-input repeat of the main replicate: tolerated |difference| per endpoint (sqrt weighting, full table).
-REPEAT_TOLERANCE = {"S1.NR": 0.15, "S2.NR": 0.2, "HS.NR": 0.3, "S1.SR": 0.3, "S2.SR": 0.45, "HS.SR": 0.6}
+# Main score: case-level mean of this many independent executions of the unperturbed replicate.
+MAIN_EXECUTIONS = 2
+# Start tables are versioned by content: v1.2 reuses the v1.1 table unchanged (LAFAN40 hash below).
+TABLE_COMPATIBLE = {"superpgmt-eval-v1.1": "f6692265e9ff3e6cf14648879323a0ba1da6434ef53b7609b5a24ee370ebb488"}
+# Repeat tolerances (|difference|, pp, sqrt weighting, full table) for three different questions:
+#   single: one execution vs another execution of the same checkpoint;
+#   double: a two-execution mean vs another two-execution mean of the same checkpoint;
+#   pair:   a candidate-baseline difference (two-execution means) vs the same difference re-executed.
+# Each is 3 x the largest predicted SD over the calibration checkpoints, rounded up to 0.05 pp
+# (calibration method and data: eval-v12-20261217/calibration). They are not algorithm margins.
+TOLERANCE_ENDPOINTS = ("S1.NR", "S2.NR", "HS.NR", "S1.SR", "S2.SR", "HS.SR")
+TOLERANCE_STATUS = "provisional"
+TOLERANCE = {
+    "single": {"S1.NR": 0.15, "S2.NR": 0.2, "HS.NR": 0.3, "S1.SR": 0.3, "S2.SR": 0.45, "HS.SR": 0.6},
+    "double": {"S1.NR": 0.1, "S2.NR": 0.15, "HS.NR": 0.2, "S1.SR": 0.2, "S2.SR": 0.3, "HS.SR": 0.45},
+    "pair": {"S1.NR": 0.15, "S2.NR": 0.2, "HS.NR": 0.3, "S1.SR": 0.3, "S2.SR": 0.45, "HS.SR": 0.6},
+}
+TOLERANCE_SIGMAS = 3.0
 # Formal comparisons: >= 3 matched training seeds, each with the last 3 checkpoints of the same budget.
 FORMAL_MIN_SEEDS = 3
 FORMAL_CHECKPOINTS = 3
@@ -167,14 +187,27 @@ def spec_dict():
         stairs_step_width_m=STAIRS_STEP_WIDTH_M,
         hs_cross_min_steps=HS_CROSS_MIN_STEPS,
         main_replicate=MAIN_REPLICATE,
-        repeat_tolerance=REPEAT_TOLERANCE,
+        main_executions=MAIN_EXECUTIONS,
         formal=dict(min_seeds=FORMAL_MIN_SEEDS, checkpoints=FORMAL_CHECKPOINTS, spacing=CHECKPOINT_SPACING),
+        tolerance=TOLERANCE,
+        tolerance_status=TOLERANCE_STATUS,
+        tolerance_sigmas=TOLERANCE_SIGMAS,
         decision=asdict(DECISION),
     )
 
 
+# Analysis-only constants: they decide how results are judged, not how episodes are executed.
+ANALYSIS_KEYS = ("formal", "tolerance", "tolerance_status", "tolerance_sigmas", "decision", "main_executions")
+
+
 def spec_hash():
     return hashlib.sha256(json.dumps(spec_dict(), sort_keys=True).encode()).hexdigest()
+
+
+def execution_spec_hash():
+    """Hash of everything that determines what an execution records (cells, starts, horizon, terms, ...)."""
+    core = {k: v for k, v in spec_dict().items() if k not in ANALYSIS_KEYS}
+    return hashlib.sha256(json.dumps(core, sort_keys=True).encode()).hexdigest()
 
 
 def category_of(clip_name):

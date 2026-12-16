@@ -106,6 +106,7 @@ def build(manifest_path, named_dir=None):
     meta = dict(
         version=spec.VERSION,
         spec_sha256=spec.spec_hash(),
+        execution_spec_sha256=spec.execution_spec_hash(),
         manifest_sha256=hashlib.sha256(Path(manifest_path).read_bytes()).hexdigest(),
         clip_output_sha256={f["name"]: f.get("output_sha256") for f in files},
         cases=len(rows),
@@ -179,7 +180,10 @@ def read(path):
                 r[k] = r[k] == "True"
             rows.append(r)
     meta = json.loads((path / "starts_meta.json").read_text())
-    if meta["version"] != spec.VERSION or meta["spec_sha256"] != spec.spec_hash():
+    if meta["version"] == spec.VERSION:
+        if meta.get("execution_spec_sha256") != spec.execution_spec_hash():
+            raise ValueError("Start table was generated under a different execution specification")
+    elif spec.TABLE_COMPATIBLE.get(meta["version"]) != meta["table_sha256"]:
         raise ValueError("Start table belongs to a different protocol version")
     if table_hash(rows) != meta["table_sha256"]:
         raise ValueError("Start table content does not match its recorded hash")
