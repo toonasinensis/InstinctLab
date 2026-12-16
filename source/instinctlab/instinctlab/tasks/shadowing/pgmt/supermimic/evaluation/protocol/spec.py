@@ -5,7 +5,10 @@ import json
 import math
 from dataclasses import asdict, dataclass, field
 
-VERSION = "superpgmt-eval-v1"
+VERSION = "superpgmt-eval-v1.1"
+# v1.1 (2026-12-17): S1 takes one random stratum per adjacent pair; HS-Cross; unperturbed main table;
+# keyed observation noise and unified reference-command timers in the evaluator; S3 partial coverage;
+# screening vs formal comparisons; run metadata re-verified on load.
 
 # Episode and scoring constants of the pinned task (50 Hz control, 10 s episode).
 HORIZON_STEPS = 500
@@ -88,16 +91,32 @@ HS_CELLS = {c: 1 / len(HS_LIST) for c in HS_LIST}
 S3_CELLS = {Cell("flat", 0): 0.5, Cell("stairs_up", 2): 0.25, Cell("stairs_down", 2): 0.25}
 SUITES = {"S1": S1_CELLS, "S2": S2_CELLS, "HS": HS_CELLS, "S3": S3_CELLS}
 
-# Starts per clip per cell. S2 cells reuse the first S1_STARTS starts and add the rest.
+# Starts per clip per cell. 16 time strata per clip; S1 takes one stratum of each adjacent pair
+# (0/1, 2/3, ...) chosen with S1_PAIR_SEED, the same 8 starts on every terrain; S2 cells use all 16.
 S1_STARTS = 8
 S2_STARTS = 16
 # Replicates: spawn XY offset magnitude in metres (direction fixed per case). 0 = nominal start.
 REPLICATE_OFFSETS_M = (0.0, 0.01)
 TABLE_SEED = 20261216
+S1_PAIR_SEED = 20261217
 # Reference root path must stay this far inside the tile edge over the horizon.
 TILE_SIZE_M = 20.4
 TILE_MARGIN_M = 1.0
-OFF_PLATFORM_HALF_WIDTH_M = 1.1
+# Pinned stairs geometry (pyramid and inverted pyramid): centre platform 1.3 m, treads 0.3 m.
+# Verified against the task configuration at run time.
+STAIRS_PLATFORM_WIDTH_M = 1.3
+STAIRS_STEP_WIDTH_M = 0.3
+# HS-Cross: HS cases whose precomputed reference root path leaves the centre platform (crosses at least
+# one riser line). Selection uses the reference only, never the policy outcome. Report-only.
+HS_CROSS_MIN_STEPS = 1
+# Main table: unperturbed replicate. Replicate 1 (1 cm spawn offset) is reported separately.
+MAIN_REPLICATE = 0
+# Same-input repeat of the main replicate: tolerated |difference| per endpoint (sqrt weighting, full table).
+REPEAT_TOLERANCE = {"S1.NR": 0.15, "S2.NR": 0.2, "HS.NR": 0.3, "S1.SR": 0.3, "S2.SR": 0.45, "HS.SR": 0.6}
+# Formal comparisons: >= 3 matched training seeds, each with the last 3 checkpoints of the same budget.
+FORMAL_MIN_SEEDS = 3
+FORMAL_CHECKPOINTS = 3
+CHECKPOINT_SPACING = 10000
 
 
 @dataclass(frozen=True)
@@ -143,7 +162,13 @@ def spec_dict():
         table_seed=TABLE_SEED,
         tile_size_m=TILE_SIZE_M,
         tile_margin_m=TILE_MARGIN_M,
-        off_platform_half_width_m=OFF_PLATFORM_HALF_WIDTH_M,
+        s1_pair_seed=S1_PAIR_SEED,
+        stairs_platform_width_m=STAIRS_PLATFORM_WIDTH_M,
+        stairs_step_width_m=STAIRS_STEP_WIDTH_M,
+        hs_cross_min_steps=HS_CROSS_MIN_STEPS,
+        main_replicate=MAIN_REPLICATE,
+        repeat_tolerance=REPEAT_TOLERANCE,
+        formal=dict(min_seeds=FORMAL_MIN_SEEDS, checkpoints=FORMAL_CHECKPOINTS, spacing=CHECKPOINT_SPACING),
         decision=asdict(DECISION),
     )
 
@@ -162,3 +187,12 @@ def category_of(clip_name):
 def min_frames_after_start():
     """Reference frames needed after the start frame so motion_end cannot fire within the horizon."""
     return HORIZON_STEPS + round(MOTION_END_MARGIN_S * CONTROL_HZ) + SAFETY_STEPS + 1
+
+
+def steps_crossed(extent_m):
+    """Riser lines of the pinned stairs passed by a root path of max-norm extent (from the platform centre)."""
+    # Riser lines sit at half + k * tread (k = 0, 1, ...); count those strictly inside the extent.
+    half = STAIRS_PLATFORM_WIDTH_M / 2
+    if extent_m <= half:
+        return 0
+    return int(math.ceil((extent_m - half) / STAIRS_STEP_WIDTH_M - 1e-9))

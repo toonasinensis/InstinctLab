@@ -12,7 +12,8 @@ from . import spec
 
 FIELDS = (
     "case_id", "clip", "category", "frame", "frames", "start_index", "terrain", "level", "geometry",
-    "yaw", "replicate", "spawn_x", "spawn_y", "in_s1", "in_s2", "crosses_platform", "yaw_retries",
+    "yaw", "replicate", "spawn_x", "spawn_y", "in_s1", "in_s2", "max_extent_m", "steps_crossed", "leaves_platform",
+    "yaw_retries",
 )
 
 
@@ -40,8 +41,9 @@ def path_fits(path, frame, yaw, limit):
     return extent <= limit, extent
 
 
-def clip_starts(name, frames, path, rng):
-    """Stratified starts in [0, frames - min_frames_after_start]; S1 uses the even strata."""
+def clip_starts(name, frames, path, rng, pair_rng):
+    """Stratified starts in [0, frames - min_frames_after_start]. S1 keeps one stratum of each adjacent pair,
+    drawn from pair_rng (independent of the frame and yaw draws)."""
     last = frames - spec.min_frames_after_start()
     if last + 1 < spec.S2_STARTS:
         raise ValueError(f"{name}: {frames} frames cannot hold {spec.S2_STARTS} distinct valid starts")
@@ -57,10 +59,11 @@ def clip_starts(name, frames, path, rng):
                 break
         else:
             raise ValueError(f"{name}: no yaw keeps frame {frame} inside the tile (extent {extent:.2f} m)")
-        # Reference root leaves the centre platform (same max-norm test as the off-platform metric).
-        crosses = extent > spec.OFF_PLATFORM_HALF_WIDTH_M
         angle = float(rng.uniform(-math.pi, math.pi))
-        rows.append(dict(start_index=j, frame=frame, yaw=yaw, yaw_retries=retry, crosses=crosses, angle=angle))
+        rows.append(dict(start_index=j, frame=frame, yaw=yaw, yaw_retries=retry, extent=extent, angle=angle))
+    picks = pair_rng.integers(0, 2, spec.S2_STARTS // 2)
+    for k, row in enumerate(rows):
+        row["in_s1"] = bool(k % 2 == picks[k // 2])
     return rows
 
 
@@ -75,14 +78,15 @@ def build(manifest_path, named_dir=None):
     if counts != spec.CLIP_COUNTS:
         raise ValueError(f"Clip counts {counts} differ from the frozen v1 counts {spec.CLIP_COUNTS}")
     rng = np.random.default_rng(spec.TABLE_SEED)
+    pair_rng = np.random.default_rng(spec.S1_PAIR_SEED)
     rows, case_id = [], 0
     for entry, clip in zip(files, clips):
         path = root_path(named_dir, entry["name"])
         if len(path) != entry["frames"]:
             raise ValueError(f"{clip}: manifest frames {entry['frames']} != data {len(path)}")
-        starts = clip_starts(clip, entry["frames"], path, rng)
+        starts = clip_starts(clip, entry["frames"], path, rng, pair_rng)
         for cell, count in cells_with_starts():
-            for start in starts[:: spec.S2_STARTS // count] if count < spec.S2_STARTS else starts:
+            for start in [s for s in starts if s["in_s1"]] if count < spec.S2_STARTS else starts:
                 for replicate, offset in enumerate(spec.REPLICATE_OFFSETS_M):
                     rows.append(
                         dict(
@@ -90,8 +94,10 @@ def build(manifest_path, named_dir=None):
                             frames=entry["frames"], start_index=start["start_index"], terrain=cell.terrain,
                             level=cell.level, geometry=spec.GEOMETRY[cell.terrain], yaw=start["yaw"],
                             replicate=replicate, spawn_x=offset * math.cos(start["angle"]),
-                            spawn_y=offset * math.sin(start["angle"]), in_s1=start["start_index"] % 2 == 0,
-                            in_s2=cell in spec.S2_CELLS, crosses_platform=start["crosses"],
+                            spawn_y=offset * math.sin(start["angle"]), in_s1=start["in_s1"],
+                            in_s2=cell in spec.S2_CELLS, max_extent_m=round(start["extent"], 6),
+                            steps_crossed=spec.steps_crossed(round(start["extent"], 6)),
+                            leaves_platform=spec.steps_crossed(round(start["extent"], 6)) >= spec.HS_CROSS_MIN_STEPS,
                             yaw_retries=start["yaw_retries"],
                         )
                     )
@@ -131,13 +137,21 @@ def validate(rows):
     for r in rows:
         if r["replicate"] == 0:
             per.setdefault((r["clip"], r["terrain"], r["level"]), []).append(r)
+    s1_frames = {}
     for (clip, terrain, level), group in per.items():
         cell = spec.Cell(terrain, level)
-        s1 = [r for r in group if r["in_s1"]]
+        s1 = sorted(r["start_index"] for r in group if r["in_s1"])
         if len(s1) != spec.S1_STARTS:
             raise ValueError(f"{clip} {cell.key}: {len(s1)} S1 starts")
-        if cell in spec.S2_CELLS and len(group) != spec.S2_STARTS:
-            raise ValueError(f"{clip} {cell.key}: {len(group)} S2 starts")
+        if sorted(k // 2 for k in s1) != list(range(spec.S2_STARTS // 2)):
+            raise ValueError(f"{clip} {cell.key}: S1 must take exactly one stratum of each adjacent pair")
+        if s1_frames.setdefault(clip, s1) != s1:
+            raise ValueError(f"{clip}: S1 starts differ between terrain cells")
+        if cell in spec.S2_CELLS and sorted(r["start_index"] for r in group) != list(range(spec.S2_STARTS)):
+            raise ValueError(f"{clip} {cell.key}: S2 cells need all {spec.S2_STARTS} strata")
+    for r in rows:
+        if r["leaves_platform"] != (spec.steps_crossed(r["max_extent_m"]) >= spec.HS_CROSS_MIN_STEPS):
+            raise ValueError(f"case {r['case_id']}: leaves_platform disagrees with its reference extent")
     return True
 
 
@@ -157,11 +171,11 @@ def read(path):
     rows = []
     with (path / "starts.csv").open() as f:
         for r in csv.DictReader(f):
-            for k in ("case_id", "frame", "frames", "start_index", "level", "replicate", "yaw_retries"):
+            for k in ("case_id", "frame", "frames", "start_index", "level", "replicate", "yaw_retries", "steps_crossed"):
                 r[k] = int(r[k])
-            for k in ("yaw", "spawn_x", "spawn_y"):
+            for k in ("yaw", "spawn_x", "spawn_y", "max_extent_m"):
                 r[k] = float(r[k])
-            for k in ("in_s1", "in_s2", "crosses_platform"):
+            for k in ("in_s1", "in_s2", "leaves_platform"):
                 r[k] = r[k] == "True"
             rows.append(r)
     meta = json.loads((path / "starts_meta.json").read_text())
@@ -173,11 +187,20 @@ def read(path):
     return rows, meta
 
 
-def subset(rows, clips):
-    """Smoke runs only: keep whole clips. A subset is never a protocol result."""
-    if not clips:
-        return rows
-    unknown = set(clips) - {r["clip"] for r in rows}
-    if unknown:
-        raise ValueError(f"Unknown clips {sorted(unknown)}")
-    return [r for r in rows if r["clip"] in set(clips)]
+def subset(rows, clips=None, replicate=None):
+    """Rows evaluated by one run: one replicate, optionally whole clips (screening only), table order kept."""
+    if clips:
+        unknown = set(clips) - {r["clip"] for r in rows}
+        if unknown:
+            raise ValueError(f"Unknown clips {sorted(unknown)}")
+        rows = [r for r in rows if r["clip"] in set(clips)]
+    if replicate is not None:
+        if replicate not in {r["replicate"] for r in rows}:
+            raise ValueError(f"Replicate {replicate} is not in the table")
+        rows = [r for r in rows if r["replicate"] == replicate]
+    return rows
+
+
+def order_hash(case_ids):
+    """Hash of the exact evaluation order (and so the batching for a given num_envs)."""
+    return hashlib.sha256(json.dumps([int(i) for i in case_ids]).encode()).hexdigest()

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from instinctlab.tasks.shadowing.pgmt.supermimic.evaluation.protocol import scoring, spec, starts
+from instinctlab.tasks.shadowing.pgmt.supermimic.evaluation.protocol import noise, report, scoring, spec, starts
 
 COUNTS = spec.CLIP_COUNTS
 PREFIX = {name: prefix for prefix, name in spec.CATEGORY_PREFIXES}
@@ -55,25 +55,63 @@ def test_last_valid_start_never_triggers_motion_end(frames):
 def test_table_structure_and_determinism(tmp_path):
     manifest = synthetic_dataset(tmp_path)
     rows, meta = starts.build(manifest)
+    assert meta["version"] == spec.VERSION == "superpgmt-eval-v1.1"
     per_clip = sum(spec.S2_STARTS if c in spec.S2_CELLS else spec.S1_STARTS for c in spec.S1_CELLS)
     assert per_clip == 176
     assert len(rows) == 40 * per_clip * len(spec.REPLICATE_OFFSETS_M) == meta["cases"]
     assert all(r["frames"] - r["frame"] >= 512 for r in rows)
     assert starts.build(manifest)[1]["table_sha256"] == meta["table_sha256"]
-    # S2 cells reuse the S1 starts (even strata) and add the odd strata.
-    clip = rows[0]["clip"]
-    hard = sorted({r["frame"] for r in rows if r["clip"] == clip and r["terrain"] == "stairs_up" and r["level"] == 8})
-    s1 = sorted({r["frame"] for r in rows if r["clip"] == clip and r["terrain"] == "stairs_up" and r["level"] == 8 and r["in_s1"]})
-    flat = sorted({r["frame"] for r in rows if r["clip"] == clip and r["terrain"] == "flat"})
-    assert len(hard) == 16 and s1 == flat and len(flat) == 8 and set(flat) <= set(hard)
+    patterns = set()
+    for clip in {r["clip"] for r in rows}:
+        mine = [r for r in rows if r["clip"] == clip and r["replicate"] == 0]
+        s1_by_cell = {}
+        for r in mine:
+            if r["in_s1"]:
+                s1_by_cell.setdefault((r["terrain"], r["level"]), set()).add(r["start_index"])
+        chosen = s1_by_cell[("flat", 0)]
+        # One stratum of each adjacent pair, identical on every terrain cell.
+        assert sorted(k // 2 for k in chosen) == list(range(8))
+        assert all(v == chosen for v in s1_by_cell.values()) and len(s1_by_cell) == len(spec.S1_CELLS)
+        hard = {r["start_index"] for r in mine if (r["terrain"], r["level"]) == ("stairs_up", 8)}
+        assert hard == set(range(16)) and chosen <= hard
+        patterns.add(tuple(sorted(chosen)))
+    assert len(patterns) > 1  # random per clip, not always the even strata
     # Replicates differ only by a 1 cm spawn offset.
-    pair = [r for r in rows if r["clip"] == clip and r["terrain"] == "flat" and r["start_index"] == 0]
+    first = next(r for r in rows if r["terrain"] == "flat")
+    pair = [r for r in rows if r["clip"] == first["clip"] and r["terrain"] == "flat" and r["start_index"] == first["start_index"]]
     assert [r["replicate"] for r in pair] == [0, 1]
     assert pair[0]["spawn_x"] == pair[0]["spawn_y"] == 0
     assert math.hypot(pair[1]["spawn_x"], pair[1]["spawn_y"]) == pytest.approx(0.01)
     starts.write(rows, meta, tmp_path / "table")
     back, _ = starts.read(tmp_path / "table")
     assert back == [{k: r[k] for k in starts.FIELDS} for r in rows]
+
+
+def test_s1_violations_are_refused(tmp_path):
+    rows, _ = starts.build(synthetic_dataset(tmp_path))
+    clip = rows[0]["clip"]
+    both = [dict(r) for r in rows]
+    for r in both:  # take both strata of pair 0 in every cell of one clip
+        if r["clip"] == clip and r["start_index"] in (0, 1):
+            r["in_s1"] = True
+    with pytest.raises(ValueError, match="S1"):
+        starts.validate(both)
+    drift = [dict(r) for r in rows]
+    flat = [r for r in drift if r["clip"] == clip and r["terrain"] == "flat" and r["replicate"] == 0]
+    s1 = {r["start_index"] for r in flat if r["in_s1"]}
+    k = min(s1)
+    swap = k ^ 1
+    for r in drift:  # move one S1 start on the stairs cell only
+        if r["clip"] == clip and (r["terrain"], r["level"]) == ("stairs_up", 8) and r["start_index"] in (k, swap):
+            r["in_s1"] = r["start_index"] == swap
+    with pytest.raises(ValueError, match="differ between terrain cells"):
+        starts.validate(drift)
+
+
+@pytest.mark.parametrize("extent, steps", [(0.5, 0), (0.65, 0), (0.66, 1), (0.95, 1), (0.951, 2), (2.0, 5)])
+def test_steps_crossed_hand_cases(extent, steps):
+    # Platform 1.3 m (riser line at 0.65 m), treads 0.3 m: lines at 0.65, 0.95, 1.25, ...
+    assert spec.steps_crossed(extent) == steps
 
 
 def test_table_rejects_bad_inputs(tmp_path):
@@ -225,37 +263,240 @@ def test_holm():
     assert scoring.holm({"a": 0.2, "b": 0.3}, 0.05) == set()
 
 
-# ---------- smoke subsets and replicate summary ----------
+# ---------- subsets, partial suites (HS-Cross, S3) ----------
 
 
-def test_subset_keeps_whole_clips(tmp_path):
+def test_subset_by_clip_and_replicate(tmp_path):
     rows, _ = starts.build(synthetic_dataset(tmp_path))
     clip = rows[0]["clip"]
     kept = starts.subset(rows, [clip])
     assert len(kept) == 176 * 2 and {r["clip"] for r in kept} == {clip}
-    assert starts.subset(rows, None) is rows
+    main = starts.subset(rows, None, 0)
+    assert len(main) == len(rows) // 2 and {r["replicate"] for r in main} == {0}
+    assert [r["case_id"] for r in main] == sorted(r["case_id"] for r in main)  # table order kept
+    assert starts.subset(rows) is rows
     with pytest.raises(ValueError, match="Unknown clips"):
         starts.subset(rows, ["no_such_clip"])
+    with pytest.raises(ValueError, match="Replicate"):
+        starts.subset(rows, None, 7)
 
 
-def test_summary_replicates_and_audit(tmp_path):
-    from instinctlab.tasks.shadowing.pgmt.supermimic.evaluation.protocol import report
+def hs_rows(cross_walk=True, cross_sprint=False):
+    rows = []
+    for clip, cat, cross in (("walkA", "Walk", cross_walk), ("sprintB", "Sprint", cross_sprint)):
+        for cell in spec.S1_CELLS:
+            rows.append(dict(clip=clip, category=cat, terrain=cell.terrain, level=cell.level, in_s1=True,
+                             leaves_platform=cross, steps_crossed=int(cross), geometry=spec.GEOMETRY[cell.terrain]))
+    return rows
 
-    rows, _ = starts.build(synthetic_dataset(tmp_path))
+
+def test_hs_cross_selects_by_reference_and_renormalises():
+    rows = hs_rows(cross_walk=True, cross_sprint=False)
+    layout = scoring.Layout(rows)
+    ids = layout.members("HS-Cross")
+    assert all(rows[i]["clip"] == "walkA" and spec.Cell(rows[i]["terrain"], rows[i]["level"]) in spec.HS_CELLS for i in ids)
+    assert len(ids) == 4
+    values = np.array([80.0 if r["clip"] == "walkA" else 0.0 for r in rows])
+    r = scoring.summarize(layout, values, "HS-Cross", "sqrt")
+    walk = math.sqrt(12) / (math.sqrt(12) + math.sqrt(2))
+    assert r["value"] == pytest.approx(80.0)  # sprint has no crossing start: dropped, not counted as 0
+    assert r["coverage"] == pytest.approx(walk)
+    assert len(r["missing"]) == 4 and all(m.startswith("sprintB|stairs") for m in r["missing"])
+    none = scoring.Layout(hs_rows(False, False))
+    assert scoring.summarize(none, values, "HS-Cross", "sqrt")["value"] is None
+
+
+def test_s3_missing_cells_are_not_zero_filled():
+    rows = two_clip_rows()
+    layout = scoring.Layout(rows)
     n = len(rows)
-    record = dict(steps=np.full(n, 500.0), reward=np.full(n, 100.0), failed=np.zeros(n, bool),
-                  flag_tile_exit=np.zeros(n, bool), flag_motion_end=np.zeros(n, bool))
-    for key in ("err_upper_cm", "err_lower_cm", "err_all_cm"):
-        record[key] = np.ones(n)
-    # One start fails in replicate 1 only; another fails in both replicates.
-    first = [i for i, r in enumerate(rows) if r["terrain"] == "flat" and r["start_index"] == 0][:4]
-    one, both_a, both_b = first[1], first[2], first[3]
-    for i in (one, both_a, both_b):
-        record["failed"][i], record["steps"][i], record["reward"][i] = True, 250.0, 50.0
-    s = report.summary(scoring.Layout(rows), record)
-    assert s["audit"] == dict(tile_exit_pct=0.0, motion_end_pct=0.0)
-    assert s["S1"]["nr"]["sqrt"] < 80.0 and s["S2"]["nr"]["sqrt"] == pytest.approx(80.0)
-    pairs = n // 2
-    assert s["replicates"]["success_agreement_pct"] == pytest.approx(100 * (pairs - 1) / pairs)
-    assert s["replicates"]["failure_overlap_pct"] == pytest.approx(50.0)
-    assert s["S3"]["err_all_cm_completed_pooled"] == pytest.approx(1.0)
+    cand = {"err_all_cm": np.array([3.0 if r["clip"] == "walkA" else 9.0 for r in rows])}
+    base = {"err_all_cm": np.full(n, 2.0)}
+    walk_only = np.array([100.0 if r["clip"] == "walkA" else 0.0 for r in rows])
+    r = scoring.both_success_tracking(layout, cand, base, walk_only, np.full(n, 100.0), "err_all_cm")
+    walk = math.sqrt(12) / (math.sqrt(12) + math.sqrt(2))
+    assert r["value"] == pytest.approx(1.0)  # zero-filling would give 0.71
+    assert r["coverage"] == pytest.approx(walk)
+    assert sorted(r["missing"]) == sorted(f"sprintB|{c.key}" for c in spec.S3_CELLS)
+    nobody = scoring.both_success_tracking(layout, cand, base, np.zeros(n), np.full(n, 100.0), "err_all_cm")
+    assert nobody["value"] is None and nobody["coverage"] == 0.0
+
+
+# ---------- keyed observation noise ----------
+
+
+def test_keyed_noise_is_a_pure_function_of_case_step_term():
+    case = torch.tensor([5, 9, 12, 5])
+    a = noise.keyed_uniform(case, 3, 1, (7,))
+    assert torch.equal(a[0], a[3])  # same case, same step, same term
+    perm = torch.tensor([2, 0, 1])
+    b = noise.keyed_uniform(case[:3][perm], 3, 1, (7,))
+    assert torch.equal(b, a[:3][perm])  # batch position does not matter
+    assert not torch.equal(noise.keyed_uniform(case, 4, 1, (7,)), a)
+    assert not torch.equal(noise.keyed_uniform(case, 3, 2, (7,)), a)
+    assert noise.keyed_uniform(case, 3, 1, (2, 3)).shape == (4, 2, 3)
+
+
+def test_keyed_noise_distribution():
+    u = noise.keyed_uniform(torch.arange(4000), 17, 0, (64,)).flatten().double()
+    assert u.min() >= 0 and u.max() < 1 and u.dtype == torch.float64
+    assert abs(u.mean().item() - 0.5) < 0.005 and abs(u.var().item() - 1 / 12) < 0.002
+    hist = torch.histc(u, bins=10, min=0, max=1) / len(u)
+    assert (hist - 0.1).abs().max() < 0.005
+    v = noise.keyed_uniform(torch.arange(4000), 18, 0, (64,)).flatten().double()
+    assert abs(torch.corrcoef(torch.stack([u, v]))[0, 1].item()) < 0.01
+
+
+def test_keyed_noise_keeps_bounds_and_operation():
+    pytest.importorskip("isaaclab.utils.noise")
+    from isaaclab.utils.noise import noise_cfg
+
+    ctx = noise.NoiseContext()
+    ctx.begin(torch.tensor([1, 2, 3]), steps=5)
+    f = noise.KeyedUniformNoise(ctx, term=0)
+    cfg = noise_cfg.UniformNoiseCfg(n_min=-0.5, n_max=0.5, operation="add")
+    data = torch.zeros(3, 4)
+    out = f(data, cfg)
+    assert out.abs().max() <= 0.5 and torch.equal(out, f(data, cfg))
+    expected = noise.keyed_uniform(ctx.case, 0, 0, (4,)) * 1.0 - 0.5
+    assert torch.allclose(out, expected)
+    before = ctx.record.clone()
+    f(data, cfg)  # a second computation in the same step is recorded once
+    assert torch.equal(ctx.record, before)
+    scale = noise_cfg.UniformNoiseCfg(n_min=torch.tensor([0.9, 1.0, 1.0, 1.1]), n_max=torch.tensor([1.1, 1.0, 1.0, 1.3]), operation="scale")
+    y = f(torch.full((3, 4), 2.0), scale)
+    assert torch.all(y[:, 1:3] == 2.0) and torch.all((y[:, 0] >= 1.8) & (y[:, 0] <= 2.2))
+    ctx.mode = "global"
+    torch.manual_seed(0)
+    g1 = f(data, cfg)
+    torch.manual_seed(0)
+    assert torch.equal(g1, f(data, cfg)) and not torch.equal(g1, out)
+
+
+# ---------- run metadata, comparability, screening vs formal ----------
+
+
+def fake_run(tmp_path, name, rows, table_meta, outcome=1.0, **over):
+    d = tmp_path / name
+    d.mkdir(parents=True)
+    n = len(rows)
+    raw = dict(case_id=np.array([r["case_id"] for r in rows]), steps=np.full(n, 500.0),
+               reward=np.full(n, 100.0 * outcome), failed=np.zeros(n, bool), flag_tile_exit=np.zeros(n, bool),
+               flag_motion_end=np.zeros(n, bool), **{e: np.ones(n) for e in report.ERRORS})
+    np.savez(d / "episodes.npz", **raw)
+    meta = dict(version=spec.VERSION, spec_sha256=spec.spec_hash(), table_sha256=table_meta["table_sha256"],
+                run_rows_sha256=starts.table_hash(rows), order_sha256=starts.order_hash([r["case_id"] for r in rows]),
+                batch_layout_sha256="b", clips=None, replicate=0, cases=n, valid_cases=n,
+                checkpoint_sha256=name, iteration=50000, training_seed=42, run_dir="/runs/a", eval_seed=42,
+                num_envs=1536, config_fingerprint="c", reward_config_sha256="r", reward_normalizer=125.0,
+                initial_time_out="disabled", initial_state_sha256="i", noise_mode=noise.MODE,
+                system=dict(gpu="RTX 4090", gpu_uuid="u", driver="550", torch="2", cuda="12", warp="1", newton="1"))
+    meta.update(over)
+    (d / "protocol.json").write_text(json.dumps(meta))
+    return d
+
+
+@pytest.fixture()
+def table(tmp_path):
+    rows, meta = starts.build(synthetic_dataset(tmp_path / "data"))
+    return rows, meta, starts.subset(rows, None, 0)
+
+
+def test_load_run_reverifies_hashes(tmp_path, table):
+    rows, meta, main = table
+    m, raw, got = report.load_run(fake_run(tmp_path, "ok", main, meta), rows, meta)
+    assert got == main
+    with pytest.raises(ValueError, match="rows/order"):
+        report.load_run(fake_run(tmp_path, "rows", main, meta, run_rows_sha256="0" * 64), rows, meta)
+    with pytest.raises(ValueError, match="rows/order"):  # claims replicate 1 but holds replicate 0 records
+        report.load_run(fake_run(tmp_path, "rep", main, meta, replicate=1), rows, meta)
+    with pytest.raises(ValueError, match="another start table"):
+        report.load_run(fake_run(tmp_path, "tab", main, meta, table_sha256="f" * 64), rows, meta)
+    with pytest.raises(ValueError, match="normaliser"):
+        report.load_run(fake_run(tmp_path, "norm", main, meta, reward_normalizer=100.0), rows, meta)
+    with pytest.raises(ValueError, match="valid"):
+        report.load_run(fake_run(tmp_path, "valid", main, meta, valid_cases=len(main) - 1), rows, meta)
+    old = fake_run(tmp_path, "old", main, meta, version="superpgmt-eval-v1")
+    with pytest.raises(report.HistoricalResult):
+        report.load_run(old, rows, meta)
+    assert report.load_run(old, rows, meta, strict=False)[0]["historical"]
+
+
+def test_comparable_requires_same_machine_and_distinct_checkpoints(tmp_path, table):
+    rows, meta, main = table
+    a = report.load_run(fake_run(tmp_path, "a", main, meta), rows, meta)[0]
+    b = report.load_run(fake_run(tmp_path, "b", main, meta), rows, meta)[0]
+    report.check_comparable([a, b])
+    c = dict(b, system=dict(b["system"], driver="535"))
+    with pytest.raises(ValueError, match="driver"):
+        report.check_comparable([a, c])
+    with pytest.raises(ValueError, match="more than once"):
+        report.check_comparable([a, dict(a)])
+    with pytest.raises(ValueError, match="initial_state"):
+        report.check_comparable([a, dict(b, initial_state_sha256="x")])
+
+
+def groups(seeds=(1, 2, 3), iters=(80000, 90000, 100000), arm="b"):
+    return [[dict(training_seed=s, run_dir=f"/{arm}{s}", iteration=i, clips=None, replicate=0) for i in iters] for s in seeds]
+
+
+def test_formal_checks():
+    report.formal_checks(groups(arm="b"), groups(arm="c"), 100000)
+    bad = [
+        (groups((1,)), groups((1,), arm="c"), "training seeds"),
+        (groups(iters=(70000, 90000, 100000)), groups(arm="c"), "last 3"),
+        (groups((1, 1, 2)), groups((1, 1, 2), arm="c"), "repeat"),
+        (groups((1, 2, 3)), groups((1, 2, 4), arm="c"), "paired"),
+    ]
+    for b, c, msg in bad:
+        with pytest.raises(ValueError, match=msg):
+            report.formal_checks(b, c, 100000)
+    mixed = groups()
+    mixed[0][1] = dict(mixed[0][1], training_seed=9)
+    with pytest.raises(ValueError, match="mixes"):
+        report.formal_checks(mixed, groups(arm="c"), 100000)
+    sub = groups()
+    sub[1][0] = dict(sub[1][0], clips=["walk1"])
+    with pytest.raises(ValueError, match="full table"):
+        report.formal_checks(sub, groups(arm="c"), 100000)
+
+
+def test_screening_cannot_adopt_and_formal_cannot_drop_gates(tmp_path, table):
+    rows, meta, main = table
+    layout = scoring.Layout(main)
+    b = report.load_run(fake_run(tmp_path, "b", main, meta, outcome=0.9), rows, meta)
+    c = report.load_run(fake_run(tmp_path, "c", main, meta, outcome=1.0), rows, meta)
+    verdict, _ = report.compare(layout, [[b[1]]], [[c[1]]], [[b[0]]], [[c[0]]], mode="screening")
+    assert verdict["verdict"] == "screening" and verdict["screening_signal"] in ("adopt", "insufficient", "worse")
+    with pytest.raises(ValueError, match="gates"):
+        report.compare(layout, [[b[1]]], [[c[1]]], [[b[0]]], [[c[0]]], mode="formal", budget=50000, gates=[])
+    with pytest.raises(ValueError, match="Not a formal"):
+        report.compare(layout, [[b[1]]], [[c[1]]], [[b[0]]], [[c[0]]], mode="formal", budget=50000)
+
+
+def test_s3_not_evaluable_triggers_review(tmp_path, table):
+    rows, meta, main = table
+    layout = scoring.Layout(main)
+    b = report.load_run(fake_run(tmp_path, "b", main, meta), rows, meta)
+    c = report.load_run(fake_run(tmp_path, "c", main, meta), rows, meta)
+    failing = dict(c[1], failed=np.ones(len(main), bool))  # candidate completes nothing
+    verdict, _ = report.compare(layout, [[b[1]]], [[failing]], [[b[0]]], [[c[0]]])
+    assert not verdict["tracking_diff_cm"]["err_all_cm"]["evaluable"]
+    assert any("not evaluable" in r for r in verdict["review"])
+
+
+def test_repeatability_hand_example(tmp_path, table):
+    rows, meta, main = table
+    layout = scoring.Layout(main)
+    n = len(main)
+    first = report.load_run(fake_run(tmp_path, "a", main, meta), rows, meta)[1]
+    second = dict(first, failed=first["failed"].copy(), reward=first["reward"].copy())
+    second["failed"][[0, 1]] = True
+    third = dict(first, failed=first["failed"].copy())
+    third["failed"][[1, 2]] = True
+    r = report.repeatability(layout, third, second)
+    assert r["success_flips"] == 2 and r["success_to_fail"] == 1 and r["fail_to_success"] == 1
+    assert r["failure_overlap_pct"] == pytest.approx(100 / 3)
+    same = report.repeatability(layout, first, first)
+    assert same["success_flips"] == 0 and all(same["within_tolerance"].values())
+    assert n > 0

@@ -7,6 +7,14 @@ import numpy as np
 from . import spec
 
 SCHEMES = ("sqrt", "macro", "clip", "micro")
+# Suites with full coverage by construction (a missing (clip, cell) is an error) and partial-coverage suites
+# (HS-Cross selects starts by reference path; S3 needs successful episodes) that renormalise and report coverage.
+FULL_SUITES = ("S1", "S2", "HS")
+PARTIAL_SUITES = ("HS-Cross", "S3")
+
+
+def suite_cells(suite):
+    return spec.HS_CELLS if suite == "HS-Cross" else spec.SUITES[suite]
 
 
 def outcomes(raw):
@@ -43,7 +51,7 @@ class Layout:
         self.clip_index = {c: i for i, c in enumerate(self.clips)}
 
     def members(self, suite):
-        cells = spec.SUITES[suite]
+        cells = suite_cells(suite)
         keys = {c.key: c for c in cells}
         out = []
         for i, r in enumerate(self.rows):
@@ -53,12 +61,15 @@ class Layout:
             # S1 and S3 use only the S1 starts; S2 and HS use all starts of their cells.
             if suite in ("S1", "S3") and not r["in_s1"]:
                 continue
+            # HS-Cross: reference path leaves the stairs platform (precomputed, outcome-independent).
+            if suite == "HS-Cross" and not r["leaves_platform"]:
+                continue
             out.append(i)
         return np.asarray(out, dtype=int)
 
     def cell_means(self, values, suite, mask=None):
         """Mean of values over starts and replicates for each (clip, cell): returns M[clip, cell], N[clip, cell]."""
-        cells = list(spec.SUITES[suite])
+        cells = list(suite_cells(suite))
         cindex = {c.key: j for j, c in enumerate(cells)}
         ids = self.members(suite)
         if mask is not None:
@@ -103,7 +114,7 @@ def aggregate(layout, means, counts, suite, scheme="sqrt", clip_multiplicity=Non
     """
     if np.isnan(means).any():
         raise ValueError("Some (clip, cell) has no episodes; refuse to renormalise silently")
-    u = np.array(list(spec.SUITES[suite].values()))
+    u = np.array(list(suite_cells(suite).values()))
     score = 0.0
     for j in range(means.shape[1]):
         if scheme == "micro":
@@ -115,6 +126,33 @@ def aggregate(layout, means, counts, suite, scheme="sqrt", clip_multiplicity=Non
                 w = _reweight(layout, w, clip_multiplicity)
         score += u[j] * float(w @ means[:, j])
     return score
+
+
+def aggregate_partial(layout, means, counts, suite, scheme="sqrt", clip_multiplicity=None):
+    """Like aggregate, but (clip, cell) without episodes are dropped and the remaining weights renormalised.
+
+    Returns dict(value, coverage, missing): coverage is the share of the nominal weight that had data;
+    value is None (not evaluable) when nothing had data. Never fills missing entries with zero.
+    """
+    u = np.array(list(suite_cells(suite).values()))
+    if scheme == "micro":
+        weights = counts * (1 if clip_multiplicity is None else clip_multiplicity[:, None])
+        nominal = float(weights.sum())
+    else:
+        w = clip_weights(layout, scheme)
+        if clip_multiplicity is not None:
+            w = _reweight(layout, w, clip_multiplicity)
+        weights = w[:, None] * u[None, :]
+        nominal = float(weights.sum())
+    available = ~np.isnan(means)
+    covered = float(weights[available].sum())
+    missing = [
+        f"{layout.clips[a]}|{list(suite_cells(suite))[b].key}" for a, b in zip(*np.nonzero(~available))
+    ]
+    if covered <= 0:
+        return dict(value=None, coverage=0.0, missing=missing)
+    value = float((weights * np.where(available, means, 0.0)).sum() / covered)
+    return dict(value=value, coverage=covered / nominal if nominal > 0 else 0.0, missing=missing)
 
 
 def _reweight(layout, w, multiplicity):
@@ -132,7 +170,7 @@ def _reweight(layout, w, multiplicity):
 
 def category_scores(layout, means, suite):
     """Per category: clip-equal mean over clips, cell-weighted."""
-    u = np.array(list(spec.SUITES[suite].values()))
+    u = np.array(list(suite_cells(suite).values()))
     result = {}
     for cat in spec.CATEGORIES:
         idx = [i for i, c in enumerate(layout.clips) if layout.category[c] == cat]
@@ -154,8 +192,10 @@ def bootstrap_multiplicities(layout, draws, seed):
     return out
 
 
-def summarize(layout, values, suite, scheme="sqrt"):
-    means, counts = layout.cell_means(values, suite)
+def summarize(layout, values, suite, scheme="sqrt", mask=None):
+    means, counts = layout.cell_means(values, suite, mask)
+    if suite in PARTIAL_SUITES:
+        return aggregate_partial(layout, means, counts, suite, scheme)
     return aggregate(layout, means, counts, suite, scheme)
 
 
@@ -168,8 +208,17 @@ def paired(layout, cand, base, suite, scheme="sqrt", draws=2000, seed=0, mask=No
     diffs = [layout.cell_means(np.asarray(c) - np.asarray(b), suite, mask) for c, b in zip(cand, base)]
     means = np.mean([d[0] for d in diffs], 0)
     counts = diffs[0][1]
-    est = aggregate(layout, means, counts, suite, scheme)
-    per_seed = [aggregate(layout, d[0], d[1], suite, scheme) for d in diffs]
+    partial = suite in PARTIAL_SUITES
+
+    def agg(m, c, mult=None):
+        if partial:
+            return aggregate_partial(layout, m, c, suite, scheme, mult)["value"]
+        return aggregate(layout, m, c, suite, scheme, clip_multiplicity=mult)
+
+    est = agg(means, counts)
+    if est is None:
+        return dict(estimate=None, lo=None, hi=None, p_improve=None, per_seed=[], evaluable=False)
+    per_seed = [agg(d[0], d[1]) for d in diffs]
     mult = bootstrap_multiplicities(layout, draws, seed)
     rng = np.random.default_rng(seed + 1)
     boot = np.empty(draws)
@@ -179,10 +228,15 @@ def paired(layout, cand, base, suite, scheme="sqrt", draws=2000, seed=0, mask=No
             m = np.mean([diffs[k][0] for k in pick], 0)
         else:
             m = means
-        boot[b] = aggregate(layout, m, counts, suite, scheme, clip_multiplicity=mult[b])
+        v = agg(m, counts, mult[b])
+        boot[b] = np.nan if v is None else v
+    boot = boot[~np.isnan(boot)]
     lo, hi = np.percentile(boot, [2.5, 97.5])
-    p = (1 + np.sum(boot <= 0)) / (draws + 1)
-    return dict(estimate=est, lo=float(lo), hi=float(hi), p_improve=float(p), per_seed=per_seed)
+    p = (1 + np.sum(boot <= 0)) / (len(boot) + 1)
+    out = dict(estimate=est, lo=float(lo), hi=float(hi), p_improve=float(p), per_seed=per_seed, evaluable=True)
+    if partial:
+        out["coverage"] = aggregate_partial(layout, means, counts, suite, scheme)["coverage"]
+    return out
 
 
 def holm(pvalues, alpha):
@@ -225,13 +279,12 @@ def decide(endpoints, decision=spec.DECISION, gates=None):
 
 
 def both_success_tracking(layout, cand_rows, base_rows, cand_succ, base_succ, key, suite="S3", scheme="sqrt"):
-    """Paired tracking error difference (candidate - baseline, cm) on episodes both arms completed."""
+    """Paired tracking error difference (candidate - baseline, cm) on episodes both arms completed.
+
+    (clip, cell) without a common success are dropped (never zero-filled); returns aggregate_partial's dict
+    with value None when nothing is evaluable.
+    """
     both = (np.asarray(cand_succ) > 0) & (np.asarray(base_succ) > 0)
-    diff = np.asarray(cand_rows[key]) - np.asarray(base_rows[key])
+    diff = np.asarray(cand_rows[key], float) - np.asarray(base_rows[key], float)
     means, counts = layout.cell_means(np.where(both, diff, 0.0), suite, both)
-    if np.isnan(means).any():
-        # A (clip, cell) with no common success contributes nothing; renormalise only here, and report it.
-        missing = int(np.isnan(means).sum())
-        means = np.nan_to_num(means)
-        return aggregate(layout, means, counts, suite, scheme), missing
-    return aggregate(layout, means, counts, suite, scheme), 0
+    return aggregate_partial(layout, means, counts, suite, scheme)
