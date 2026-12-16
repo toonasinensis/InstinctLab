@@ -69,6 +69,8 @@ class TerrainMotion(CommandTerm):
         self.rotation = torch.zeros(self.num_envs, 4, device=self.device)
         self.rotation[:, 3] = 1
         self.started = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        # Evaluation-only fixed starts: dict of per-env tensors motion, frame, yaw, spawn_xy. None in training.
+        self.forced_starts = None
         self.motion_ids = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         # 类别ID保持稳定，动作轴按实际选中的manifest子集建立。
         self.num_motions = len(self.motion._all_motion_files)
@@ -350,21 +352,31 @@ class TerrainMotion(CommandTerm):
         else:
             family = level = torch.zeros_like(ids)
         # 当前地形下失败较多的动作获得更高采样权重，同时保留 20% 均匀采样。
-        weights = 1 + self.stratum_failure[family, level]
-        uniform = self.cfg.motion_uniform_fraction
-        weights = (1 - uniform) * weights / weights.sum(-1, keepdim=True) + uniform / self.num_motions
-        selected = torch.multinomial(weights, 1).squeeze(-1)
+        forced = self.forced_starts
+        if forced is None:
+            weights = 1 + self.stratum_failure[family, level]
+            uniform = self.cfg.motion_uniform_fraction
+            weights = (1 - uniform) * weights / weights.sum(-1, keepdim=True) + uniform / self.num_motions
+            selected = torch.multinomial(weights, 1).squeeze(-1)
+        else:
+            selected = forced["motion"][ids]
         self.motion._assigned_env_motion_selection[ids] = selected
         # 均匀采样源动作起始帧，预留完整的 11 帧未来窗口；50 Hz 帧索引换算为秒。
-        available = self.label_lengths[selected] - 11
-        self.motion._motion_buffer_start_time_s[ids] = (
-            torch.rand(len(ids), device=self.device) * available
-        ).long() / 50
+        if forced is None:
+            available = self.label_lengths[selected] - 11
+            self.motion._motion_buffer_start_time_s[ids] = (
+                torch.rand(len(ids), device=self.device) * available
+            ).long() / 50
+        else:
+            self.motion._motion_buffer_start_time_s[ids] = forced["frame"][ids] / 50
         self.motion_ids[ids] = selected
         self.reference._reset_data(ids)
         raw = self.reference.get_init_reference_state(ids)
         # 仅随机 yaw；设置 XY 偏移，使选中起始帧的根部落在地形块原点。
-        yaw = torch.empty(len(ids), device=self.device).uniform_(-torch.pi, torch.pi)
+        if forced is None:
+            yaw = torch.empty(len(ids), device=self.device).uniform_(-torch.pi, torch.pi)
+        else:
+            yaw = forced["yaw"][ids]
         self.rotation[ids] = quat_from_euler_xyz(yaw * 0, yaw * 0, yaw)
         local = raw.base_pos_w - self.env.scene.env_origins[ids]
         self.offset[ids] = self.env.scene.env_origins[ids]
@@ -375,12 +387,15 @@ class TerrainMotion(CommandTerm):
         spawn_lift = (0.075 - bottom).clamp_min(0)
         if self.cfg.randomize_platform_spawn:
             relative_xy = self.body_pos_w[ids, :, :2] - self.env.scene.env_origins[ids, None, :2]
-            delta = sample_platform_offsets(
-                relative_xy[:, :0] if self.cfg.spawn_root_only else relative_xy,
-                self.spawn_half_extents[t.terrain_types[ids]],
-                self.cfg.spawn_platform_margin,
-            )
-            if self.cfg.off_platform_spawn_probability:
+            if forced is not None:
+                delta = forced["spawn_xy"][ids].clone()
+            else:
+                delta = sample_platform_offsets(
+                    relative_xy[:, :0] if self.cfg.spawn_root_only else relative_xy,
+                    self.spawn_half_extents[t.terrain_types[ids]],
+                    self.cfg.spawn_platform_margin,
+                )
+            if self.cfg.off_platform_spawn_probability and forced is None:
                 outside = torch.rand(len(ids), device=self.device) < self.cfg.off_platform_spawn_probability
                 extents = self.spawn_half_extents[t.terrain_types[ids[outside]]].clamp_min(
                     self.cfg.off_platform_half_width

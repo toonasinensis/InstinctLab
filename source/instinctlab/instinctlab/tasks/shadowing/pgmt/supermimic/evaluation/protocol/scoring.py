@@ -1,0 +1,237 @@
+"""Episode outcomes, weighted aggregates and paired comparison. Pure numpy; no simulator."""
+
+import math
+
+import numpy as np
+
+from . import spec
+
+SCHEMES = ("sqrt", "macro", "clip", "micro")
+
+
+def outcomes(raw):
+    """Derive per-case outcomes from raw first-episode records.
+
+    raw: dict of equal-length arrays: steps, reward, failed, and flag_<term> for every failure and
+    truncation term. Success requires the full horizon with no failure, tile exit or motion end.
+    A failure on the last step counts as failure (failure flags are read before time-outs).
+    """
+    steps = np.asarray(raw["steps"])
+    failed = np.asarray(raw["failed"], bool)
+    tile = np.asarray(raw["flag_tile_exit"], bool)
+    motion_end = np.asarray(raw["flag_motion_end"], bool)
+    full = steps >= spec.HORIZON_STEPS
+    success = full & ~failed & ~tile & ~motion_end
+    reward = np.asarray(raw["reward"], float)
+    return dict(
+        success=100.0 * success,
+        nr=100.0 * reward / spec.REWARD_NORMALIZER,
+        ar=100.0 * reward / (np.maximum(steps, 1) / spec.HORIZON_STEPS * spec.REWARD_NORMALIZER),
+        failed=100.0 * failed,
+        tile_exit=100.0 * tile,
+        motion_end=100.0 * (motion_end & ~failed),
+    )
+
+
+class Layout:
+    """Index cases by (clip, cell) for a suite; replicate and start are averaged inside a cell."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.clips = sorted({r["clip"] for r in rows})
+        self.category = {r["clip"]: r["category"] for r in rows}
+        self.clip_index = {c: i for i, c in enumerate(self.clips)}
+
+    def members(self, suite):
+        cells = spec.SUITES[suite]
+        keys = {c.key: c for c in cells}
+        out = []
+        for i, r in enumerate(self.rows):
+            key = spec.Cell(r["terrain"], r["level"]).key
+            if key not in keys:
+                continue
+            # S1 and S3 use only the S1 starts; S2 and HS use all starts of their cells.
+            if suite in ("S1", "S3") and not r["in_s1"]:
+                continue
+            out.append(i)
+        return np.asarray(out, dtype=int)
+
+    def cell_means(self, values, suite, mask=None):
+        """Mean of values over starts and replicates for each (clip, cell): returns M[clip, cell], N[clip, cell]."""
+        cells = list(spec.SUITES[suite])
+        cindex = {c.key: j for j, c in enumerate(cells)}
+        ids = self.members(suite)
+        if mask is not None:
+            ids = ids[np.asarray(mask, bool)[ids]]
+        total = np.zeros((len(self.clips), len(cells)))
+        count = np.zeros_like(total)
+        for i in ids:
+            r = self.rows[i]
+            a, b = self.clip_index[r["clip"]], cindex[spec.Cell(r["terrain"], r["level"]).key]
+            total[a, b] += values[i]
+            count[a, b] += 1
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return total / count, count
+
+
+def clip_weights(layout, scheme, counts=None):
+    """Weight of each clip inside a cell; sums to 1 over clips. counts[clip] = episodes (micro only)."""
+    w = np.zeros(len(layout.clips))
+    per_cat = {}
+    for c in layout.clips:
+        per_cat.setdefault(layout.category[c], []).append(c)
+    for i, c in enumerate(layout.clips):
+        cat = layout.category[c]
+        n = len(per_cat[cat])
+        if scheme == "sqrt":
+            w[i] = spec.CATEGORY_WEIGHTS[cat] / n
+        elif scheme == "macro":
+            w[i] = 1 / len(per_cat) / n
+        elif scheme == "clip":
+            w[i] = 1 / len(layout.clips)
+        elif scheme == "micro":
+            w[i] = counts[i]
+        else:
+            raise ValueError(scheme)
+    return w / w.sum()
+
+
+def aggregate(layout, means, counts, suite, scheme="sqrt", clip_multiplicity=None):
+    """Suite score = sum_cells u_cell * sum_clips w_clip * M[clip, cell]. Missing (clip, cell) is an error.
+
+    clip_multiplicity (bootstrap) re-weights clips by how often they were drawn, inside each category.
+    """
+    if np.isnan(means).any():
+        raise ValueError("Some (clip, cell) has no episodes; refuse to renormalise silently")
+    u = np.array(list(spec.SUITES[suite].values()))
+    score = 0.0
+    for j in range(means.shape[1]):
+        if scheme == "micro":
+            w = counts[:, j] * (1 if clip_multiplicity is None else clip_multiplicity)
+            w = w / w.sum()
+        else:
+            w = clip_weights(layout, scheme)
+            if clip_multiplicity is not None:
+                w = _reweight(layout, w, clip_multiplicity)
+        score += u[j] * float(w @ means[:, j])
+    return score
+
+
+def _reweight(layout, w, multiplicity):
+    """Keep each category's total weight; split it over clips by their bootstrap multiplicity."""
+    out = np.zeros_like(w)
+    cats = {}
+    for i, c in enumerate(layout.clips):
+        cats.setdefault(layout.category[c], []).append(i)
+    for idx in cats.values():
+        idx = np.asarray(idx)
+        m = multiplicity[idx]
+        out[idx] = w[idx].sum() * m / m.sum()
+    return out
+
+
+def category_scores(layout, means, suite):
+    """Per category: clip-equal mean over clips, cell-weighted."""
+    u = np.array(list(spec.SUITES[suite].values()))
+    result = {}
+    for cat in spec.CATEGORIES:
+        idx = [i for i, c in enumerate(layout.clips) if layout.category[c] == cat]
+        result[cat] = float(np.nanmean(means[idx], axis=0) @ u)
+    return result
+
+
+def bootstrap_multiplicities(layout, draws, seed):
+    """Stratified cluster bootstrap: resample clips with replacement inside each category."""
+    rng = np.random.default_rng(seed)
+    cats = {}
+    for i, c in enumerate(layout.clips):
+        cats.setdefault(layout.category[c], []).append(i)
+    out = np.zeros((draws, len(layout.clips)))
+    for b in range(draws):
+        for idx in cats.values():
+            pick = rng.choice(idx, size=len(idx), replace=True)
+            np.add.at(out[b], pick, 1)
+    return out
+
+
+def summarize(layout, values, suite, scheme="sqrt"):
+    means, counts = layout.cell_means(values, suite)
+    return aggregate(layout, means, counts, suite, scheme)
+
+
+def paired(layout, cand, base, suite, scheme="sqrt", draws=2000, seed=0, mask=None):
+    """Candidate - baseline on identical cases. cand/base: lists (one per matched seed) of per-case arrays,
+    already averaged over checkpoints. Returns estimate, 95% CI, one-sided p for improvement, per-seed diffs.
+    """
+    if len(cand) != len(base):
+        raise ValueError("Paired comparison needs matched seeds")
+    diffs = [layout.cell_means(np.asarray(c) - np.asarray(b), suite, mask) for c, b in zip(cand, base)]
+    means = np.mean([d[0] for d in diffs], 0)
+    counts = diffs[0][1]
+    est = aggregate(layout, means, counts, suite, scheme)
+    per_seed = [aggregate(layout, d[0], d[1], suite, scheme) for d in diffs]
+    mult = bootstrap_multiplicities(layout, draws, seed)
+    rng = np.random.default_rng(seed + 1)
+    boot = np.empty(draws)
+    for b in range(draws):
+        if len(diffs) >= 3:
+            pick = rng.integers(0, len(diffs), len(diffs))
+            m = np.mean([diffs[k][0] for k in pick], 0)
+        else:
+            m = means
+        boot[b] = aggregate(layout, m, counts, suite, scheme, clip_multiplicity=mult[b])
+    lo, hi = np.percentile(boot, [2.5, 97.5])
+    p = (1 + np.sum(boot <= 0)) / (draws + 1)
+    return dict(estimate=est, lo=float(lo), hi=float(hi), p_improve=float(p), per_seed=per_seed)
+
+
+def holm(pvalues, alpha):
+    """Return the set of rejected hypotheses (keys) under Holm step-down."""
+    order = sorted(pvalues, key=pvalues.get)
+    rejected = set()
+    for i, key in enumerate(order):
+        if pvalues[key] <= alpha / (len(order) - i):
+            rejected.add(key)
+        else:
+            break
+    return rejected
+
+
+def decide(endpoints, decision=spec.DECISION, gates=None):
+    """endpoints: {"S1.SR": result-of-paired, ...}. gates: subset of decision.noninferiority keys to apply."""
+    gates = decision.noninferiority if gates is None else {k: decision.noninferiority[k] for k in gates}
+    checks = {}
+    for key, margin in gates.items():
+        r = endpoints[key]
+        if r["lo"] > margin:
+            state = "pass"
+        elif r["hi"] < margin:
+            state = "worse"
+        else:
+            state = "inconclusive"
+        checks[key] = dict(margin=margin, lo=r["lo"], state=state)
+    p = {k: endpoints[k]["p_improve"] for k in decision.improvement}
+    improved = holm(p, decision.alpha)
+    consistent = {k: all(d > 0 for d in endpoints[k]["per_seed"]) for k in improved}
+    improved = {k for k in improved if consistent[k]}
+    noninferior = all(c["state"] == "pass" for c in checks.values())
+    if noninferior and improved:
+        verdict = "adopt"
+    elif any(c["state"] == "worse" for c in checks.values()):
+        verdict = "worse"
+    else:
+        verdict = "insufficient"
+    return dict(verdict=verdict, noninferiority=checks, improved=sorted(improved), p_improve=p)
+
+
+def both_success_tracking(layout, cand_rows, base_rows, cand_succ, base_succ, key, suite="S3", scheme="sqrt"):
+    """Paired tracking error difference (candidate - baseline, cm) on episodes both arms completed."""
+    both = (np.asarray(cand_succ) > 0) & (np.asarray(base_succ) > 0)
+    diff = np.asarray(cand_rows[key]) - np.asarray(base_rows[key])
+    means, counts = layout.cell_means(np.where(both, diff, 0.0), suite, both)
+    if np.isnan(means).any():
+        # A (clip, cell) with no common success contributes nothing; renormalise only here, and report it.
+        missing = int(np.isnan(means).sum())
+        means = np.nan_to_num(means)
+        return aggregate(layout, means, counts, suite, scheme), missing
+    return aggregate(layout, means, counts, suite, scheme), 0
