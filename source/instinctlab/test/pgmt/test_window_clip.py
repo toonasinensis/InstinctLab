@@ -14,6 +14,7 @@ from torch import nn
 from instinctlab.tasks.shadowing.pgmt.supermimic.config import PolicyLearnerCfg, SuperMimicCfg
 from instinctlab.tasks.shadowing.pgmt.supermimic.distributed import distributed_objective
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_policy_learner import (
+    configure_retained_backward,
     WINDOW_CLIP_FAMILIES,
     WINDOW_CLIP_LEVELS,
     WINDOW_CLIP_MOTIONS,
@@ -370,6 +371,16 @@ class WindowClipTests(unittest.TestCase):
         full, _ = reference(learner, inputs, lambda n: torch.ones_like(n))
         none, _ = reference(learner, inputs, lambda n: torch.ones_like(n), terminal_scale=0.0)
         self.assertGreater((full - none).norm(), 1e-4)
+
+    def test_retained_backward_uses_a_separate_cache_key(self):
+        from torch._functorch import config as fc
+        from torch.compiler import config as cc
+
+        with fc.patch(donated_buffer=True), cc.patch(cache_key_tag="control"):
+            configure_retained_backward()
+            configure_retained_backward()
+            self.assertEqual(cc.cache_key_tag, "control-pgmt-r6-retained-v1")
+            self.assertFalse(fc.donated_buffer)
 
     def test_config_validation(self):
         with self.assertRaises(ValueError):

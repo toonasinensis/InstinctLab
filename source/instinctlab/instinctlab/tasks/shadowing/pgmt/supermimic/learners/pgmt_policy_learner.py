@@ -36,12 +36,29 @@ WINDOW_CLIP_STAIRS = 2
 WINDOW_CLIP_PHASE_PRIOR = 16.0  # pseudo-count that shrinks rarely seen (motion, phase) cells to b = 0
 
 
+RETAINED_CACHE_TAG = "pgmt-r6-retained-v1"
+
+
+def configure_retained_backward():
+    """Do not reuse an Inductor graph that can donate tensors after its first VJP."""
+    from torch._functorch import config as functorch_config
+    from torch.compiler import config as compiler_config
+
+    functorch_config.donated_buffer = False
+    tag = compiler_config.cache_key_tag
+    if not tag.endswith(RETAINED_CACHE_TAG):
+        compiler_config.cache_key_tag = f"{tag}-{RETAINED_CACHE_TAG}" if tag else RETAINED_CACHE_TAG
+
+
 class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
     def __init__(self, policy, value, wm_env, cfg, actor_cfg, critic_cfg, execution, generator, gradient_generator):
         self.policy, self.value, self.wm_env = policy, value, wm_env
         self.cfg, self.actor_cfg, self.critic_cfg = cfg, actor_cfg, critic_cfg
         self.generator, self.gradient_generator = generator, gradient_generator
         self.execution = execution
+        # Only the value-gradient objective differentiates the same compiled graph twice.
+        if cfg.value_gradient_weight and execution.compile != "none":
+            configure_retained_backward()
         # EMA of the per-family median window action-gradient norm (0 = not seen yet -> no clipping).
         device = next(value.parameters()).device
         self.window_clip_median = torch.zeros(WINDOW_CLIP_FAMILIES, device=device)
@@ -175,6 +192,10 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             ]
         )
         critic_input = TensorDict(dict(features=features, targets=targets, orders=orders), batch_size=[])
+        # Actor and critic graphs may reuse the same pool. Preserve the actor's
+        # small diagnostics before replaying the critic, never the full rollout.
+        if train_actor and self.capture_status["actor"]:
+            result = {k: v.detach().clone() for k, v in result.items() if k not in ("features", "targets", "valid")}
         critic = (self._critic_update if train_actor else self._critic)(critic_input)
         self.critic_updates += self.cfg.critic_epochs * self.cfg.critic_minibatches
         if train_actor:
