@@ -97,9 +97,19 @@ def load_run(directory, table_rows, table_meta, strict=True):
     if meta["reward_normalizer"] != spec.REWARD_NORMALIZER or meta["initial_time_out"] != "disabled":
         raise ValueError(f"{directory}: reward normaliser or initial_time_out differs from the protocol")
     stat = os.stat(episodes)
+    meta["_results_sha256"] = results_hash(raw)
     meta["_episodes_path"] = os.path.realpath(episodes)
     meta["_episodes_inode"] = (stat.st_dev, stat.st_ino)
     return meta, raw, rows
+
+
+def results_hash(raw):
+    """sha256 of the per-episode arrays without the execution_id: a copied result with a rewritten id keeps it."""
+    h = hashlib.sha256()
+    for k in sorted(raw):
+        a = np.ascontiguousarray(raw[k])
+        h.update(k.encode() + str(a.dtype).encode() + str(a.shape).encode() + a.tobytes())
+    return h.hexdigest()
 
 
 def check_comparable(metas):
@@ -121,7 +131,7 @@ def check_independent(metas):
         values = [json.dumps(m[key]) for m in metas]
         if len(set(values)) != len(values):
             raise ValueError(f"The same {label} is used by more than one execution")
-    shas = [m["outputs"]["episodes.npz"] for m in metas]
+    shas = [m.get("_results_sha256") or m["outputs"]["episodes.npz"] for m in metas]
     if len(set(shas)) != len(shas):
         raise ValueError("Two executions have byte-identical results: a copied result cannot count as a repeat")
 
@@ -163,8 +173,8 @@ DIMENSIONS = {
 def _subsets(layout):
     """Case subsets for diagnostics: suites, categories, directions, levels."""
     out = {f"suite:{s}": layout.members(s) for s in scoring.FULL_SUITES}
-    for dim in ("category", "direction", "level"):
-        for key, idx in sorted(_group_by(layout, DIMENSIONS[dim]).items()):
+    for dim in ("category", "direction", "level", "direction_level", "cell"):
+        for key, idx in sorted(_group_by(layout, DIMENSIONS[dim]).items(), key=lambda kv: str(kv[0])):
             out[f"{dim}:{key}"] = np.asarray(idx)
     return out
 

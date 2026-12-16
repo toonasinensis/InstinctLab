@@ -126,11 +126,13 @@ TABLE_COMPATIBLE = {"superpgmt-eval-v1.1": "f6692265e9ff3e6cf14648879323a0ba1da6
 # Each is 3 x the largest predicted SD over the calibration checkpoints, rounded up to 0.05 pp
 # (calibration method and data: eval-v12-20261217/calibration). They are not algorithm margins.
 TOLERANCE_ENDPOINTS = ("S1.NR", "S2.NR", "HS.NR", "S1.SR", "S2.SR", "HS.SR")
-TOLERANCE_STATUS = "provisional"
+# Calibrated 2026-12-17 (K=6 executions of Base 200k, L3b 100k, R6c 20k; RTX 4090, driver 550, 1536 envs).
+# Valid for that machine configuration only; other machines need their own calibration.
+TOLERANCE_STATUS = "calibrated-single-machine"
 TOLERANCE = {
-    "single": {"S1.NR": 0.15, "S2.NR": 0.2, "HS.NR": 0.3, "S1.SR": 0.3, "S2.SR": 0.45, "HS.SR": 0.6},
-    "double": {"S1.NR": 0.1, "S2.NR": 0.15, "HS.NR": 0.2, "S1.SR": 0.2, "S2.SR": 0.3, "HS.SR": 0.45},
-    "pair": {"S1.NR": 0.15, "S2.NR": 0.2, "HS.NR": 0.3, "S1.SR": 0.3, "S2.SR": 0.45, "HS.SR": 0.6},
+    "single": {"S1.NR": 0.25, "S2.NR": 0.35, "HS.NR": 0.6, "S1.SR": 0.55, "S2.SR": 0.9, "HS.SR": 1.55},
+    "double": {"S1.NR": 0.2, "S2.NR": 0.25, "HS.NR": 0.45, "S1.SR": 0.4, "S2.SR": 0.65, "HS.SR": 1.1},
+    "pair": {"S1.NR": 0.25, "S2.NR": 0.35, "HS.NR": 0.6, "S1.SR": 0.5, "S2.SR": 0.85, "HS.SR": 1.45},
 }
 TOLERANCE_SIGMAS = 3.0
 # Formal comparisons: >= 3 matched training seeds, each with the last 3 checkpoints of the same budget.

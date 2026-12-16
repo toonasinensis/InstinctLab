@@ -707,3 +707,23 @@ def test_v11_table_is_accepted_only_with_its_frozen_hash(tmp_path):
         starts.read(tmp_path / "t")  # synthetic table is not the frozen LAFAN40 v1.1 table
     starts.write(rows, meta, tmp_path / "ok")
     assert starts.read(tmp_path / "ok")[1]["execution_spec_sha256"] == spec.execution_spec_hash()
+
+
+def test_copied_result_with_rewritten_id_is_refused(tmp_path, table):
+    import hashlib
+    import shutil
+
+    rows, meta, main = table
+    a, _ = _two(tmp_path, table)
+    shutil.copytree(tmp_path / "e1", tmp_path / "forged")
+    f = tmp_path / "forged"
+    with np.load(f / "episodes.npz") as d:
+        raw = {k: d[k] for k in d.files}
+    raw["execution_id"] = np.array("f" * 32)
+    np.savez(f / "episodes.npz", **raw)
+    m = json.loads((f / "protocol.json").read_text())
+    m.update(execution_id="f" * 32, outputs={"episodes.npz": hashlib.sha256((f / "episodes.npz").read_bytes()).hexdigest()})
+    (f / "protocol.json").write_text(json.dumps(m))
+    forged = report.load_run(f, rows, meta)  # internally consistent, so it loads
+    with pytest.raises(ValueError, match="byte-identical"):
+        report.units([a, forged])
