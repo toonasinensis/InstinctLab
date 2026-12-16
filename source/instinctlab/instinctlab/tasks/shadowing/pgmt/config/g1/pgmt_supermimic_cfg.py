@@ -29,7 +29,7 @@ class FourGlimpseActorCfg:
 
 
 def full_recipe(*, l3b=True):
-    """Height187 defaults to L3b. Other backends can reuse the original optimizer recipe."""
+    """Height187 uses R6c on top of L3b. Other backends opt out of the entire clipping recipe."""
     cfg = SuperMimicCfg()
     policy = cfg.policy
     if l3b:
@@ -39,6 +39,8 @@ def full_recipe(*, l3b=True):
             window_clip_threshold="context",
             window_clip_phase_rate=0.0,
             window_clip_max_fraction=0.25,
+            window_clip_dynamic=True,
+            window_clip_split_survival=True,
             terminal_value_gradient=0.5,
         )
     lr = 2e-4 * math.sqrt(2)
