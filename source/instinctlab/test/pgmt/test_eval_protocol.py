@@ -55,7 +55,7 @@ def test_last_valid_start_never_triggers_motion_end(frames):
 def test_table_structure_and_determinism(tmp_path):
     manifest = synthetic_dataset(tmp_path)
     rows, meta = starts.build(manifest)
-    assert meta["version"] == spec.VERSION == "superpgmt-eval-v1.1"
+    assert meta["version"] == spec.VERSION == "superpgmt-eval-v1.2"
     per_clip = sum(spec.S2_STARTS if c in spec.S2_CELLS else spec.S1_STARTS for c in spec.S1_CELLS)
     assert per_clip == 176
     assert len(rows) == 40 * per_clip * len(spec.REPLICATE_OFFSETS_M) == meta["cases"]
@@ -306,20 +306,73 @@ def test_hs_cross_selects_by_reference_and_renormalises():
     assert scoring.summarize(none, values, "HS-Cross", "sqrt")["value"] is None
 
 
+def unit_of(err, success):
+    return {"err_all_cm": np.asarray(err, float), "all_success": np.asarray(success, bool)}
+
+
 def test_s3_missing_cells_are_not_zero_filled():
     rows = two_clip_rows()
     layout = scoring.Layout(rows)
     n = len(rows)
-    cand = {"err_all_cm": np.array([3.0 if r["clip"] == "walkA" else 9.0 for r in rows])}
-    base = {"err_all_cm": np.full(n, 2.0)}
-    walk_only = np.array([100.0 if r["clip"] == "walkA" else 0.0 for r in rows])
-    r = scoring.both_success_tracking(layout, cand, base, walk_only, np.full(n, 100.0), "err_all_cm")
-    walk = math.sqrt(12) / (math.sqrt(12) + math.sqrt(2))
+    walk = np.array([r["clip"] == "walkA" for r in rows])
+    cand = unit_of(np.where(walk, 3.0, 9.0), walk)
+    base = unit_of(np.full(n, 2.0), np.ones(n, bool))
+    r = scoring.both_success_tracking(layout, cand, base, "err_all_cm")
+    share = math.sqrt(12) / (math.sqrt(12) + math.sqrt(2))
     assert r["value"] == pytest.approx(1.0)  # zero-filling would give 0.71
-    assert r["coverage"] == pytest.approx(walk)
+    assert r["coverage"] == pytest.approx(share)
     assert sorted(r["missing"]) == sorted(f"sprintB|{c.key}" for c in spec.S3_CELLS)
-    nobody = scoring.both_success_tracking(layout, cand, base, np.zeros(n), np.full(n, 100.0), "err_all_cm")
+    nobody = scoring.both_success_tracking(layout, unit_of(np.ones(n), np.zeros(n, bool)), base, "err_all_cm")
     assert nobody["value"] is None and nobody["coverage"] == 0.0
+
+
+def exec_raw(steps, failed, reward=None, err=None):
+    steps = np.asarray(steps, float)
+    failed = np.asarray(failed, bool)
+    n = len(steps)
+    return dict(steps=steps, reward=np.asarray(reward if reward is not None else steps * 0.2, float), failed=failed,
+                flag_tile_exit=np.zeros(n, bool), flag_motion_end=np.zeros(n, bool),
+                err_all_cm=np.asarray(err if err is not None else np.ones(n), float))
+
+
+def test_merge_is_case_level_mean_and_all_success():
+    # case 0 succeeds twice, case 1 once (fails at step 250 in execution 2), case 2 never.
+    e1 = exec_raw([500, 500, 100], [0, 0, 1], reward=[100, 90, 10], err=[2.0, 3.0, 9.0])
+    e2 = exec_raw([500, 250, 100], [0, 1, 1], reward=[110, 40, 20], err=[4.0, 5.0, 9.0])
+    u = scoring.merge([e1, e2])
+    assert u["executions"] == 2
+    assert u["success"].tolist() == [100.0, 50.0, 0.0]
+    assert u["nr"].tolist() == pytest.approx([84.0, 52.0, 12.0])  # mean of 100*r/125 over executions
+    assert u["all_success"].tolist() == [True, False, False]
+    assert u["err_all_cm"].tolist() == pytest.approx([3.0, 4.0, 9.0])
+    assert u["success_var"].tolist() == pytest.approx([0.0, 5000.0, 0.0])  # unbiased: (100-0)^2/2
+    single = scoring.merge([e1])
+    assert single["executions"] == 1 and np.isnan(single["nr_var"]).all()
+
+
+def test_s3_common_success_requires_every_execution_of_both_checkpoints():
+    rows = two_clip_rows()
+    layout = scoring.Layout(rows)
+    n = len(rows)
+    ok = exec_raw(np.full(n, 500), np.zeros(n), err=np.full(n, 2.0))
+    walk = np.array([r["clip"] == "walkA" for r in rows])
+    # Candidate: sprint cases complete in execution 1 only -> not common successes.
+    c1 = exec_raw(np.full(n, 500), np.zeros(n), err=np.full(n, 3.0))
+    c2 = exec_raw(np.where(walk, 500, 300), ~walk, err=np.full(n, 3.0))
+    r = scoring.both_success_tracking(layout, scoring.merge([c1, c2]), scoring.merge([ok, ok]), "err_all_cm")
+    assert r["value"] == pytest.approx(1.0) and r["coverage"] == pytest.approx(math.sqrt(12) / (math.sqrt(12) + math.sqrt(2)))
+
+
+def test_case_weights_reproduce_the_aggregate():
+    rows = two_clip_rows(walk_starts=2)
+    layout = scoring.Layout(rows)
+    values = np.random.default_rng(3).uniform(0, 100, len(rows))
+    for suite in scoring.FULL_SUITES:
+        for scheme in ("sqrt", "macro", "clip"):
+            w = scoring.case_weights(layout, suite, scheme)
+            assert w @ values == pytest.approx(scoring.summarize(layout, values, suite, scheme))
+    with pytest.raises(ValueError):
+        scoring.case_weights(layout, "S1", "micro")
 
 
 # ---------- keyed observation noise ----------
@@ -373,23 +426,30 @@ def test_keyed_noise_keeps_bounds_and_operation():
     assert torch.equal(g1, f(data, cfg)) and not torch.equal(g1, out)
 
 
-# ---------- run metadata, comparability, screening vs formal ----------
+# ---------- execution identity, metadata, comparability, screening vs formal ----------
 
 
-def fake_run(tmp_path, name, rows, table_meta, outcome=1.0, **over):
+def fake_run(tmp_path, name, rows, table_meta, outcome=1.0, failed=None, execution_id=None, checkpoint=None, **over):
+    import hashlib
+    import uuid
+
     d = tmp_path / name
     d.mkdir(parents=True)
     n = len(rows)
+    execution_id = execution_id or uuid.uuid4().hex
     raw = dict(case_id=np.array([r["case_id"] for r in rows]), steps=np.full(n, 500.0),
-               reward=np.full(n, 100.0 * outcome), failed=np.zeros(n, bool), flag_tile_exit=np.zeros(n, bool),
-               flag_motion_end=np.zeros(n, bool), **{e: np.ones(n) for e in report.ERRORS})
-    np.savez(d / "episodes.npz", **raw)
-    meta = dict(version=spec.VERSION, spec_sha256=spec.spec_hash(), table_sha256=table_meta["table_sha256"],
+               reward=np.full(n, 100.0 * outcome), failed=np.zeros(n, bool) if failed is None else np.asarray(failed, bool),
+               flag_tile_exit=np.zeros(n, bool), flag_motion_end=np.zeros(n, bool), **{e: np.ones(n) for e in report.ERRORS})
+    np.savez(d / "episodes.npz", execution_id=np.array(execution_id), **raw)
+    sha = hashlib.sha256((d / "episodes.npz").read_bytes()).hexdigest()
+    meta = dict(version=spec.VERSION, spec_sha256=spec.spec_hash(), execution_spec_sha256=spec.execution_spec_hash(),
+                execution_id=execution_id, started_at="2026-12-17T00:00:00+00:00", finished_at="2026-12-17T00:01:00+00:00",
+                outputs={"episodes.npz": sha}, table_sha256=table_meta["table_sha256"],
                 run_rows_sha256=starts.table_hash(rows), order_sha256=starts.order_hash([r["case_id"] for r in rows]),
                 batch_layout_sha256="b", clips=None, replicate=0, cases=n, valid_cases=n,
-                checkpoint_sha256=name, iteration=50000, training_seed=42, run_dir="/runs/a", eval_seed=42,
-                num_envs=1536, config_fingerprint="c", reward_config_sha256="r", reward_normalizer=125.0,
-                initial_time_out="disabled", initial_state_sha256="i", noise_mode=noise.MODE,
+                checkpoint=checkpoint or name, checkpoint_sha256=checkpoint or name, iteration=50000, training_seed=42,
+                run_dir="/runs/a", eval_seed=42, num_envs=1536, config_fingerprint="c", reward_config_sha256="r",
+                reward_normalizer=125.0, initial_time_out="disabled", initial_state_sha256="i", noise_mode=noise.MODE,
                 system=dict(gpu="RTX 4090", gpu_uuid="u", driver="550", torch="2", cuda="12", warp="1", newton="1"))
     meta.update(over)
     (d / "protocol.json").write_text(json.dumps(meta))
@@ -405,7 +465,7 @@ def table(tmp_path):
 def test_load_run_reverifies_hashes(tmp_path, table):
     rows, meta, main = table
     m, raw, got = report.load_run(fake_run(tmp_path, "ok", main, meta), rows, meta)
-    assert got == main
+    assert got == main and "execution_id" not in raw
     with pytest.raises(ValueError, match="rows/order"):
         report.load_run(fake_run(tmp_path, "rows", main, meta, run_rows_sha256="0" * 64), rows, meta)
     with pytest.raises(ValueError, match="rows/order"):  # claims replicate 1 but holds replicate 0 records
@@ -416,24 +476,74 @@ def test_load_run_reverifies_hashes(tmp_path, table):
         report.load_run(fake_run(tmp_path, "norm", main, meta, reward_normalizer=100.0), rows, meta)
     with pytest.raises(ValueError, match="valid"):
         report.load_run(fake_run(tmp_path, "valid", main, meta, valid_cases=len(main) - 1), rows, meta)
-    old = fake_run(tmp_path, "old", main, meta, version="superpgmt-eval-v1")
+    old = fake_run(tmp_path, "old", main, meta, version="superpgmt-eval-v1.1")
     with pytest.raises(report.HistoricalResult):
         report.load_run(old, rows, meta)
     assert report.load_run(old, rows, meta, strict=False)[0]["historical"]
 
 
-def test_comparable_requires_same_machine_and_distinct_checkpoints(tmp_path, table):
+def test_execution_identity_is_verified(tmp_path, table):
     rows, meta, main = table
-    a = report.load_run(fake_run(tmp_path, "a", main, meta), rows, meta)[0]
-    b = report.load_run(fake_run(tmp_path, "b", main, meta), rows, meta)[0]
-    report.check_comparable([a, b])
-    c = dict(b, system=dict(b["system"], driver="535"))
+    d = fake_run(tmp_path, "a", main, meta)
+    pj = json.loads((d / "protocol.json").read_text())
+    (d / "protocol.json").write_text(json.dumps(dict(pj, execution_id="f" * 32)))  # metadata edited, npz not
+    with pytest.raises(ValueError, match="execution_id"):
+        report.load_run(d, rows, meta)
+    e = fake_run(tmp_path, "b", main, meta)
+    pj = json.loads((e / "protocol.json").read_text())
+    (e / "protocol.json").write_text(json.dumps(dict(pj, outputs={"episodes.npz": "0" * 64})))
+    with pytest.raises(ValueError, match="differs from the file"):
+        report.load_run(e, rows, meta)
+
+
+def _two(tmp_path, table, **kw):
+    rows, meta, main = table
+    a = report.load_run(fake_run(tmp_path, "e1", main, meta, checkpoint="ck"), rows, meta)
+    b = report.load_run(fake_run(tmp_path, "e2", main, meta, checkpoint="ck", outcome=0.99), rows, meta)
+    return a, b
+
+
+def test_pseudo_repeats_are_refused(tmp_path, table):
+    import os
+    import shutil
+
+    rows, meta, main = table
+    a, b = _two(tmp_path, table)
+    assert len(report.units([a, b])) == 1  # same checkpoint, two executions: allowed
+    with pytest.raises(ValueError, match="path or symlink"):  # the same directory twice
+        report.units([a, report.load_run(tmp_path / "e1", rows, meta)])
+    os.symlink(tmp_path / "e1", tmp_path / "link")
+    with pytest.raises(ValueError, match="path or symlink"):
+        report.units([a, report.load_run(tmp_path / "link", rows, meta)])
+    (tmp_path / "hard").mkdir()
+    os.link(tmp_path / "e1" / "episodes.npz", tmp_path / "hard" / "episodes.npz")
+    shutil.copy(tmp_path / "e1" / "protocol.json", tmp_path / "hard" / "protocol.json")
+    with pytest.raises(ValueError, match="execution_id|hard link"):
+        report.units([a, report.load_run(tmp_path / "hard", rows, meta)])
+    shutil.copytree(tmp_path / "e1", tmp_path / "copy")
+    with pytest.raises(ValueError, match="execution_id"):
+        report.units([a, report.load_run(tmp_path / "copy", rows, meta)])
+    with pytest.raises(ValueError, match="1 executions, expected 2"):
+        report.units([a])
+    assert len(report.units([a], executions=1)) == 1  # single-run debug mode
+
+
+def test_identical_results_with_new_ids_are_refused(tmp_path, table):
+    rows, meta, main = table
+    d1 = fake_run(tmp_path, "x1", main, meta, checkpoint="ck", execution_id="a" * 32)
+    m1 = report.load_run(d1, rows, meta)[0]
+    m2 = dict(m1, execution_id="b" * 32, _episodes_path="/other", _episodes_inode=(0, 1))
+    with pytest.raises(ValueError, match="byte-identical"):
+        report.check_independent([m1, m2])
+
+
+def test_comparable_requires_same_machine(tmp_path, table):
+    a, b = _two(tmp_path, table)
+    report.check_comparable([a[0], b[0]])
     with pytest.raises(ValueError, match="driver"):
-        report.check_comparable([a, c])
-    with pytest.raises(ValueError, match="more than once"):
-        report.check_comparable([a, dict(a)])
+        report.check_comparable([a[0], dict(b[0], system=dict(b[0]["system"], driver="535"))])
     with pytest.raises(ValueError, match="initial_state"):
-        report.check_comparable([a, dict(b, initial_state_sha256="x")])
+        report.check_comparable([a[0], dict(b[0], initial_state_sha256="x")])
 
 
 def groups(seeds=(1, 2, 3), iters=(80000, 90000, 100000), arm="b"):
@@ -461,42 +571,139 @@ def test_formal_checks():
         report.formal_checks(sub, groups(arm="c"), 100000)
 
 
-def test_screening_cannot_adopt_and_formal_cannot_drop_gates(tmp_path, table):
+def arm_units(tmp_path, table, name, outcome, failed=None, executions=2):
     rows, meta, main = table
-    layout = scoring.Layout(main)
-    b = report.load_run(fake_run(tmp_path, "b", main, meta, outcome=0.9), rows, meta)
-    c = report.load_run(fake_run(tmp_path, "c", main, meta, outcome=1.0), rows, meta)
-    verdict, _ = report.compare(layout, [[b[1]]], [[c[1]]], [[b[0]]], [[c[0]]], mode="screening")
+    loaded = [report.load_run(fake_run(tmp_path, f"{name}{k}", main, meta, checkpoint=name, failed=failed,
+                                       outcome=outcome - 0.001 * k), rows, meta) for k in range(executions)]
+    return report.units(loaded, executions)
+
+
+def test_screening_cannot_adopt_and_formal_cannot_drop_gates(tmp_path, table):
+    layout = scoring.Layout(table[2])
+    b = arm_units(tmp_path, table, "base", 0.9)
+    c = arm_units(tmp_path, table, "cand", 1.0)
+    verdict, _ = report.compare(layout, [b], [c], mode="screening")
     assert verdict["verdict"] == "screening" and verdict["screening_signal"] in ("adopt", "insufficient", "worse")
+    assert verdict["executions"] == 2 and verdict["simulation_noise_sd"]["S1.NR"] == pytest.approx(0.0, abs=0.01)
     with pytest.raises(ValueError, match="gates"):
-        report.compare(layout, [[b[1]]], [[c[1]]], [[b[0]]], [[c[0]]], mode="formal", budget=50000, gates=[])
+        report.compare(layout, [b], [c], mode="formal", budget=50000, gates=[])
     with pytest.raises(ValueError, match="Not a formal"):
-        report.compare(layout, [[b[1]]], [[c[1]]], [[b[0]]], [[c[0]]], mode="formal", budget=50000)
+        report.compare(layout, [b], [c], mode="formal", budget=50000)
+    b1 = arm_units(tmp_path / "s", table, "base", 0.9, executions=1)
+    c1 = arm_units(tmp_path / "s", table, "cand", 1.0, executions=1)
+    v1, _ = report.compare(layout, [b1], [c1])
+    assert "Single-execution" in v1["note"] and v1["simulation_noise_sd"] is None
+    with pytest.raises(ValueError, match="executions per checkpoint"):
+        report.compare(layout, [b1], [c1], mode="formal", budget=50000)
+    with pytest.raises(ValueError, match="more than one place"):
+        report.compare(layout, [b], [b])
 
 
 def test_s3_not_evaluable_triggers_review(tmp_path, table):
-    rows, meta, main = table
-    layout = scoring.Layout(main)
-    b = report.load_run(fake_run(tmp_path, "b", main, meta), rows, meta)
-    c = report.load_run(fake_run(tmp_path, "c", main, meta), rows, meta)
-    failing = dict(c[1], failed=np.ones(len(main), bool))  # candidate completes nothing
-    verdict, _ = report.compare(layout, [[b[1]]], [[failing]], [[b[0]]], [[c[0]]])
+    layout = scoring.Layout(table[2])
+    b = arm_units(tmp_path, table, "base", 1.0)
+    c = arm_units(tmp_path, table, "cand", 1.0, failed=np.ones(len(table[2]), bool))
+    verdict, _ = report.compare(layout, [b], [c])
     assert not verdict["tracking_diff_cm"]["err_all_cm"]["evaluable"]
     assert any("not evaluable" in r for r in verdict["review"])
 
 
-def test_repeatability_hand_example(tmp_path, table):
+# ---------- stability diagnostics, rule, calibration ----------
+
+
+def outcome_pair(counts):
+    """Two executions over n cases with given counts of (both success, s->f, f->s, both fail)."""
+    ss, sf, fs, ff = counts
+    first = [0] * ss + [0] * sf + [1] * fs + [1] * ff
+    second = [0] * ss + [1] * sf + [0] * fs + [1] * ff
+    n = len(first)
+    steps = lambda f: np.where(np.asarray(f, bool), 250.0, 500.0)
+    return exec_raw(steps(first), first), exec_raw(steps(second), second)
+
+
+@pytest.mark.parametrize("counts, both, one, ff, again, jaccard", [
+    ((2488, 23, 23, 26), 2488, 46, 26, 100 * 26 / 49, 100 * 26 / 72),  # Codex HS Base split 23/23 (sum 46)
+    ((2446, 40, 39, 35), 2446, 79, 35, 100 * 35 / 74, 100 * 35 / 114),  # |F1| = f->s + both fail  # Codex HS R6c split 40/39 (sum 79)
+])
+def test_pair_stats_hand_cases(counts, both, one, ff, again, jaccard):
+    a, b = outcome_pair(counts)
+    oa, ob = scoring.outcomes(a), scoring.outcomes(b)
+    d = report._pair_stats(oa["success"] > 0, ob["success"] > 0, oa["nr"], ob["nr"])
+    assert (d["both_success"], d["one_each"], d["both_fail"]) == (both, one, ff)
+    assert d["success_to_fail"] == counts[1] and d["fail_to_success"] == counts[2]
+    assert d["p_fail_again_pct"] == pytest.approx(again) and d["failure_jaccard_pct"] == pytest.approx(jaccard)
+    assert d["both_success_pct"] + d["one_each_pct"] + d["both_fail_pct"] == pytest.approx(100)
+
+
+def test_overall_failure_overlap_definitions():
+    # Codex: Base 61 failures in execution 1, 62 in execution 2, 33 in both.
+    a, b = outcome_pair((7040 - 62 - 28, 29, 28, 33))  # |F1| = 28 + 33 = 61, |F2| = 29 + 33 = 62
+    oa, ob = scoring.outcomes(a), scoring.outcomes(b)
+    d = report._pair_stats(oa["success"] > 0, ob["success"] > 0, oa["nr"], ob["nr"])
+    assert d["failures"] == [61, 62]
+    assert d["p_fail_again_pct"] == pytest.approx(100 * 33 / 61)  # 54.10
+    assert d["failure_jaccard_pct"] == pytest.approx(100 * 33 / 90)  # 36.67
+    assert d["nr_diff_quantiles"]["50"] == 0.0 and set(d["nr_diff_quantiles"]) == {"5", "25", "50", "75", "95"}
+
+
+def test_diagnostics_cover_suites_categories_directions_levels(tmp_path, table):
     rows, meta, main = table
     layout = scoring.Layout(main)
     n = len(main)
-    first = report.load_run(fake_run(tmp_path, "a", main, meta), rows, meta)[1]
-    second = dict(first, failed=first["failed"].copy(), reward=first["reward"].copy())
-    second["failed"][[0, 1]] = True
-    third = dict(first, failed=first["failed"].copy())
-    third["failed"][[1, 2]] = True
-    r = report.repeatability(layout, third, second)
-    assert r["success_flips"] == 2 and r["success_to_fail"] == 1 and r["fail_to_success"] == 1
-    assert r["failure_overlap_pct"] == pytest.approx(100 / 3)
-    same = report.repeatability(layout, first, first)
-    assert same["success_flips"] == 0 and all(same["within_tolerance"].values())
-    assert n > 0
+    a, b = outcome_pair((n - 3, 1, 1, 1))
+    d = report.diagnostics(layout, a, b)
+    assert {"all", "suite:S1", "suite:S2", "suite:HS"} <= d.keys()
+    assert any(k.startswith("category:") for k in d) and "direction:ascend" in d and "direction:descend" in d
+    assert "level:L8" in d and d["all"]["n"] == n
+
+
+def unit_stub(nr, sr):
+    return {"unit": {"nr": np.asarray(nr, float), "success": np.asarray(sr, float)}}
+
+
+def test_stability_rule_distinguishes_material_and_noise_level_flips():
+    rows = two_clip_rows()
+    layout = scoring.Layout(rows)
+    n = len(rows)
+    base = unit_stub(np.full(n, 90.0), np.full(n, 99.0))
+    same = report.stability(layout, (base, unit_stub(np.full(n, 90.05), np.full(n, 99.0))),
+                            (base, unit_stub(np.full(n, 89.97), np.full(n, 99.0))))
+    assert same["stable"] and same["noise_level_sign_flips"] == ["S1.NR", "S2.NR", "HS.NR"] and not same["material_sign_flips"]
+    tol = spec.TOLERANCE["pair"]["S1.NR"]
+    flip = report.stability(layout, (base, unit_stub(np.full(n, 90 + 2 * tol), np.full(n, 99.0))),
+                            (base, unit_stub(np.full(n, 90 - 2 * tol), np.full(n, 99.0))))
+    assert not flip["stable"] and "S1.NR" in flip["material_sign_flips"] and "S1.NR" in flip["moved_beyond_tolerance"]
+
+
+def test_calibrate_predicts_known_noise():
+    rows = two_clip_rows(walk_starts=40)
+    layout = scoring.Layout(rows)
+    n = len(rows)
+    rng = np.random.default_rng(7)
+    p = np.full(n, 0.9)  # every case fails with probability 0.1 per execution
+    raws = [exec_raw(np.where(f, 250.0, 500.0), f) for f in (rng.random((6, n)) > p)]
+    out = report.calibrate(layout, [dict(checkpoint="m", raws=raws)])
+    w = scoring.case_weights(layout, "S1", "sqrt")
+    truth = math.sqrt(2 * np.sum(w**2) * 0.09 * 100**2)  # Bernoulli variance in pp^2
+    pred = out["per_checkpoint"]["m"]["predicted"]["S1.SR"]["single"]
+    assert pred == pytest.approx(truth, rel=0.25)
+    assert out["proposal"]["single"]["S1.SR"] >= 3 * pred - 1e-9
+    assert out["proposal"]["pair"] is None  # one checkpoint: no pair
+    with pytest.raises(ValueError, match="at least 3"):
+        report.calibrate(layout, [dict(checkpoint="m", raws=raws[:2])])
+
+
+def test_json_booleans_are_real_booleans():
+    text = json.dumps({"a": np.bool_(True), "b": np.int64(3), "c": np.float32(0.5), "d": np.array([True])},
+                      default=report.jsonable)
+    assert json.loads(text) == {"a": True, "b": 3, "c": 0.5, "d": [True]}
+    assert '"True"' not in text
+
+
+def test_v11_table_is_accepted_only_with_its_frozen_hash(tmp_path):
+    rows, meta = starts.build(synthetic_dataset(tmp_path / "d"))
+    starts.write(rows, dict(meta, version="superpgmt-eval-v1.1"), tmp_path / "t")
+    with pytest.raises(ValueError, match="different protocol version"):
+        starts.read(tmp_path / "t")  # synthetic table is not the frozen LAFAN40 v1.1 table
+    starts.write(rows, meta, tmp_path / "ok")
+    assert starts.read(tmp_path / "ok")[1]["execution_spec_sha256"] == spec.execution_spec_hash()

@@ -1,47 +1,83 @@
-"""Loading with metadata re-verification, summaries, paired comparisons, repeatability, TensorBoard."""
+"""Loading with identity and metadata checks, summaries, paired comparisons, stability, TensorBoard.
 
+Statistics run on units: one checkpoint's executions merged per case (scoring.merge). The main score uses
+spec.MAIN_EXECUTIONS independent unperturbed executions; single-execution units are a debugging mode.
+"""
+
+import hashlib
 import json
+import os
 from pathlib import Path
 
 import numpy as np
 
 from . import scoring, spec, starts
 
-# Every v1.1 run records these; a result without them is historical (summaries only, never compared).
+# Every v1.2 execution records these; a result without them is historical (summaries only, never compared).
 REQUIRED = (
-    "version", "spec_sha256", "table_sha256", "run_rows_sha256", "order_sha256", "batch_layout_sha256", "clips",
-    "replicate", "cases", "valid_cases", "checkpoint_sha256", "iteration", "training_seed", "run_dir", "eval_seed",
-    "num_envs", "config_fingerprint", "reward_config_sha256", "reward_normalizer", "initial_time_out",
+    "version", "spec_sha256", "execution_spec_sha256", "execution_id", "started_at", "finished_at", "outputs",
+    "table_sha256", "run_rows_sha256", "order_sha256", "batch_layout_sha256", "clips", "replicate", "cases",
+    "valid_cases", "checkpoint_sha256", "iteration", "training_seed", "run_dir", "eval_seed", "num_envs",
+    "config_fingerprint", "reward_config_sha256", "reward_normalizer", "initial_time_out",
     "initial_state_sha256", "noise_mode", "system",
 )
-# Must be identical across every run of one comparison.
+# Must be identical across every execution of one comparison.
 MATCH = (
     "table_sha256", "run_rows_sha256", "order_sha256", "batch_layout_sha256", "clips", "replicate", "cases",
     "eval_seed", "num_envs", "config_fingerprint", "reward_config_sha256", "initial_state_sha256", "noise_mode",
+    "execution_spec_sha256",
 )
 SYSTEM_MATCH = ("gpu", "gpu_uuid", "driver", "torch", "cuda", "warp", "newton")
 ERRORS = ("err_upper_cm", "err_lower_cm", "err_all_cm")
+ENDPOINTS = spec.TOLERANCE_ENDPOINTS
 
 
 class HistoricalResult(ValueError):
-    """A run without the metadata v1.1 needs: usable for historical summaries only."""
+    """A run without the metadata v1.2 needs: usable for historical summaries only."""
+
+
+def _sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def jsonable(obj):
+    """JSON default: numpy scalars and arrays become native types (booleans stay real booleans)."""
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return float(obj)
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, Path):
+        return str(obj)
+    raise TypeError(f"Not JSON serialisable: {type(obj)}")
 
 
 def load_run(directory, table_rows, table_meta, strict=True):
-    """Load a run and re-derive its rows from the verified start table; recorded hashes are checked, never trusted.
+    """Load one execution and re-derive its rows from the verified start table; hashes are checked, not trusted.
 
-    Returns (meta, raw, rows). With strict=False a historical run returns rows=None and meta['historical']=True.
+    Returns (meta, raw, rows). meta gains '_episodes_path' (resolved) and '_episodes_inode'. With strict=False
+    a historical run returns rows=None and meta['historical']=True.
     """
     directory = Path(directory)
     meta = json.loads((directory / "protocol.json").read_text())
-    with np.load(directory / "episodes.npz") as data:
+    episodes = directory / "episodes.npz"
+    with np.load(episodes) as data:
         raw = {k: data[k] for k in data.files}
+    stored_id = str(raw.pop("execution_id")) if "execution_id" in raw else None
     missing = [k for k in REQUIRED if k not in meta]
-    if meta.get("version") != spec.VERSION or meta.get("spec_sha256") != spec.spec_hash() or missing:
+    if meta.get("version") != spec.VERSION or meta.get("execution_spec_sha256") != spec.execution_spec_hash() or missing:
         if strict:
             raise HistoricalResult(f"{directory}: version {meta.get('version')}, missing {missing}; historical only")
         meta["historical"] = True
         return meta, raw, None
+    if stored_id != meta["execution_id"]:
+        raise ValueError(f"{directory}: execution_id in episodes.npz does not match protocol.json")
+    if _sha256(episodes) != meta["outputs"].get("episodes.npz"):
+        raise ValueError(f"{directory}: episodes.npz differs from the file this execution wrote")
     if meta["table_sha256"] != table_meta["table_sha256"]:
         raise ValueError(f"{directory}: evaluated another start table ({meta['table_sha256'][:12]})")
     rows = starts.subset(table_rows, meta["clips"], meta["replicate"])
@@ -60,21 +96,50 @@ def load_run(directory, table_rows, table_meta, strict=True):
         raise ValueError(f"{directory}: {meta['valid_cases']}/{n} valid cases")
     if meta["reward_normalizer"] != spec.REWARD_NORMALIZER or meta["initial_time_out"] != "disabled":
         raise ValueError(f"{directory}: reward normaliser or initial_time_out differs from the protocol")
+    stat = os.stat(episodes)
+    meta["_episodes_path"] = os.path.realpath(episodes)
+    meta["_episodes_inode"] = (stat.st_dev, stat.st_ino)
     return meta, raw, rows
 
 
 def check_comparable(metas):
+    """Same table, order, batching, configuration, noise and machine for every execution."""
     for key in MATCH:
         values = {json.dumps(m[key], sort_keys=True) for m in metas}
         if len(values) != 1:
-            raise ValueError(f"Runs differ in {key}; results are not comparable")
+            raise ValueError(f"Executions differ in {key}; results are not comparable")
     for key in SYSTEM_MATCH:
         values = {str(m["system"].get(key)) for m in metas}
         if len(values) != 1:
-            raise ValueError(f"Runs differ in system.{key} {sorted(values)}; compare on one machine and GPU only")
-    shas = [m["checkpoint_sha256"] for m in metas]
+            raise ValueError(f"Executions differ in system.{key} {sorted(values)}; compare on one machine and GPU only")
+
+
+def check_independent(metas):
+    """Distinct physical executions: no shared execution_id, directory, file, link or copied result."""
+    for key, label in (("_episodes_path", "result file (path or symlink)"), ("_episodes_inode", "result file (hard link)"),
+                       ("execution_id", "execution_id")):
+        values = [json.dumps(m[key]) for m in metas]
+        if len(set(values)) != len(values):
+            raise ValueError(f"The same {label} is used by more than one execution")
+    shas = [m["outputs"]["episodes.npz"] for m in metas]
     if len(set(shas)) != len(shas):
-        raise ValueError("The same checkpoint appears more than once in the inputs")
+        raise ValueError("Two executions have byte-identical results: a copied result cannot count as a repeat")
+
+
+def units(loaded, executions=spec.MAIN_EXECUTIONS):
+    """Group loaded executions (meta, raw, rows) by checkpoint. Each checkpoint needs exactly `executions`."""
+    groups = {}
+    for item in loaded:
+        groups.setdefault(item[0]["checkpoint_sha256"], []).append(item)
+    out = []
+    for sha, items in groups.items():
+        if len(items) != executions:
+            raise ValueError(f"checkpoint {items[0][0]['checkpoint']}: {len(items)} executions, expected {executions}")
+        check_independent([m for m, _, _ in items])
+        out.append(dict(meta=[m for m, _, _ in items], raws=[r for _, r, _ in items], rows=items[0][2],
+                        unit=scoring.merge([r for _, r, _ in items]), checkpoint_sha256=sha,
+                        iteration=items[0][0]["iteration"], checkpoint=items[0][0]["checkpoint"]))
+    return sorted(out, key=lambda u: u["iteration"])
 
 
 def _group_by(layout, keyfn):
@@ -88,16 +153,24 @@ DIMENSIONS = {
     "category": lambda r: r["category"],
     "cell": lambda r: f"{r['terrain']}@L{r['level']}",
     "direction": lambda r: r["geometry"],
+    "level": lambda r: f"L{r['level']}",
     "direction_level": lambda r: f"{r['geometry']}@L{r['level']}",
     "clip": lambda r: r["clip"],
     "category_hs": lambda r: r["category"] if spec.Cell(r["terrain"], r["level"]) in spec.HS_CELLS else None,
 }
 
 
-def breakdown(layout, raw):
-    """Unweighted descriptive tables over all evaluated cases: NR, SR and tracking error of completed episodes."""
-    o = scoring.outcomes(raw)
-    succ = o["success"] > 0
+def _subsets(layout):
+    """Case subsets for diagnostics: suites, categories, directions, levels."""
+    out = {f"suite:{s}": layout.members(s) for s in scoring.FULL_SUITES}
+    for dim in ("category", "direction", "level"):
+        for key, idx in sorted(_group_by(layout, DIMENSIONS[dim]).items()):
+            out[f"{dim}:{key}"] = np.asarray(idx)
+    return out
+
+
+def breakdown(layout, unit):
+    """Unweighted descriptive tables over all evaluated cases of a unit: NR, SR, all-success tracking error."""
     out = {}
     for dim, fn in DIMENSIONS.items():
         table = {}
@@ -105,11 +178,11 @@ def breakdown(layout, raw):
             if key is None:
                 continue
             idx = np.asarray(idx)
-            done = idx[succ[idx]]
+            done = idx[unit["all_success"][idx]]
             table[key] = dict(
-                n=int(len(idx)), nr=float(o["nr"][idx].mean()), success=float(o["success"][idx].mean()),
-                failures=int((o["failed"][idx] > 0).sum()),
-                **{e: (float(np.mean(raw[e][done])) if len(done) else None) for e in ERRORS},
+                n=int(len(idx)), nr=float(unit["nr"][idx].mean()), success=float(unit["success"][idx].mean()),
+                failures_mean=float(unit["failed"][idx].sum() / 100.0),
+                **{e: (float(np.mean(unit[e][done])) if len(done) else None) for e in ERRORS},
             )
         out[dim] = table
     return out
@@ -130,44 +203,118 @@ def hs_cross_coverage(layout):
     return dict(cases=len(cross), share=len(cross) / max(len(hs), 1), by_category=per)
 
 
-def summary(layout, raw):
-    o = scoring.outcomes(raw)
-    out = dict(audit=dict(
-        tile_exit_pct=float(o["tile_exit"].mean()),
-        motion_end_pct=float(o["motion_end"].mean()),
-        failed_pct=float(o["failed"].mean()),
+def endpoint_values(layout, outcome):
+    return {f"{s}.{n}": scoring.summarize(layout, outcome[m], s, "sqrt")
+            for s in scoring.FULL_SUITES for m, n in (("nr", "NR"), ("success", "SR"))}
+
+
+def summary(layout, raws):
+    """Main (case-level mean over executions) scores, per-execution scores and, for two executions, diagnostics."""
+    unit = scoring.merge(raws)
+    out = dict(executions=len(raws), mode="main" if len(raws) == spec.MAIN_EXECUTIONS else "single-debug"
+               if len(raws) == 1 else f"{len(raws)}-execution")
+    out["audit"] = dict(
+        tile_exit_pct=float(unit["tile_exit"].mean()),
+        motion_end_pct=float(unit["motion_end"].mean()),
+        failed_pct=float(unit["failed"].mean()),
         cases=len(layout.rows),
-    ))
+    )
     for suite in scoring.FULL_SUITES:
         out[suite] = {
-            metric: {scheme: scoring.summarize(layout, o[metric], suite, scheme) for scheme in scoring.SCHEMES}
+            metric: {scheme: scoring.summarize(layout, unit[metric], suite, scheme) for scheme in scoring.SCHEMES}
             for metric in ("nr", "success", "ar")
         }
         out[suite]["category"] = {
-            metric: scoring.category_scores(layout, layout.cell_means(o[metric], suite)[0], suite)
+            metric: scoring.category_scores(layout, layout.cell_means(unit[metric], suite)[0], suite)
             for metric in ("nr", "success")
         }
-    cross = {metric: scoring.summarize(layout, o[metric], "HS-Cross", "sqrt") for metric in ("nr", "success")}
+    cross = {metric: scoring.summarize(layout, unit[metric], "HS-Cross", "sqrt") for metric in ("nr", "success")}
     out["HS-Cross"] = dict(
         nr=cross["nr"]["value"], success=cross["success"]["value"], weight_coverage=cross["nr"]["coverage"],
         missing=cross["nr"]["missing"], selection=hs_cross_coverage(layout),
     )
-    succ = o["success"] > 0
     out["S3"] = {}
     for key in ERRORS:
-        r = scoring.summarize(layout, np.asarray(raw[key], float), "S3", "sqrt", mask=succ)
+        r = scoring.summarize(layout, unit[key], "S3", "sqrt", mask=unit["all_success"])
         out["S3"][key] = dict(value=r["value"], coverage=r["coverage"], missing=r["missing"],
-                              evaluable=r["value"] is not None)
-    out["breakdown"] = breakdown(layout, raw)
+                              evaluable=r["value"] is not None,
+                              definition="cases completed in every execution; error = mean over executions")
+    out["per_execution"] = [endpoint_values(layout, scoring.outcomes(r)) for r in raws]
+    if len(raws) == 2:
+        out["consistency"] = execution_consistency(layout, raws)
+        out["stability"] = diagnostics(layout, raws[0], raws[1])
+    out["breakdown"] = breakdown(layout, unit)
+    return out
+
+
+def execution_consistency(layout, raws):
+    """|execution 1 - execution 2| per endpoint against the single-execution tolerance."""
+    a, b = (endpoint_values(layout, scoring.outcomes(r)) for r in raws[:2])
+    diff = {k: b[k] - a[k] for k in ENDPOINTS}
+    within = {k: bool(abs(diff[k]) <= spec.TOLERANCE["single"][k]) for k in ENDPOINTS}
+    return dict(diff=diff, tolerance=spec.TOLERANCE["single"], tolerance_status=spec.TOLERANCE_STATUS,
+                within_tolerance=within, consistent=all(within.values()))
+
+
+def _pair_stats(s1, s2, nr1, nr2):
+    f1, f2 = ~s1, ~s2
+    n = len(s1)
+    both_fail = int((f1 & f2).sum())
+    union = int((f1 | f2).sum())
+    d = nr2 - nr1
+    pct = lambda x: 100.0 * x / n if n else None
+    return dict(
+        n=n,
+        both_success=int((s1 & s2).sum()), both_success_pct=pct((s1 & s2).sum()),
+        both_fail=both_fail, both_fail_pct=pct(both_fail),
+        one_each=int((s1 != s2).sum()), one_each_pct=pct((s1 != s2).sum()),
+        success_to_fail=int((s1 & f2).sum()), fail_to_success=int((f1 & s2).sum()),
+        failures=[int(f1.sum()), int(f2.sum())],
+        # P(fail in execution 2 | fail in execution 1) = |F1 & F2| / |F1|.
+        p_fail_again_pct=100.0 * both_fail / f1.sum() if f1.sum() else None,
+        # Jaccard overlap of the two failure sets = |F1 & F2| / |F1 | F2|.
+        failure_jaccard_pct=100.0 * both_fail / union if union else None,
+        nr_diff_mean=float(d.mean()) if n else None,
+        nr_absdiff_mean=float(np.abs(d).mean()) if n else None,
+        nr_diff_quantiles={str(q): float(np.percentile(d, q)) for q in (5, 25, 50, 75, 95)} if n else None,
+    )
+
+
+def diagnostics(layout, first, second):
+    """Execution-to-execution agreement of one checkpoint (diagnostic only, never a gate)."""
+    a, b = scoring.outcomes(first), scoring.outcomes(second)
+    s1, s2 = a["success"] > 0, b["success"] > 0
+    out = {"all": _pair_stats(s1, s2, a["nr"], b["nr"])}
+    for name, idx in _subsets(layout).items():
+        out[name] = _pair_stats(s1[idx], s2[idx], a["nr"][idx], b["nr"][idx])
     return out
 
 
 def _per_seed(arm, metric):
-    return [np.mean([scoring.outcomes(r)[metric] for r in ckpts], 0) for ckpts in arm]
+    """arm: list over seeds of lists of units. Per seed: mean over checkpoints of the unit metric."""
+    return [np.mean([u["unit"][metric] for u in group], 0) for group in arm]
+
+
+def noise_floor(layout, baseline, candidate):
+    """SD of each endpoint difference due to simulation noise alone, from within-unit execution variance."""
+    out = {}
+    for suite in scoring.FULL_SUITES:
+        w = scoring.case_weights(layout, suite, "sqrt")
+        for metric, name in (("nr", "NR"), ("success", "SR")):
+            var = 0.0
+            seeds = len(baseline)
+            for bg, cg in zip(baseline, candidate):
+                c = len(bg)
+                for bu, cu in zip(bg, cg):
+                    vb = bu["unit"][metric + "_var"] / bu["unit"]["executions"]
+                    vc = cu["unit"][metric + "_var"] / cu["unit"]["executions"]
+                    var = var + float(np.sum(w**2 * (vb + vc))) / (seeds * c) ** 2
+            out[f"{suite}.{name}"] = float(np.sqrt(var)) if np.isfinite(var) else None
+    return out
 
 
 def formal_checks(baseline_metas, candidate_metas, budget):
-    """baseline_metas/candidate_metas: list over seed groups of lists of run metas. Raises if not formal."""
+    """baseline_metas/candidate_metas: list over seed groups of lists of unit metas (first execution of each)."""
     problems = []
     expected = [budget - spec.CHECKPOINT_SPACING * k for k in reversed(range(spec.FORMAL_CHECKPOINTS))]
     seeds = {}
@@ -195,18 +342,29 @@ def formal_checks(baseline_metas, candidate_metas, budget):
         raise ValueError("Not a formal comparison: " + "; ".join(problems))
 
 
-def compare(layout, baseline, candidate, baseline_metas, candidate_metas, mode="screening", budget=None,
-            gates=None, decision=spec.DECISION):
-    """baseline/candidate: list over matched training seeds of lists over checkpoints of raw records."""
+def compare(layout, baseline, candidate, mode="screening", budget=None, gates=None, decision=spec.DECISION):
+    """baseline/candidate: list over matched training seeds of lists of units (see units())."""
     if len(baseline) != len(candidate):
         raise ValueError("Baseline and candidate need the same number of seed groups")
-    check_comparable([m for g in baseline_metas + candidate_metas for m in g])
+    all_units = [u for g in baseline + candidate for u in g]
+    check_comparable([m for u in all_units for m in u["meta"]])
+    shas = [u["checkpoint_sha256"] for u in all_units]
+    if len(set(shas)) != len(shas):
+        raise ValueError("The same checkpoint appears in more than one place of the comparison")
+    check_independent([m for u in all_units for m in u["meta"]])
+    executions = {u["unit"]["executions"] for u in all_units}
+    if len(executions) != 1:
+        raise ValueError(f"Units mix execution counts {sorted(executions)}")
+    executions = executions.pop()
     if mode == "formal":
+        if executions != spec.MAIN_EXECUTIONS:
+            raise ValueError(f"Formal comparisons need {spec.MAIN_EXECUTIONS} executions per checkpoint")
         if gates is not None and set(gates) != set(decision.noninferiority):
             raise ValueError("Formal comparisons apply every non-inferiority gate; --gates cannot remove any")
         if budget is None:
             raise ValueError("Formal comparisons need --budget")
-        formal_checks(baseline_metas, candidate_metas, budget)
+        formal_checks([[u["meta"][0] for u in g] for g in baseline], [[u["meta"][0] for u in g] for g in candidate],
+                      budget)
     elif mode != "screening":
         raise ValueError(mode)
     endpoints, table = {}, {}
@@ -235,39 +393,46 @@ def compare(layout, baseline, candidate, baseline_metas, candidate_metas, mode="
     tracking = {}
     for key in ERRORS:
         vals, coverage, missing = [], [], set()
-        for cs, bs in zip(candidate, baseline):
-            for rc, rb in zip(cs, bs):
-                r = scoring.both_success_tracking(
-                    layout, rc, rb, scoring.outcomes(rc)["success"], scoring.outcomes(rb)["success"], key
-                )
+        for cg, bg in zip(candidate, baseline):
+            for cu, bu in zip(cg, bg):
+                r = scoring.both_success_tracking(layout, cu["unit"], bu["unit"], key)
                 coverage.append(r["coverage"])
                 missing.update(r["missing"])
                 if r["value"] is not None:
                     vals.append(r["value"])
         tracking[key] = dict(value=float(np.mean(vals)) if vals else None, evaluable=bool(vals),
-                             weight_coverage=float(np.min(coverage)), missing=sorted(missing))
+                             weight_coverage=float(np.min(coverage)), missing=sorted(missing),
+                             definition="common success = completed in every execution of both checkpoints")
     t = tracking["err_all_cm"]
     if not t["evaluable"]:
         review.append("S3 tracking not evaluable (no common successful episodes)")
     elif t["value"] > decision.review_tracking_cm:
         review.append(f"both-success tracking error {t['value']:+.2f} cm")
-    verdict["review"] = review
-    verdict["category_success_diff"] = {k: float(np.mean(v)) for k, v in cat.items()}
-    verdict["tracking_diff_cm"] = tracking
-    verdict["mode"] = mode
-    verdict["gates_applied"] = sorted(verdict["noninferiority"])
+    floor = noise_floor(layout, baseline, candidate) if executions > 1 else None
+    consistency = [execution_consistency(layout, u["raws"]) for u in all_units] if executions == 2 else []
+    if any(not c["consistent"] for c in consistency):
+        review.append("an execution pair exceeds the single-execution tolerance (execution inconsistency)")
+    verdict.update(
+        review=review, category_success_diff={k: float(np.mean(v)) for k, v in cat.items()}, tracking_diff_cm=tracking,
+        mode=mode, executions=executions, gates_applied=sorted(verdict["noninferiority"]),
+        simulation_noise_sd=floor,
+        within_simulation_noise=None if floor is None else {
+            k: bool(abs(endpoints[k]["estimate"]) < 2 * floor[k]) for k in endpoints if floor.get(k) is not None},
+        execution_consistency=consistency,
+    )
     if mode == "screening":
         verdict["screening_signal"] = verdict.pop("verdict")
         verdict["verdict"] = "screening"
-        verdict["note"] = "Screening only (seed count, checkpoints or subset); no formal adopt is possible."
+        verdict["note"] = ("Screening only (seed count, checkpoints, subset or executions); no formal adopt."
+                           + (" Single-execution debug mode." if executions == 1 else ""))
     verdict["paired_breakdown"] = paired_breakdown(layout, baseline, candidate)
     return verdict, table
 
 
 def paired_breakdown(layout, baseline, candidate):
-    """Mean candidate - baseline per dimension (averaged over seeds and checkpoints) with success flips."""
+    """Mean candidate - baseline per dimension (over seeds and checkpoints), with all-execution success flips."""
     def mean(arm, metric):
-        return np.mean([scoring.outcomes(r)[metric] for g in arm for r in g], 0)
+        return np.mean([u["unit"][metric] for g in arm for u in g], 0)
 
     nr = mean(candidate, "nr") - mean(baseline, "nr")
     sc, sb = mean(candidate, "success"), mean(baseline, "success")
@@ -279,80 +444,142 @@ def paired_breakdown(layout, baseline, candidate):
                 continue
             idx = np.asarray(idx)
             table[key] = dict(n=int(len(idx)), nr=float(nr[idx].mean()), success=float((sc - sb)[idx].mean()),
-                              candidate_only_success=int(((sc[idx] > 50) & (sb[idx] <= 50)).sum()),
-                              baseline_only_success=int(((sb[idx] > 50) & (sc[idx] <= 50)).sum()))
+                              candidate_better_cases=int((sc[idx] > sb[idx]).sum()),
+                              baseline_better_cases=int((sb[idx] > sc[idx]).sum()))
         out[dim] = table
     return out
 
 
-ENDPOINTS = ("S1.NR", "S2.NR", "HS.NR", "S1.SR", "S2.SR", "HS.SR")
+def stability(layout, first, second, decision=spec.DECISION):
+    """Two independent main comparisons of the same checkpoints. first/second: (baseline unit, candidate unit).
 
-
-def _endpoint_values(layout, raw):
-    o = scoring.outcomes(raw)
-    return {f"{s}.{n}": scoring.summarize(layout, o[m], s, "sqrt")
-            for s in scoring.FULL_SUITES for m, n in (("nr", "NR"), ("success", "SR"))}
-
-
-def repeatability(layout, first, second):
-    """Same model, two runs (same-input repeat or the perturbed replicate): flips and endpoint differences."""
-    a, b = scoring.outcomes(first), scoring.outcomes(second)
-    sa, sb = a["success"] > 0, b["success"] > 0
-    ea, eb = _endpoint_values(layout, first), _endpoint_values(layout, second)
-    diff = {k: eb[k] - ea[k] for k in ENDPOINTS}
-    fails = ~sa | ~sb
-    return dict(
-        success_flips=int((sa != sb).sum()), success_to_fail=int((sa & ~sb).sum()), fail_to_success=int((~sa & sb).sum()),
-        failures=[int((~sa).sum()), int((~sb).sum())],
-        failure_overlap_pct=float(100 * (~sa & ~sb).sum() / fails.sum()) if fails.any() else None,
-        nr_abs_diff_mean=float(np.abs(b["nr"] - a["nr"]).mean()),
-        first=ea, second=eb, diff=diff,
-        within_tolerance={k: abs(diff[k]) <= spec.REPEAT_TOLERANCE[k] for k in ENDPOINTS},
-    )
-
-
-def stability(layout, base_runs, cand_runs, decision=spec.DECISION):
-    """base_runs/cand_runs: [first, repeat] raws of the same models. Unstable if a repeat exceeds tolerance or
-    the sign of an endpoint difference, or the screening signal, changes between repeats."""
-    reps = dict(baseline=repeatability(layout, *base_runs), candidate=repeatability(layout, *cand_runs))
+    Unstable when a re-executed paired difference moves by more than the 'pair' tolerance, or when a sign flips
+    while both estimates are larger than that tolerance (a material flip). Sign changes of differences smaller
+    than the tolerance are reported as noise-level, not instability. A changed screening signal with all
+    differences inside tolerance is reported as borderline.
+    """
     diffs, signals = [], []
-    for k in range(2):
+    for base, cand in (first, second):
         e = {}
         for suite in scoring.FULL_SUITES:
             for metric, name in (("nr", "NR"), ("success", "SR")):
-                e[f"{suite}.{name}"] = scoring.paired(
-                    layout, [scoring.outcomes(cand_runs[k])[metric]], [scoring.outcomes(base_runs[k])[metric]],
-                    suite, "sqrt", decision.bootstrap, decision.bootstrap_seed,
-                )
-        diffs.append({key: dict(estimate=v["estimate"], lo=v["lo"], hi=v["hi"]) for key, v in e.items()})
+                e[f"{suite}.{name}"] = scoring.paired(layout, [cand["unit"][metric]], [base["unit"][metric]], suite,
+                                                      "sqrt", decision.bootstrap, decision.bootstrap_seed)
+        diffs.append({k: dict(estimate=v["estimate"], lo=v["lo"], hi=v["hi"]) for k, v in e.items()})
         signals.append(scoring.decide(e, decision)["verdict"])
-    sign_flip = [k for k in ENDPOINTS if np.sign(diffs[0][k]["estimate"]) != np.sign(diffs[1][k]["estimate"])]
-    tolerance_fail = [f"{arm}:{k}" for arm, r in reps.items() for k, ok in r["within_tolerance"].items() if not ok]
-    unstable = bool(sign_flip or tolerance_fail or signals[0] != signals[1])
-    return dict(repeats=reps, differences=diffs, screening_signals=signals, sign_flips=sign_flip,
-                tolerance_failures=tolerance_fail, stable=not unstable,
-                note="Unstable: no superiority judgement." if unstable else "Stable across the same-input repeat.")
+    tol = spec.TOLERANCE["pair"]
+    moved = [k for k in ENDPOINTS if abs(diffs[1][k]["estimate"] - diffs[0][k]["estimate"]) > tol[k]]
+    material = [k for k in ENDPOINTS if np.sign(diffs[0][k]["estimate"]) != np.sign(diffs[1][k]["estimate"])
+                and min(abs(diffs[0][k]["estimate"]), abs(diffs[1][k]["estimate"])) > tol[k]]
+    noise_level = [k for k in ENDPOINTS if np.sign(diffs[0][k]["estimate"]) != np.sign(diffs[1][k]["estimate"])
+                   and k not in material]
+    stable = not moved and not material
+    borderline = stable and signals[0] != signals[1]
+    return dict(differences=diffs, screening_signals=signals, moved_beyond_tolerance=moved, material_sign_flips=material,
+                noise_level_sign_flips=noise_level, tolerance=tol, tolerance_status=spec.TOLERANCE_STATUS,
+                stable=stable, borderline=borderline,
+                note="Unstable: no superiority judgement." if not stable else
+                "Borderline: decision changes within tolerance." if borderline else "Stable across re-execution.")
 
 
-def write_tensorboard(runs, logdir, tag="eval_v1_1"):
-    """runs: list of (iteration, summary). One scalar series per suite/metric/scheme and per category."""
+def calibrate(layout, unit_list, pairs=None, sigmas=spec.TOLERANCE_SIGMAS):
+    """Repeat-tolerance calibration from K >= 3 executions per checkpoint (see the v1.2 calibration method).
+
+    Predicted SDs from per-case within-checkpoint variance s_i^2 (unbiased over K executions):
+      single = sqrt(2 sum w_i^2 s_i^2); double = sqrt(sum w_i^2 s_i^2); pair(A, B) = sqrt(sum w_i^2 (s_Ai^2 + s_Bi^2)).
+    Tolerance = sigmas x max over checkpoints (pairs for 'pair'), rounded up to 0.05 pp. Empirical checks compare
+    all single-execution pairs and all disjoint two-execution splits with the predictions.
+    """
+    from itertools import combinations
+
+    per = {}
+    weights = {s: scoring.case_weights(layout, s, "sqrt") for s in scoring.FULL_SUITES}
+    for u in unit_list:
+        outs = [scoring.outcomes(r) for r in u["raws"]]
+        k = len(outs)
+        if k < 3:
+            raise ValueError("Calibration needs at least 3 executions per checkpoint")
+        res = dict(executions=k, predicted={}, observed={})
+        for key in ENDPOINTS:
+            suite, name = key.split(".")
+            metric = "nr" if name == "NR" else "success"
+            w = weights[suite]
+            x = np.array([o[metric] for o in outs])
+            s2 = np.var(x, 0, ddof=1)
+            vsum = float(np.sum(w**2 * s2))
+            scores = x @ w
+            singles = [scores[i] - scores[j] for i, j in combinations(range(k), 2)]
+            doubles = []
+            for a in combinations(range(k), 2):
+                for b in combinations([i for i in range(k) if i not in a], 2):
+                    if a < b:
+                        doubles.append(scores[list(a)].mean() - scores[list(b)].mean())
+            res["predicted"][key] = dict(single=np.sqrt(2 * vsum), double=np.sqrt(vsum), var_sum=vsum)
+            res["observed"][key] = dict(
+                scores=scores.tolist(),
+                single_sd=float(np.sqrt(np.mean(np.square(singles)))),
+                double_sd=float(np.sqrt(np.mean(np.square(doubles)))) if doubles else None,
+                single_max_abs=float(np.max(np.abs(singles))),
+            )
+        per[u["checkpoint"]] = res
+    names = list(per)
+    pair_sd = {}
+    for a, b in pairs or list(combinations(names, 2)):
+        pair_sd[f"{a} | {b}"] = {k: float(np.sqrt(per[a]["predicted"][k]["var_sum"] + per[b]["predicted"][k]["var_sum"]))
+                                for k in ENDPOINTS}
+
+    def round_up(x):
+        return float(np.ceil(x / 0.05 - 1e-9) * 0.05)
+
+    proposal = {
+        "single": {k: round_up(sigmas * max(per[n]["predicted"][k]["single"] for n in names)) for k in ENDPOINTS},
+        "double": {k: round_up(sigmas * max(per[n]["predicted"][k]["double"] for n in names)) for k in ENDPOINTS},
+        "pair": {k: round_up(sigmas * max(v[k] for v in pair_sd.values())) for k in ENDPOINTS} if pair_sd else None,
+    }
+    exceed = {}
+    for n in names:
+        for k in ENDPOINTS:
+            o = per[n]["observed"][k]
+            exceed[f"{n}:{k}"] = dict(single_max_abs=o["single_max_abs"], single_tolerance=proposal["single"][k],
+                                      observed_over_predicted_single=o["single_sd"] / per[n]["predicted"][k]["single"]
+                                      if per[n]["predicted"][k]["single"] > 0 else None)
+    return dict(per_checkpoint=per, pair_sd=pair_sd, proposal=proposal, checks=exceed, sigmas=sigmas)
+
+
+def _scalar(writer, tag, value, step):
+    if value is not None and np.isfinite(value):
+        writer.add_scalar(tag, value, step)
+
+
+def write_tensorboard(runs, logdir, tag="eval_v1_2"):
+    """runs: list of (iteration, summary). main/ = case-level mean over executions (the main score)."""
     from torch.utils.tensorboard import SummaryWriter
 
     writer = SummaryWriter(str(logdir))
     for iteration, s in sorted(runs, key=lambda x: x[0]):
+        head = f"{tag}/main" if s["mode"] == "main" else f"{tag}/{s['mode']}"
         for suite in scoring.FULL_SUITES:
             for metric in ("nr", "success", "ar"):
                 for scheme, value in s[suite][metric].items():
-                    writer.add_scalar(f"{tag}/{suite}/{metric}_{scheme}", value, iteration)
+                    _scalar(writer, f"{head}/{suite}/{metric}_{scheme}", value, iteration)
             for metric, cats in s[suite]["category"].items():
                 for cat, value in cats.items():
-                    writer.add_scalar(f"{tag}_category/{suite}/{metric}/{cat.replace(' ', '_')}", value, iteration)
+                    _scalar(writer, f"{head}_category/{suite}/{metric}/{cat.replace(' ', '_')}", value, iteration)
         for metric in ("nr", "success"):
-            if s["HS-Cross"][metric] is not None:
-                writer.add_scalar(f"{tag}/HS-Cross/{metric}_sqrt", s["HS-Cross"][metric], iteration)
+            _scalar(writer, f"{head}/HS-Cross/{metric}_sqrt", s["HS-Cross"][metric], iteration)
         for key, value in s["S3"].items():
-            if value["value"] is not None:
-                writer.add_scalar(f"{tag}/S3/{key}_completed", value["value"], iteration)
+            _scalar(writer, f"{head}/S3/{key}_all_success", value["value"], iteration)
         for key, value in s["audit"].items():
-            writer.add_scalar(f"{tag}/audit/{key}", value, iteration)
+            _scalar(writer, f"{head}/audit/{key}", value, iteration)
+        for k, ep in enumerate(s["per_execution"]):
+            for key, value in ep.items():
+                _scalar(writer, f"{tag}/execution_{k + 1}/{key}", value, iteration)
+        if "stability" in s:
+            for name in ("all", "suite:S1", "suite:S2", "suite:HS"):
+                d = s["stability"][name]
+                label = name.replace("suite:", "")
+                for key in ("one_each_pct", "both_fail_pct", "p_fail_again_pct", "failure_jaccard_pct", "nr_absdiff_mean"):
+                    _scalar(writer, f"{tag}/stability/{label}/{key}", d[key], iteration)
+            for key, value in s["consistency"]["diff"].items():
+                _scalar(writer, f"{tag}/stability/execution_diff/{key}", value, iteration)
     writer.close()

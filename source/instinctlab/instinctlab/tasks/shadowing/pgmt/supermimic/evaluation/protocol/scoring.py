@@ -41,6 +41,34 @@ def outcomes(raw):
     )
 
 
+OUTCOME_KEYS = ("success", "nr", "ar", "failed", "tile_exit", "motion_end")
+
+
+def merge(raws):
+    """Case-level combination of independent executions of one checkpoint (the unit of all statistics).
+
+    Outcomes (NR, SR, ...) are the per-case mean over executions, so a start evaluated twice stays one case.
+    all_success marks cases completed in every execution; tracking errors are the per-case mean over
+    executions and are only used where all_success holds (S3).
+    """
+    if not raws:
+        raise ValueError("No executions to merge")
+    outs = [outcomes(r) for r in raws]
+    n = len(outs[0]["nr"])
+    if any(len(o["nr"]) != n for o in outs):
+        raise ValueError("Executions differ in case count")
+    unit = {k: np.mean([o[k] for o in outs], 0) for k in OUTCOME_KEYS}
+    unit["all_success"] = np.all([o["success"] > 0 for o in outs], 0)
+    unit["executions"] = len(raws)
+    for key in raws[0]:
+        if key.startswith(("err_", "world_")) or key in ("root_cm", "root_xy_cm", "anchor_cm"):
+            unit[key] = np.mean([np.asarray(r[key], float) for r in raws], 0)
+    # Unbiased within-case variance across executions (simulation noise), for noise-floor estimates.
+    for k in ("nr", "success"):
+        unit[k + "_var"] = np.var([o[k] for o in outs], 0, ddof=1) if len(outs) > 1 else np.full(n, np.nan)
+    return unit
+
+
 class Layout:
     """Index cases by (clip, cell) for a suite; replicate and start are averaged inside a cell."""
 
@@ -126,6 +154,28 @@ def aggregate(layout, means, counts, suite, scheme="sqrt", clip_multiplicity=Non
                 w = _reweight(layout, w, clip_multiplicity)
         score += u[j] * float(w @ means[:, j])
     return score
+
+
+def case_weights(layout, suite, scheme="sqrt"):
+    """Per-case weights w with aggregate(...) == w @ values for a full suite (non-micro schemes)."""
+    if suite not in FULL_SUITES or scheme == "micro":
+        raise ValueError("Linear case weights exist only for full suites and non-micro schemes")
+    cells = list(suite_cells(suite))
+    cindex = {c.key: j for j, c in enumerate(cells)}
+    u = np.array(list(suite_cells(suite).values()))
+    wc = clip_weights(layout, scheme)
+    ids = layout.members(suite)
+    count = np.zeros((len(layout.clips), len(cells)))
+    pos = []
+    for i in ids:
+        r = layout.rows[i]
+        a, b = layout.clip_index[r["clip"]], cindex[spec.Cell(r["terrain"], r["level"]).key]
+        count[a, b] += 1
+        pos.append((i, a, b))
+    w = np.zeros(len(layout.rows))
+    for i, a, b in pos:
+        w[i] = u[b] * wc[a] / count[a, b]
+    return w
 
 
 def aggregate_partial(layout, means, counts, suite, scheme="sqrt", clip_multiplicity=None):
@@ -278,13 +328,14 @@ def decide(endpoints, decision=spec.DECISION, gates=None):
     return dict(verdict=verdict, noninferiority=checks, improved=sorted(improved), p_improve=p)
 
 
-def both_success_tracking(layout, cand_rows, base_rows, cand_succ, base_succ, key, suite="S3", scheme="sqrt"):
-    """Paired tracking error difference (candidate - baseline, cm) on episodes both arms completed.
+def both_success_tracking(layout, cand_unit, base_unit, key, suite="S3", scheme="sqrt"):
+    """Paired tracking error difference (candidate - baseline, cm) on common successes.
 
-    (clip, cell) without a common success are dropped (never zero-filled); returns aggregate_partial's dict
-    with value None when nothing is evaluable.
+    cand_unit/base_unit: merge() results. A case is a common success when it completed in every execution
+    of both checkpoints; each side's error is its mean over executions. (clip, cell) without a common success
+    are dropped (never zero-filled); returns aggregate_partial's dict, value None when nothing is evaluable.
     """
-    both = (np.asarray(cand_succ) > 0) & (np.asarray(base_succ) > 0)
-    diff = np.asarray(cand_rows[key], float) - np.asarray(base_rows[key], float)
+    both = np.asarray(cand_unit["all_success"], bool) & np.asarray(base_unit["all_success"], bool)
+    diff = np.asarray(cand_unit[key], float) - np.asarray(base_unit[key], float)
     means, counts = layout.cell_means(np.where(both, diff, 0.0), suite, both)
     return aggregate_partial(layout, means, counts, suite, scheme)

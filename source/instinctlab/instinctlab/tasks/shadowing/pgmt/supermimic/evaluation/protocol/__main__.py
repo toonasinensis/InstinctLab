@@ -1,5 +1,5 @@
 """python -m instinctlab.tasks.shadowing.pgmt.supermimic.evaluation.protocol
-{starts,run,summarize,compare,repeat,tensorboard,selfcheck}"""
+{starts,run,selfcheck,summarize,compare,repeat,stability,calibrate,tensorboard}"""
 
 import argparse
 import json
@@ -7,7 +7,9 @@ from pathlib import Path
 
 
 def _dump(path, obj):
-    text = json.dumps(obj, indent=2, default=str)
+    from .report import jsonable
+
+    text = json.dumps(obj, indent=2, default=jsonable)
     if path:
         Path(path).write_text(text + "\n")
     return text
@@ -29,11 +31,11 @@ def main(argv=None):
         q.add_argument("--device")
         q.add_argument("--clips", nargs="+", help="Screening only: evaluate whole clips by name")
 
-    r = sub.add_parser("run", help="Evaluate checkpoints on one replicate of the start table (needs the simulator)")
+    r = sub.add_parser("run", help="One execution per checkpoint on one replicate (needs the simulator)")
     sim_args(r)
-    r.add_argument("--replicate", type=int, required=True, help="0 = unperturbed (main table), 1 = 1 cm spawn offset")
+    r.add_argument("--replicate", type=int, required=True, help="0 = unperturbed (main), 1 = 1 cm spawn offset")
     r.add_argument("--checkpoint", required=True, type=Path, nargs="+")
-    r.add_argument("--output", required=True, type=Path, help="One subdirectory per checkpoint is created")
+    r.add_argument("--output", required=True, type=Path, help="One fresh subdirectory per checkpoint is created")
     r.add_argument("--labels", nargs="+", help="Subdirectory names, one per checkpoint (default: checkpoint stems)")
     k = sub.add_parser("selfcheck", help="Noise / first-action invariance check on one batch (needs the simulator)")
     sim_args(k)
@@ -44,34 +46,43 @@ def main(argv=None):
     k.add_argument("--steps", type=int, default=50)
     k.add_argument("--output", required=True, type=Path)
 
-    def table_args(q):
+    def table_args(q, executions=True):
         q.add_argument("--starts", required=True, type=Path)
         q.add_argument("--output", type=Path)
+        if executions:
+            q.add_argument("--executions", type=int, default=None,
+                           help="Executions per checkpoint (default: the protocol's main count; 1 = single-run debug)")
 
-    m = sub.add_parser("summarize", help="Weighted scores and breakdowns of evaluated checkpoints")
+    m = sub.add_parser("summarize", help="Main scores, per-execution scores, diagnostics, breakdowns")
     table_args(m)
-    m.add_argument("--runs", required=True, type=Path, nargs="+")
-    m.add_argument("--historical", action="store_true", help="Allow runs without v1.1 metadata (descriptive only)")
+    m.add_argument("--runs", required=True, type=Path, nargs="+", help="Execution directories (grouped by checkpoint)")
+    m.add_argument("--historical", action="store_true", help="Describe pre-v1.2 runs one by one (never comparable)")
     c = sub.add_parser("compare", help="Paired candidate-vs-baseline comparison")
     table_args(c)
     c.add_argument("--mode", choices=("screening", "formal"), default="screening")
-    c.add_argument("--budget", type=int, help="Formal: training budget; the groups must hold its last 3 checkpoints")
+    c.add_argument("--budget", type=int, help="Formal: training budget; groups must hold its last 3 checkpoints")
     c.add_argument("--baseline", action="append", nargs="+", required=True, type=Path,
-                   help="One occurrence per training seed: that seed's checkpoint run directories")
+                   help="One occurrence per training seed: all execution directories of that seed's checkpoints")
     c.add_argument("--candidate", action="append", nargs="+", required=True, type=Path)
     c.add_argument("--gates", nargs="*", help="Screening only: non-inferiority gates to apply (default all)")
-    e = sub.add_parser("repeat", help="Same-input repeat (or perturbed replicate) of the same model; or stability")
-    table_args(e)
-    e.add_argument("--first", required=True, type=Path, nargs="+", help="Run dir, or baseline and candidate run dirs")
-    e.add_argument("--second", required=True, type=Path, nargs="+", help="Their repeats, same order")
-    e.add_argument("--allow-replicate-mix", action="store_true", help="Compare replicate 0 against replicate 1")
-    t = sub.add_parser("tensorboard", help="Write per-iteration scalars for a series of checkpoint runs")
+    e = sub.add_parser("repeat", help="Execution-to-execution diagnostics of checkpoints (two executions each)")
+    table_args(e, executions=False)
+    e.add_argument("--runs", required=True, type=Path, nargs="+")
+    e.add_argument("--allow-replicate-mix", action="store_true", help="Pair replicate 0 with replicate 1 position-wise")
+    st = sub.add_parser("stability", help="Two independent main comparisons of the same baseline and candidate")
+    table_args(st, executions=False)
+    for name in ("baseline", "candidate", "baseline2", "candidate2"):
+        st.add_argument(f"--{name}", required=True, type=Path, nargs="+")
+    cal = sub.add_parser("calibrate", help="Repeat-tolerance calibration from >= 3 executions per checkpoint")
+    table_args(cal, executions=False)
+    cal.add_argument("--runs", required=True, type=Path, nargs="+")
+    t = sub.add_parser("tensorboard", help="Write per-iteration scalars for a series of checkpoints")
     table_args(t)
     t.add_argument("--logdir", required=True, type=Path)
     t.add_argument("--runs", required=True, type=Path, nargs="+")
     args = p.parse_args(argv)
 
-    from . import report, scoring, starts
+    from . import report, scoring, spec, starts
 
     if args.command == "starts":
         rows, meta = starts.build(args.manifest)
@@ -83,75 +94,86 @@ def main(argv=None):
         run(args, table, table_meta)
         return
 
-    def load(d, strict=True):
-        return report.load_run(d, table, table_meta, strict=strict)
+    def load_units(dirs, executions=None, mix=False):
+        loaded = [report.load_run(d, table, table_meta) for d in dirs]
+        if not mix:
+            report.check_comparable([m for m, _, _ in loaded])
+        return report.units(loaded, executions or spec.MAIN_EXECUTIONS)
 
     if args.command == "summarize":
         out = {}
-        for d in args.runs:
-            meta, raw, rows = load(d, strict=not args.historical)
-            if rows is None:
-                rows = starts.subset(table, meta.get("clips"), meta.get("replicate"))
+        if args.historical:
+            for d in args.runs:
+                meta, raw, rows = report.load_run(d, table, table_meta, strict=False)
+                rows = rows or starts.subset(table, meta.get("clips"), meta.get("replicate"))
                 if len(rows) != len(raw["reward"]):
                     raise SystemExit(f"{d}: historical run cannot be matched to this table")
-            s = report.summary(scoring.Layout(rows), raw)
-            s["historical"] = bool(meta.get("historical"))
-            (Path(d) / "summary.json").write_text(json.dumps(s, indent=2) + "\n")
-            out[str(d)] = {k: dict(nr=s[k]["nr"]["sqrt"], success=s[k]["success"]["sqrt"]) for k in scoring.FULL_SUITES}
-            out[str(d)]["HS-Cross"] = dict(nr=s["HS-Cross"]["nr"], success=s["HS-Cross"]["success"])
-        print(_dump(args.output, out))
+                s = report.summary(scoring.Layout(rows), [raw])
+                s["historical"] = bool(meta.get("historical"))
+                out[str(d)] = s
+        else:
+            for u in load_units(args.runs, args.executions):
+                s = report.summary(scoring.Layout(u["rows"]), u["raws"])
+                s["checkpoint"], s["iteration"] = u["checkpoint"], u["iteration"]
+                s["execution_ids"] = [m["execution_id"] for m in u["meta"]]
+                s["replicate"] = u["meta"][0]["replicate"]
+                out[f"{u['checkpoint']}#replicate{s['replicate']}"] = s
+        _dump(args.output, out)
+        print(_dump(None, {k: {q: dict(nr=v[q]["nr"]["sqrt"], success=v[q]["success"]["sqrt"])
+                               for q in scoring.FULL_SUITES} for k, v in out.items()}))
     elif args.command == "compare":
-        def arm(groups):
-            raws, metas, rows = [], [], None
-            for group in groups:
-                loaded = [load(d) for d in group]
-                metas.append([m for m, _, _ in loaded])
-                raws.append([r for _, r, _ in loaded])
-                rows = rows or loaded[0][2]
-            return raws, metas, rows
-
-        base, bm, rows = arm(args.baseline)
-        cand, cm, _ = arm(args.candidate)
-        verdict, tab = report.compare(scoring.Layout(rows), base, cand, bm, cm, mode=args.mode, budget=args.budget,
-                                      gates=args.gates)
+        executions = args.executions or spec.MAIN_EXECUTIONS
+        base = [load_units(g, executions) for g in args.baseline]
+        cand = [load_units(g, executions) for g in args.candidate]
+        verdict, tab = report.compare(scoring.Layout(base[0][0]["rows"]), base, cand, mode=args.mode,
+                                      budget=args.budget, gates=args.gates)
         print(_dump(args.output, dict(verdict=verdict, table=tab)))
     elif args.command == "repeat":
-        if len(args.first) != len(args.second) or len(args.first) not in (1, 2):
-            raise SystemExit("--first/--second: one run each, or baseline and candidate each")
-        first = [load(d) for d in args.first]
-        second = [load(d) for d in args.second]
-        for a, b in zip(first, second):
-            if a[0]["checkpoint_sha256"] != b[0]["checkpoint_sha256"]:
-                raise SystemExit("A repeat must use the same checkpoint")
-            keys = report.MATCH if not args.allow_replicate_mix else ("table_sha256", "clips", "cases", "eval_seed",
-                                                                       "num_envs", "config_fingerprint")
-            for key in keys:
-                if a[0][key] != b[0][key]:
-                    raise SystemExit(f"Repeat inputs differ in {key}")
-            for key in report.SYSTEM_MATCH:
-                if a[0]["system"].get(key) != b[0]["system"].get(key):
-                    raise SystemExit(f"Repeat inputs differ in system.{key}")
-        if len(first) == 2:
-            report.check_comparable([first[0][0], first[1][0]])
-            report.check_comparable([second[0][0], second[1][0]])
-        layout = scoring.Layout(first[0][2])
-        if args.allow_replicate_mix:
-            # Replicates share (clip, frame, terrain, level) order but not case ids: compare position-wise.
-            for a, b in zip(first, second):
-                ka = [(r["clip"], r["frame"], r["terrain"], r["level"]) for r in a[2]]
-                kb = [(r["clip"], r["frame"], r["terrain"], r["level"]) for r in b[2]]
-                if ka != kb:
+        loaded = [report.load_run(d, table, table_meta) for d in args.runs]
+        groups = {}
+        for item in loaded:
+            groups.setdefault(item[0]["checkpoint_sha256"], []).append(item)
+        out = {}
+        for items in groups.values():
+            if len(items) != 2:
+                raise SystemExit("repeat needs exactly two executions per checkpoint")
+            (ma, ra, rows_a), (mb, rb, rows_b) = items
+            report.check_independent([ma, mb])
+            if args.allow_replicate_mix:
+                key = lambda rows: [(r["clip"], r["frame"], r["terrain"], r["level"]) for r in rows]
+                if key(rows_a) != key(rows_b):
                     raise SystemExit("Replicates do not line up start by start")
-        if len(first) == 1:
-            out = report.repeatability(layout, first[0][1], second[0][1])
-        else:
-            out = report.stability(layout, [first[0][1], second[0][1]], [first[1][1], second[1][1]])
+            else:
+                report.check_comparable([ma, mb])
+            layout = scoring.Layout(rows_a)
+            out[f"{ma['checkpoint']}#r{ma['replicate']}-r{mb['replicate']}"] = dict(
+                consistency=report.execution_consistency(layout, [ra, rb]),
+                diagnostics=report.diagnostics(layout, ra, rb),
+                execution_ids=[ma["execution_id"], mb["execution_id"]],
+            )
+        print(_dump(args.output, out))
+    elif args.command == "stability":
+        first = [load_units(getattr(args, n))[0] for n in ("baseline", "candidate")]
+        second = [load_units(getattr(args, n))[0] for n in ("baseline2", "candidate2")]
+        metas = [m for u in first + second for m in u["meta"]]
+        report.check_comparable(metas)
+        report.check_independent(metas)
+        out = report.stability(scoring.Layout(first[0]["rows"]), first, second)
+        print(_dump(args.output, out))
+    elif args.command == "calibrate":
+        loaded = [report.load_run(d, table, table_meta) for d in args.runs]
+        report.check_comparable([m for m, _, _ in loaded])
+        report.check_independent([m for m, _, _ in loaded])
+        groups = {}
+        for item in loaded:
+            groups.setdefault(item[0]["checkpoint_sha256"], []).append(item)
+        unit_list = [dict(checkpoint=items[0][0]["checkpoint"], raws=[r for _, r, _ in items]) for items in groups.values()]
+        out = report.calibrate(scoring.Layout(loaded[0][2]), unit_list)
+        out["execution_ids"] = {items[0][0]["checkpoint"]: [m["execution_id"] for m, _, _ in items] for items in groups.values()}
         print(_dump(args.output, out))
     elif args.command == "tensorboard":
-        runs = []
-        for d in args.runs:
-            meta, raw, rows = load(d)
-            runs.append((meta["iteration"], report.summary(scoring.Layout(rows), raw)))
+        runs = [(u["iteration"], report.summary(scoring.Layout(u["rows"]), u["raws"]))
+                for u in load_units(args.runs, args.executions)]
         report.write_tensorboard(runs, args.logdir)
 
 
