@@ -17,6 +17,7 @@ from instinctlab.tasks.shadowing.pgmt.analytic_foot_rewards import AnalyticFootR
 from instinctlab.tasks.shadowing.pgmt.foot_rewards import FootContactRewards
 from instinctlab.tasks.shadowing.pgmt.heightfield import HeightField
 
+from ...models.restored_cnn import CnnActor
 from ..config import DISTRIBUTED_CUDA_GRAPH_FLAGS, from_dict
 from ..distributed import world_size
 from ..envs.pgmt_world_model_env import PGMTWorldModelEnv
@@ -174,7 +175,11 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             reference_frames,
             cfg["termination_softness"],
         )
-        width = mdp.observation_layout.width + layout.feature_width + context.shape[-1] + mdp.critic_context_width
+        if isinstance(actor, CnnActor):
+            # Term-major history ends with the most recent action. Keep all references and the scan.
+            mdp.value_start = mdp.proprio_size - layout.joints
+        observation_width = mdp.observation_layout.width - mdp.value_start
+        width = observation_width + layout.feature_width + context.shape[-1] + mdp.critic_context_width
         with torch.random.fork_rng(devices=[device]):
             torch.manual_seed(cfg["seed"] + options.seeds.value)
             value = Value(width, options.policy.critic_hidden).to(device)

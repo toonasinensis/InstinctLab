@@ -16,6 +16,8 @@ from ..pgmt_sim_context import ordinary
 
 
 class PGMTMDP:
+    value_start = 0
+
     def __init__(self, rewards, normalizer, dynamics, history_length, reference_frames, softness):
         self.rewards, self.normalizer, self.dynamics = rewards, normalizer, dynamics
         self.command = c = rewards.command
@@ -215,7 +217,7 @@ class PGMTMDP:
         xi = (xi - norm.mean[-xi.shape[-1] :]) / norm.std()[-xi.shape[-1] :]
         return torch.cat(
             (
-                self.normalizer(observation),
+                self.normalizer(observation)[..., self.value_start :],
                 features,
                 xi,
                 (support - state[:, 2])[:, None],
