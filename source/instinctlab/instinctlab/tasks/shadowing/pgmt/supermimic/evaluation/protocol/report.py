@@ -140,19 +140,24 @@ def check_independent(metas):
         raise ValueError("Two executions have byte-identical results: a copied result cannot count as a repeat")
 
 
-def units(loaded, executions=spec.MAIN_EXECUTIONS):
-    """Group loaded executions (meta, raw, rows) by checkpoint. Each checkpoint needs exactly `executions`."""
+def by_checkpoint(loaded):
     groups = {}
     for item in loaded:
         groups.setdefault(item[0]["checkpoint_sha256"], []).append(item)
+    return groups
+
+
+def units(loaded, executions=spec.MAIN_EXECUTIONS):
+    """Merge exactly `executions` independent runs of each checkpoint."""
     out = []
-    for sha, items in groups.items():
+    for sha, items in by_checkpoint(loaded).items():
         if len(items) != executions:
             raise ValueError(f"checkpoint {items[0][0]['checkpoint']}: {len(items)} executions, expected {executions}")
-        check_independent([m for m, _, _ in items])
-        out.append(dict(meta=[m for m, _, _ in items], raws=[r for _, r, _ in items], rows=items[0][2],
-                        unit=scoring.merge([r for _, r, _ in items]), checkpoint_sha256=sha,
-                        iteration=items[0][0]["iteration"], checkpoint=items[0][0]["checkpoint"]))
+        metas = [m for m, _, _ in items]
+        raws = [r for _, r, _ in items]
+        check_independent(metas)
+        out.append(dict(meta=metas, raws=raws, rows=items[0][2], unit=scoring.merge(raws),
+                        checkpoint_sha256=sha, iteration=metas[0]["iteration"], checkpoint=metas[0]["checkpoint"]))
     return sorted(out, key=lambda u: u["iteration"])
 
 
@@ -238,14 +243,11 @@ def _phase_scores(rows, ids, selected, unit, baseline):
         row = dict(cases=len(group), common=len(keep))
         for metric in ("nr", "success", *ERRORS):
             sample = keep if metric in ERRORS else group
-            def mean(u):
-                return float(np.mean(u[metric][sample])) if sample else None
-
-            value = mean(unit)
+            value = float(np.mean(unit[metric][sample])) if sample else None
             if baseline is None:
                 row[metric] = value
             else:
-                ref = mean(baseline)
+                ref = float(np.mean(baseline[metric][sample])) if sample else None
                 row[metric] = dict(baseline=ref, candidate=value, delta=value - ref if sample else None)
         result[name] = row
     return dict(eligible_hs=len(ids), **result)
@@ -335,9 +337,10 @@ def calibration_checks(result, metas):
     """Apply the pre-registered v1.3 rule to validated, comparable and independent executions."""
     per = list(result["per_checkpoint"].values())
     scope = calibration_scope(metas[0])
+    full_cases = sum(spec.CLIP_COUNTS.values()) * sum(n for _, n in starts.cells_with_starts())
     eligible = (
         scope["version"] == spec.VERSION and scope["system"]["gpu_uuid"] and scope["replicate"] == 0
-        and scope["clips"] is None and scope["cases"] == 33280 and len(metas) == 18
+        and scope["clips"] is None and scope["cases"] == full_cases and len(metas) == 18
         and len({m["checkpoint_sha256"] for m in metas}) == len(per) == 3
         and all(r["executions"] == 6 for r in per)
     )
@@ -353,11 +356,11 @@ def calibration_checks(result, metas):
         ratios[key] = float(np.sqrt(np.mean(squared))) if len(squared) == len(per) else None
     passed = eligible and exceed <= 3 and all(v is not None and 0.6 <= v <= 1.5 for v in ratios.values())
     return dict(scope=scope, pooled_ratio=ratios, exceed=exceed,
-                status="calibrated-single-machine" if passed else "provisional")
+                status=spec.CALIBRATED_STATUS if passed else "provisional")
 
 
 def checked_tolerances(calibration, metas):
-    if calibration.get("status") != "calibrated-single-machine":
+    if calibration.get("status") != spec.CALIBRATED_STATUS:
         raise ValueError("Calibration did not pass the pre-registered checks")
     for meta in metas:
         if meta["version"] != spec.VERSION or calibration.get("scope") != calibration_scope(meta):
@@ -384,7 +387,7 @@ def execution_consistency(layout, raws, *, tolerances=None):
         return dict(diff=diff, tolerance=None, tolerance_status=spec.TOLERANCE_STATUS,
                     within_tolerance=None, consistent=None)
     within = {k: bool(abs(diff[k]) <= tol["single"][k]) for k in ENDPOINTS}
-    return dict(diff=diff, tolerance=tol["single"], tolerance_status="calibrated-single-machine",
+    return dict(diff=diff, tolerance=tol["single"], tolerance_status=spec.CALIBRATED_STATUS,
                 within_tolerance=within, consistent=all(within.values()))
 
 
@@ -675,7 +678,7 @@ def stability(layout, first, second, decision=spec.DECISION, *, tolerances=None)
     borderline = stable and signals[0] != signals[1]
     return dict(differences=diffs, screening_signals=signals, moved_beyond_tolerance=moved,
                 double_within_tolerance=double_checks, material_sign_flips=material,
-                noise_level_sign_flips=noise_level, tolerance=tol, tolerance_status="calibrated-single-machine",
+                noise_level_sign_flips=noise_level, tolerance=tol, tolerance_status=spec.CALIBRATED_STATUS,
                 stable=stable, borderline=borderline,
                 note="Unstable: no superiority judgement." if not stable else
                 "Borderline: decision changes within tolerance." if borderline else "Stable across re-execution.")

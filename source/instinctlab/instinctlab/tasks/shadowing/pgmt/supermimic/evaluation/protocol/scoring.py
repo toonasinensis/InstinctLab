@@ -1,7 +1,5 @@
 """Episode outcomes, weighted aggregates and paired comparison. Pure numpy; no simulator."""
 
-import math
-
 import numpy as np
 
 from . import spec

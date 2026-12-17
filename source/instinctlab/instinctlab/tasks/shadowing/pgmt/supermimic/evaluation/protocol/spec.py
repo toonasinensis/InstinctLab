@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 VERSION = "superpgmt-eval-v1.3"
 V12 = "superpgmt-eval-v1.2"
 V12_EXECUTION_HASH = "f752813a4655688884cd262cf8703953220be5a01edc2af868436f0a40e01888"
-# v1.3: nested sampling and a reference-only Fall Recovery diagnostic.
+# v1.3: nested sampling, six reference-motion diagnostics and device-specific calibration.
 # v1.2 (2026-12-17): main score = case-level mean of two independent unperturbed executions; execution
 # identity (execution_id, output hashes, link/copy guards); stability diagnostics; repeat tolerances
 # recalibrated for single, double and paired-difference comparisons; execution-only spec hash so that
@@ -131,10 +131,9 @@ TABLE_COMPATIBLE = {"superpgmt-eval-v1.1": "f6692265e9ff3e6cf14648879323a0ba1da6
 # Each is 3 x the largest predicted SD over the calibration checkpoints, rounded up to 0.05 pp
 # (calibration method and data: eval-v12-20261217/calibration). They are not algorithm margins.
 TOLERANCE_ENDPOINTS = ("S1.NR", "S2.NR", "HS.NR", "S1.SR", "S2.SR", "HS.SR")
-# Calibrated 2026-12-17 (K=6 executions of Base 200k, L3b 100k, R6c 20k; RTX 4090, driver 550, 1536 envs).
-# Valid for that machine configuration only; other machines need their own calibration.
 TOLERANCE_STATUS = "uncalibrated"
-V12_TOLERANCE_STATUS = "calibrated-single-machine"
+CALIBRATED_STATUS = "calibrated-single-machine"
+# Archived v1.2 table only. New runs load the matching calibration at analysis time.
 TOLERANCE = {
     "single": {"S1.NR": 0.25, "S2.NR": 0.35, "HS.NR": 0.6, "S1.SR": 0.55, "S2.SR": 0.9, "HS.SR": 1.55},
     "double": {"S1.NR": 0.2, "S2.NR": 0.25, "HS.NR": 0.45, "S1.SR": 0.4, "S2.SR": 0.65, "HS.SR": 1.1},
