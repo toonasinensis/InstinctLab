@@ -90,7 +90,7 @@
 2. 四项均通过后，S1.NR、S1.SR、S2.SR 至少一项通过单侧改善检验（Holm 校正，α = 0.05），且该项在每个种子上均为正，才满足正式采纳规则。其余情况为证据不足。
 3. S3 全身误差增加超过 0.3 cm、没有共同成功样本，或某一动作类 S1 成功率在每个种子均下降超过 2 pp，会提示人工复核。
 
-**仿真复测容差与算法门槛分开。** v1.3 尚未按新表标定复测容差，当前输出执行差值，稳定性状态为空。旧版单机容差仅供旧版复算。算法门槛继续计算，不能用未标定的复测结果证明稳定。
+**仿真复测容差与算法门槛分开。** v1.3 在分析时显式加载本机标定结果。未提供标定时仍计算算法门槛和复测差值，稳定性状态为空。旧版单机容差仅供旧版结果复算。
 
 ## 7. 执行与验收
 
@@ -106,10 +106,31 @@
 
 主评和复测分别保存到独立目录。旧表仅用于读回旧结果，不能和新表混配。专项在单模型报告的 `motion_phases_hs` 和成对报告的 `verdict.hard_motion[].motion_phases_hs` 中，保留 `fall_recovery_hs` 兼容字段。
 
-### 合并前核对清单
+
+### 标定和复测
+
+选定三个未参与筛选的 checkpoint，每个独立运行六遍无偏移全表。事先固定设备、环境、起点、评测种子、并行环境数和模型顺序。以下目录为示例，执行目录均须包含同一次运行的 `protocol.json` 和 `episodes.npz`。
+
+```bash
+P=instinctlab.tasks.shadowing.pgmt.supermimic.evaluation.protocol
+python -m "$P" calibrate --starts starts --runs calibration/exec{1..6}/{a,b,c} --output calibration.json
+python -m "$P" compare --starts starts --calibration calibration.json --mode screening \
+    --baseline main_e{1,2}/base --candidate main_e{1,2}/candidate --output compare.json
+python -m "$P" stability --starts starts --calibration calibration.json \
+    --baseline main_e{1,2}/base --candidate main_e{1,2}/candidate \
+    --baseline2 main_e{3,4}/base --candidate2 main_e{3,4}/candidate --output stability.json
+```
+
+- 对每个指标，用六次执行估计起点内样本方差，乘起点权重的平方后求和得到 V。单次之差、两次均值之差、两组模型差值的复测标准差分别为 √(2V)、√V、√(V₁ + V₂)。各取跨模型或模型对的最大值乘 3，再向上取整到 0.05 pp。
+- 只有 18 遍全部有效、各指标实测与预测标准差比值的跨模型均方根均在 [0.6, 1.5]、270 个单次差值中至多 3 个超限，才标记 `calibrated-single-machine`。其余为 `provisional`，不能传给 `--calibration`。
+- `summarize`、`repeat`、`compare`、`stability` 和 `tensorboard` 接受 `--calibration`。设备 UUID、软件栈、表、批次、配置或初始状态不匹配时拒用。1 cm 偏移不使用主评标定。
+- 主成绩只用第 1、2 遍。第 3、4 遍单独比较，不能挑选或补入主成绩。单次、两遍均值的超限情况分别报告。稳定性按配对差复测判定，差值移动超限或明显反向时判不稳定。容差内发生判定切换时标记临界。
+- 审计字段 `first_step_failures` 为每遍首步失败数的均值，用于检查出生即失败的起点，不从分母删除。
+
+### 验收范围
 
 - [x] 核对 40 条动作的起点数、集合嵌套、六类参考标签和起点表哈希。
 - [x] 用历史 50k 记录复算，确认增设专项不改变原有总体成绩。旧数据不代表新版加密全表成绩。
-- [ ] 在真实 GPU 上验证 v1.3 全表从执行、重复、汇总、配对到 TensorBoard 的完整流程。
-- [ ] 用独立校准模型重新标定 v1.3 的单次、两次均值和配对差容差，记录适用硬件与执行设置。
+- [x] 在真实 GPU 上验证 v1.3 全表从执行、重复、汇总、配对到 TensorBoard 的完整流程。
+- [x] 用独立校准模型重新标定 v1.3 的单次、两次均值和配对差容差，记录适用硬件与执行设置。
 - [ ] 正式替换算法基线前，按匹配训练种子和 checkpoint 要求完成正式比较。评测工具合入与更换算法基线是两个独立决定。

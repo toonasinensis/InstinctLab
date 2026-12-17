@@ -864,3 +864,34 @@ def test_fight_and_paired_phase_coverage():
     assert r["all"]["cases"] == r["subgroups"]["fast"]["all"]["cases"] == 4
     assert r["subgroups"]["turn"]["all"]["success"]["delta"] == -100
     assert r["all"]["err_all_cm"]["delta"] is None
+
+
+def test_dense_repeat_tolerances_require_matching_validated_calibration():
+    meta = dict.fromkeys(report.MATCH, "same")
+    meta.update(version=spec.VERSION, system={"gpu_uuid": "test-card"}, cases=33280, clips=None, replicate=0)
+    metas = [dict(meta, checkpoint_sha256=str(i // 6)) for i in range(18)]
+    keys = report.ENDPOINTS
+    per = dict(executions=6, predicted={k: dict(single=1.0) for k in keys},
+               observed={k: dict(single_sd=1.0, scores=[1, 2, 1, 2, 1, 2]) for k in keys})
+    result = dict(per_checkpoint={str(i): per for i in range(3)},
+                  proposal={kind: dict.fromkeys(keys, 3.0) for kind in ("single", "double", "pair")})
+    result.update(report.calibration_checks(result, metas))
+    assert result["status"] == "calibrated-single-machine" and result["exceed"] == 0
+    tol = report.checked_tolerances(result, [meta])
+    for changes in (dict(num_envs=1234), dict(replicate=1), dict(system={"gpu_uuid": "other"}), dict(table_sha256="new")):
+        with pytest.raises(ValueError, match="scope"):
+            report.checked_tolerances(result, [meta, dict(meta, **changes)])
+    assert report.calibration_checks(result, metas[:-1])["status"] == "provisional"
+    per["observed"]["HS.SR"]["single_sd"] = 1.51
+    assert report.calibration_checks(result, metas)["status"] == "provisional"
+    per["observed"]["HS.SR"].update(single_sd=1.0, scores=[1, 2, 1, 2, 1, 6])
+    result.update(report.calibration_checks(result, metas))
+    assert result["status"] == "provisional" and result["exceed"] == 15
+    with pytest.raises(ValueError, match="pre-registered"):
+        report.checked_tolerances(result, [meta])
+
+    rows = [dict(r, fall_cycle=False) for r in two_clip_rows()]
+    layout = scoring.Layout(rows)
+    a = exec_raw(np.full(len(rows), 500), np.zeros(len(rows), bool))
+    assert report.execution_consistency(layout, [a, a])["consistent"] is None
+    assert report.execution_consistency(layout, [a, a], tolerances=tol)["consistent"] is True

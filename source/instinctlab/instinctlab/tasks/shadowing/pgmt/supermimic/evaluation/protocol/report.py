@@ -7,6 +7,7 @@ spec.MAIN_EXECUTIONS independent unperturbed executions; single-execution units 
 import hashlib
 import json
 import os
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -279,7 +280,7 @@ def fall_recovery(layout, unit, baseline=None):
     return phase_report(layout, unit, baseline).get("Fall Recovery")
 
 
-def summary(layout, raws):
+def summary(layout, raws, *, tolerances=None):
     """Main (case-level mean over executions) scores, per-execution scores and, for two executions, diagnostics."""
     unit = scoring.merge(raws)
     out = dict(executions=len(raws), mode="main" if len(raws) == spec.MAIN_EXECUTIONS else "single-debug"
@@ -292,6 +293,8 @@ def summary(layout, raws):
         tile_exit_pct=float(unit["tile_exit"].mean()),
         motion_end_pct=float(unit["motion_end"].mean()),
         failed_pct=float(unit["failed"].mean()),
+        first_step_failures=float(np.mean([np.count_nonzero((r["steps"] == 1) & r["failed"].astype(bool))
+                                           for r in raws])),
         cases=len(layout.rows),
     )
     for suite in scoring.FULL_SUITES:
@@ -316,21 +319,72 @@ def summary(layout, raws):
                               definition="cases completed in every execution; error = mean over executions")
     out["per_execution"] = [endpoint_values(layout, scoring.outcomes(r)) for r in raws]
     if len(raws) == 2:
-        out["consistency"] = execution_consistency(layout, raws)
+        out["consistency"] = execution_consistency(layout, raws, tolerances=tolerances)
         out["stability"] = diagnostics(layout, raws[0], raws[1])
     out["breakdown"] = breakdown(layout, unit)
     return out
 
 
-def execution_consistency(layout, raws):
+def calibration_scope(meta):
+    """Reuse a calibration only for the same input table, batch layout, device and simulator stack."""
+    system = {key: meta["system"].get(key) for key in (*SYSTEM_MATCH, "isaaclab")}
+    return dict(system=system, **{key: meta[key] for key in ("version", *MATCH)})
+
+
+def calibration_checks(result, metas):
+    """Apply the pre-registered v1.3 rule to validated, comparable and independent executions."""
+    per = list(result["per_checkpoint"].values())
+    scope = calibration_scope(metas[0])
+    eligible = (
+        scope["version"] == spec.VERSION and scope["system"]["gpu_uuid"] and scope["replicate"] == 0
+        and scope["clips"] is None and scope["cases"] == 33280 and len(metas) == 18
+        and len({m["checkpoint_sha256"] for m in metas}) == len(per) == 3
+        and all(r["executions"] == 6 for r in per)
+    )
+    ratios, exceed = {}, 0
+    for key in ENDPOINTS:
+        squared = []
+        for r in per:
+            observed, predicted = r["observed"][key], r["predicted"][key]["single"]
+            if predicted > 0:
+                squared.append((observed["single_sd"] / predicted) ** 2)
+            exceed += sum(abs(a - b) > result["proposal"]["single"][key]
+                          for a, b in combinations(observed["scores"], 2))
+        ratios[key] = float(np.sqrt(np.mean(squared))) if len(squared) == len(per) else None
+    passed = eligible and exceed <= 3 and all(v is not None and 0.6 <= v <= 1.5 for v in ratios.values())
+    return dict(scope=scope, pooled_ratio=ratios, exceed=exceed,
+                status="calibrated-single-machine" if passed else "provisional")
+
+
+def checked_tolerances(calibration, metas):
+    if calibration.get("status") != "calibrated-single-machine":
+        raise ValueError("Calibration did not pass the pre-registered checks")
+    for meta in metas:
+        if meta["version"] != spec.VERSION or calibration.get("scope") != calibration_scope(meta):
+            raise ValueError("Calibration scope differs from the evaluation table, execution settings or hardware")
+    tol = calibration["proposal"]
+    for kind in ("single", "double", "pair"):
+        if not tol.get(kind) or set(tol[kind]) != set(ENDPOINTS) or not all(
+            np.isfinite(v) and v > 0 for v in tol[kind].values()
+        ):
+            raise ValueError(f"Invalid calibration tolerance for {kind}")
+    return tol
+
+
+def _tolerances(layout, calibration):
+    return calibration if "fall_cycle" in layout.rows[0] else spec.TOLERANCE
+
+
+def execution_consistency(layout, raws, *, tolerances=None):
     """|execution 1 - execution 2| per endpoint against the single-execution tolerance."""
     a, b = (endpoint_values(layout, scoring.outcomes(r)) for r in raws[:2])
     diff = {k: b[k] - a[k] for k in ENDPOINTS}
-    if "fall_cycle" in layout.rows[0]:
+    tol = _tolerances(layout, tolerances)
+    if tol is None:
         return dict(diff=diff, tolerance=None, tolerance_status=spec.TOLERANCE_STATUS,
                     within_tolerance=None, consistent=None)
-    within = {k: bool(abs(diff[k]) <= spec.TOLERANCE["single"][k]) for k in ENDPOINTS}
-    return dict(diff=diff, tolerance=spec.TOLERANCE["single"], tolerance_status=spec.V12_TOLERANCE_STATUS,
+    within = {k: bool(abs(diff[k]) <= tol["single"][k]) for k in ENDPOINTS}
+    return dict(diff=diff, tolerance=tol["single"], tolerance_status="calibrated-single-machine",
                 within_tolerance=within, consistent=all(within.values()))
 
 
@@ -420,7 +474,7 @@ def formal_checks(baseline_metas, candidate_metas, budget):
         raise ValueError("Not a formal comparison: " + "; ".join(problems))
 
 
-def compare(layout, baseline, candidate, mode="screening", budget=None, gates=None, decision=spec.DECISION):
+def compare(layout, baseline, candidate, mode="screening", budget=None, gates=None, decision=spec.DECISION, *, tolerances=None):
     """baseline/candidate: list over matched training seeds of lists of units (see units())."""
     if len(baseline) != len(candidate):
         raise ValueError("Baseline and candidate need the same number of seed groups")
@@ -491,7 +545,7 @@ def compare(layout, baseline, candidate, mode="screening", budget=None, gates=No
     elif t["value"] > decision.review_tracking_cm:
         review.append(f"both-success tracking error {t['value']:+.2f} cm")
     floor = noise_floor(layout, baseline, candidate) if executions > 1 else None
-    consistency = [execution_consistency(layout, u["raws"]) for u in all_units] if executions == 2 else []
+    consistency = [execution_consistency(layout, u["raws"], tolerances=tolerances) for u in all_units] if executions == 2 else []
     if any(c["consistent"] is None for c in consistency):
         review.append("Dense table repeat tolerances are not calibrated")
     if any(c["consistent"] is False for c in consistency):
@@ -581,7 +635,7 @@ def paired_breakdown(layout, baseline, candidate):
     return out
 
 
-def stability(layout, first, second, decision=spec.DECISION):
+def stability(layout, first, second, decision=spec.DECISION, *, tolerances=None):
     """Two independent main comparisons of the same checkpoints. first/second: (baseline unit, candidate unit).
 
     Unstable when a re-executed paired difference moves by more than the 'pair' tolerance, or when a sign flips
@@ -603,10 +657,15 @@ def stability(layout, first, second, decision=spec.DECISION):
                                                       "sqrt", decision.bootstrap, decision.bootstrap_seed)
         diffs.append({k: dict(estimate=v["estimate"], lo=v["lo"], hi=v["hi"]) for k, v in e.items()})
         signals.append(scoring.decide(e, decision)["verdict"])
-    if "fall_cycle" in layout.rows[0]:
+    tol = _tolerances(layout, tolerances)
+    if tol is None:
         return dict(differences=diffs, screening_signals=signals, stable=None, borderline=None,
                     tolerance=None, tolerance_status=spec.TOLERANCE_STATUS)
-    tol = spec.TOLERANCE["pair"]
+    double_checks = []
+    for a, b in zip(first, second):
+        x, y = (endpoint_values(layout, u["unit"]) for u in (a, b))
+        double_checks.append({k: abs(x[k] - y[k]) <= tol["double"][k] for k in ENDPOINTS})
+    tol = tol["pair"]
     moved = [k for k in ENDPOINTS if abs(diffs[1][k]["estimate"] - diffs[0][k]["estimate"]) > tol[k]]
     material = [k for k in ENDPOINTS if np.sign(diffs[0][k]["estimate"]) != np.sign(diffs[1][k]["estimate"])
                 and min(abs(diffs[0][k]["estimate"]), abs(diffs[1][k]["estimate"])) > tol[k]]
@@ -614,8 +673,9 @@ def stability(layout, first, second, decision=spec.DECISION):
                    and k not in material]
     stable = not moved and not material
     borderline = stable and signals[0] != signals[1]
-    return dict(differences=diffs, screening_signals=signals, moved_beyond_tolerance=moved, material_sign_flips=material,
-                noise_level_sign_flips=noise_level, tolerance=tol, tolerance_status=spec.V12_TOLERANCE_STATUS,
+    return dict(differences=diffs, screening_signals=signals, moved_beyond_tolerance=moved,
+                double_within_tolerance=double_checks, material_sign_flips=material,
+                noise_level_sign_flips=noise_level, tolerance=tol, tolerance_status="calibrated-single-machine",
                 stable=stable, borderline=borderline,
                 note="Unstable: no superiority judgement." if not stable else
                 "Borderline: decision changes within tolerance." if borderline else "Stable across re-execution.")
@@ -629,8 +689,6 @@ def calibrate(layout, unit_list, pairs=None, sigmas=spec.TOLERANCE_SIGMAS):
     Tolerance = sigmas x max over checkpoints (pairs for 'pair'), rounded up to 0.05 pp. Empirical checks compare
     all single-execution pairs and all disjoint two-execution splits with the predictions.
     """
-    from itertools import combinations
-
     per = {}
     weights = {s: scoring.case_weights(layout, s, "sqrt") for s in scoring.FULL_SUITES}
     for u in unit_list:

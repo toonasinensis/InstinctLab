@@ -82,6 +82,8 @@ def main(argv=None):
     t.add_argument("--runs", required=True, type=Path, nargs="+")
     for cmd in (m, c, t):
         cmd.add_argument("--phase-data", type=Path, help="Rebuild phase labels from named/ and contacts/ for an existing table")
+    for cmd in (m, c, e, st, t):
+        cmd.add_argument("--calibration", type=Path, help="Validated calibrate JSON matching this device and table")
     args = p.parse_args(argv)
 
     from . import phases, report, scoring, spec, starts
@@ -109,6 +111,15 @@ def main(argv=None):
         elif table_meta["version"] == spec.VERSION:
             raise SystemExit("Missing motion_phases.json. Supply --phase-data with named/ and contacts/.")
 
+    calibration_path = getattr(args, "calibration", None)
+    calibration = json.loads(calibration_path.read_text()) if calibration_path else None
+    if calibration_path and (not isinstance(calibration, dict) or getattr(args, "historical", False)):
+        raise ValueError("Expected a calibration object for current runs only")
+
+    def tolerances(units):
+        if calibration is not None:
+            return report.checked_tolerances(calibration, [m for u in units for m in u["meta"]])
+
     def load_units(dirs, executions=None, mix=False):
         loaded = [report.load_run(d, table, table_meta) for d in dirs]
         if not mix:
@@ -128,7 +139,7 @@ def main(argv=None):
                 out[str(d)] = s
         else:
             for u in load_units(args.runs, args.executions):
-                s = report.summary(scoring.Layout(u["rows"]), u["raws"])
+                s = report.summary(scoring.Layout(u["rows"]), u["raws"], tolerances=tolerances([u]))
                 s["checkpoint"], s["iteration"] = u["checkpoint"], u["iteration"]
                 s["execution_ids"] = [m["execution_id"] for m in u["meta"]]
                 s["replicate"] = u["meta"][0]["replicate"]
@@ -141,7 +152,8 @@ def main(argv=None):
         base = [load_units(g, executions) for g in args.baseline]
         cand = [load_units(g, executions) for g in args.candidate]
         verdict, tab = report.compare(scoring.Layout(base[0][0]["rows"]), base, cand, mode=args.mode,
-                                      budget=args.budget, gates=args.gates)
+                                      budget=args.budget, gates=args.gates,
+                                      tolerances=tolerances([u for group in base + cand for u in group]))
         print(_dump(args.output, dict(verdict=verdict, table=tab)))
     elif args.command == "repeat":
         loaded = [report.load_run(d, table, table_meta) for d in args.runs]
@@ -161,8 +173,9 @@ def main(argv=None):
             else:
                 report.check_comparable([ma, mb])
             layout = scoring.Layout(rows_a)
+            tol = report.checked_tolerances(calibration, [ma, mb]) if calibration is not None else None
             out[f"{ma['checkpoint']}#r{ma['replicate']}-r{mb['replicate']}"] = dict(
-                consistency=report.execution_consistency(layout, [ra, rb]),
+                consistency=report.execution_consistency(layout, [ra, rb], tolerances=tol),
                 diagnostics=report.diagnostics(layout, ra, rb),
                 execution_ids=[ma["execution_id"], mb["execution_id"]],
             )
@@ -179,7 +192,8 @@ def main(argv=None):
         metas = [m for u in first + second for m in u["meta"]]
         report.check_comparable(metas)
         report.check_independent(metas)
-        out = report.stability(scoring.Layout(first[0]["rows"]), first, second)
+        out = report.stability(scoring.Layout(first[0]["rows"]), first, second,
+                               tolerances=tolerances(first + second))
         print(_dump(args.output, out))
     elif args.command == "calibrate":
         loaded = [report.load_run(d, table, table_meta) for d in args.runs]
@@ -190,10 +204,11 @@ def main(argv=None):
             groups.setdefault(item[0]["checkpoint_sha256"], []).append(item)
         unit_list = [dict(checkpoint=items[0][0]["checkpoint"], raws=[r for _, r, _ in items]) for items in groups.values()]
         out = report.calibrate(scoring.Layout(loaded[0][2]), unit_list)
+        out.update(report.calibration_checks(out, [m for m, _, _ in loaded]))
         out["execution_ids"] = {items[0][0]["checkpoint"]: [m["execution_id"] for m, _, _ in items] for items in groups.values()}
         print(_dump(args.output, out))
     elif args.command == "tensorboard":
-        runs = [(u["iteration"], report.summary(scoring.Layout(u["rows"]), u["raws"]))
+        runs = [(u["iteration"], report.summary(scoring.Layout(u["rows"]), u["raws"], tolerances=tolerances([u])))
                 for u in load_units(args.runs, args.executions)]
         tag = "eval_v1_3" if table_meta["version"] == spec.VERSION else "eval_v1_2"
         report.write_tensorboard(runs, args.logdir, tag=tag)
