@@ -1,11 +1,14 @@
 """Height187/Contact5/Boxes20 recipe, with only walk and run references."""
 
+from dataclasses import asdict
+
 from isaaclab.utils import configclass
 
 from instinctlab.tasks.shadowing.pgmt.config.g1.pgmt_head_camera_cfg import (
     G1PGMTHeightContact5SMCfg,
     G1PGMTHeightLafanBoxEnvCfg,
 )
+from instinctlab.tasks.shadowing.pgmt.config.g1.pgmt_supermimic_cfg import HeightScanActorCfg, full_recipe
 
 WALK_RUN = (
     "run1_subject2",
@@ -37,6 +40,8 @@ class WalkRunEnvCfg(G1PGMTHeightLafanBoxEnvCfg):
 
 @configclass
 class WalkRunRunnerCfg(G1PGMTHeightContact5SMCfg):
+    policy: HeightScanActorCfg = HeightScanActorCfg()
+    supermimic: dict = asdict(full_recipe())
     runner_class_name: str = "instinctlab.tasks.shadowing.pgmt.ssr_walkrun.runner:SSRRunner"
     # Execution-only chunking; kept separate from the checkpoint's SSR reward/learning contract.
     ssr_imagination_batch_size: int = 4096

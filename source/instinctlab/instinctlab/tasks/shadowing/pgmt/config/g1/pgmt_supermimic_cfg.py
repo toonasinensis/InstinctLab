@@ -34,19 +34,6 @@ def full_recipe(*, l3b=True):
     cfg = SuperMimicCfg()
     policy = cfg.policy
     if l3b:
-        # NCCL graph capture requires this launch setting before process group creation.
-        capture = int(os.getenv("WORLD_SIZE", "1")) > 1 and os.getenv("TORCH_NCCL_ASYNC_ERROR_HANDLING") == "0"
-        cfg = replace(
-            cfg,
-            collection=replace(cfg.collection, replay_steps=500),
-            execution=replace(
-                cfg.execution,
-                compile="chain",
-                distributed_actor_cuda_graph=capture,
-                distributed_critic_cuda_graph=capture,
-                distributed_wm_cuda_graph=capture,
-            ),
-        )
         policy = replace(
             policy,
             window_clip="suffix",
@@ -64,6 +51,23 @@ def full_recipe(*, l3b=True):
         actor_optimizer=replace(cfg.actor_optimizer, lr=lr),
         wm_optimizer=replace(cfg.wm_optimizer, lr=lr),
         critic_optimizer=replace(cfg.critic_optimizer, lr=lr),
+    )
+
+
+def height187_recipe():
+    cfg = full_recipe()
+    # NCCL graph capture requires this launch setting before process group creation.
+    capture = int(os.getenv("WORLD_SIZE", "1")) > 1 and os.getenv("TORCH_NCCL_ASYNC_ERROR_HANDLING") == "0"
+    return replace(
+        cfg,
+        collection=replace(cfg.collection, replay_steps=500),
+        execution=replace(
+            cfg.execution,
+            compile="chain",
+            distributed_actor_cuda_graph=capture,
+            distributed_critic_cuda_graph=capture,
+            distributed_wm_cuda_graph=capture,
+        ),
     )
 
 
@@ -88,7 +92,7 @@ class G1PGMTSuperMimicCfg:
         class_name="instinctlab.tasks.shadowing.pgmt.models.restored_cnn:CnnActor"
     )
     normalizers: NormalizersCfg = NormalizersCfg()
-    supermimic: dict = asdict(full_recipe())
+    supermimic: dict = asdict(height187_recipe())
     foot_contact: dict = asdict(ContactRewardCfg())
     analytic_foot: dict = asdict(AnalyticFootRewardCfg())
     termination_softness: dict = dict(height_m=0.03, tilt_cos=0.04, body_m=0.04)

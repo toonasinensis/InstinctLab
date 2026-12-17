@@ -1,6 +1,7 @@
 """The optical camera is constructed directly at the G1 head; labels stay pelvis-aligned."""
 
 import gymnasium as gym
+from dataclasses import asdict
 from unittest.mock import patch
 
 import pytest
@@ -34,9 +35,16 @@ def test_pose_is_required_and_legacy_pelvis_task_is_not_registered():
 
 def test_r6c_defaults_only_for_height187_supermimic():
     from instinctlab.tasks.shadowing.pgmt.config.g1 import pgmt_supermimic_cfg as cfg
-    from instinctlab.tasks.shadowing.pgmt.ssr_v3.config import Height187RunnerCfg
+    from instinctlab.tasks.shadowing.pgmt.ssr_v3.config import Height187RunnerCfg, WalkRunPlainRunnerCfg
+
+    for agent in (Height187RunnerCfg, WalkRunPlainRunnerCfg):
+        assert agent().policy.class_name.endswith(":TerrainCNNActor")
+    assert WalkRunPlainRunnerCfg().supermimic == asdict(cfg.full_recipe())
 
     for agent in (cfg.G1PGMTSuperMimicCfg, recipe.G1PGMTHeightContact5SMCfg):
+        assert agent().policy.class_name.endswith(":CnnActor")
+        assert agent().supermimic["execution"]["compile"] == "chain"
+        assert agent().supermimic["collection"]["replay_steps"] == 500
         policy = agent().supermimic["policy"]
         assert policy["window_clip"] == "suffix"
         assert policy["window_clip_threshold"] == "context"
