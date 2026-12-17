@@ -13,6 +13,54 @@ from .models import Dynamics as SuperMimicDynamics
 from .pgmt_representation import DeltaRepresentation
 
 
+def _merge_ema(mean, variance, count, delta, batch_var, n):
+    """EMA of first and second moments, expressed around the old mean for stability."""
+    rate = torch.where(count == 0, 1.0, 0.01).float()
+    variance.lerp_(batch_var, rate)
+    variance.add_(delta.square() * (rate * (1 - rate)))
+    mean.add_(delta * rate)
+    count.add_(n.to(count.dtype))
+
+
+class PolicyInputBatch:
+    """Accumulate real observations only. Keep all persistent state in the playback normalizer."""
+
+    def __init__(self, norm, history_width, history_length, joints):
+        self.norm = norm
+        self.history_length = history_length
+        self.action = slice(history_width - history_length * joints, history_width)
+        width = norm._mean.shape[-1] - norm.scan_width
+        self.pending = norm._mean.new_zeros(2 * width + 1)
+
+    @torch.no_grad()
+    def observe(self, observation, action):
+        # All action lags use the distribution sent to the simulator, including collection noise.
+        sums, squares = self.pending[:-1].chunk(2)
+        shifted = observation[:, : sums.numel()] - self.norm._mean[:, : sums.numel()]
+        shifted[:, self.action] = (action - self.norm._mean[:, self.action][:, : action.shape[-1]]).repeat(
+            1, self.history_length
+        )
+        sums.add_(shifted.sum(0))
+        squares.add_(shifted.square().sum(0))
+        self.pending[-1].add_(len(observation))
+
+    @torch.no_grad()
+    def finish(self):
+        if dist.is_initialized():
+            dist.all_reduce(self.pending)
+        n = self.pending[-1]
+        torch._assert_async(torch.isfinite(self.pending).all() & (n > 0), "Invalid policy normalization batch")
+        delta, second = (self.pending[:-1] / n).chunk(2)
+        norm = self.norm
+        mean, var = norm._mean[0, : len(delta)], norm._var[0, : len(delta)]
+        _merge_ema(mean, var, norm.count, delta, (second - delta.square()).clamp_min_(0), n)
+        std = norm._std[0, : len(delta)]
+        std.copy_(var.sqrt())
+        # Frozen players and the training normalizer both divide by (_std + eps).
+        std[self.action].clamp_min_(0.05).sub_(norm.eps)
+        self.pending.zero_()
+
+
 class RunningMoments(nn.Module):
     """SuperMimic's online global moments, collected independently of forwards."""
 
@@ -25,8 +73,8 @@ class RunningMoments(nn.Module):
         self.max_count = max_count
 
     @torch.no_grad()
-    def update(self, values):
-        if self.count >= self.max_count:
+    def update(self, values, *, ema=False):
+        if not ema and self.count >= self.max_count:
             return
         values = values.reshape(-1, self.mean.numel()).float()
         shifted = values - self.mean
@@ -41,6 +89,9 @@ class RunningMoments(nn.Module):
         summed, squared = stats[:-1].chunk(2)
         delta = summed / total_batch
         variance = (squared / total_batch - delta.square()).clamp_min(0)
+        if ema:
+            _merge_ema(self.mean, self.variance, self.count, delta, variance, total_batch)
+            return
         total = self.count + total_batch
         self.variance.copy_(
             (self.variance * self.count + variance * total_batch + delta.square() * self.count * total_batch / total)

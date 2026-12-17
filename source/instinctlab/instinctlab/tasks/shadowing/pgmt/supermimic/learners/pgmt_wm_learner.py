@@ -163,7 +163,7 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
         return result["loss"], metric
 
     @torch.no_grad()
-    def update_normalization(self, replay, env_ids):
+    def update_normalization(self, replay, env_ids, *, input_ema=False):
         model, rep = self.dynamics, self.dynamics.representation
         ids = env_ids[env_ids % self.cfg.holdout_stride != 0]
         inputs, deltas, errors = [], [], []
@@ -180,7 +180,7 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
             deltas.append(rep.target(data["state"], data["next_state"])[valid])
             if model.error_norm is not None:
                 errors.append(rep.state_error(data["next_state"], data["state"])[valid])
-        model.input_norm.update(torch.cat(inputs))
+        model.input_norm.update(torch.cat(inputs), ema=input_ema)
         model.delta_norm.update(torch.cat(deltas))
         if model.error_norm is not None:
             model.error_norm.update(torch.cat(errors))

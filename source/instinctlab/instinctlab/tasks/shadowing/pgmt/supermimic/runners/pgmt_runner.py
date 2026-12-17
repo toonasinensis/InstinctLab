@@ -25,7 +25,7 @@ from ..layouts import RobotLayout
 from ..learners.pgmt_learner_utils import compile_function, set_learning_rate
 from ..learners.pgmt_policy_learner import PGMTActorCriticPolicyLearner
 from ..learners.pgmt_wm_learner import PGMTWorldModelLearner
-from ..pgmt_models import PGMTDynamics, PGMTPolicy, PolicyNormalizer, Value, initialize_shared_dynamics
+from ..pgmt_models import PGMTDynamics, PGMTPolicy, PolicyInputBatch, PolicyNormalizer, Value, initialize_shared_dynamics
 from ..pgmt_replay_buffer import PGMTReplayBuffer
 from ..pgmt_representation import REPRESENTATIONS
 from ..pgmt_sim_context import PGMTSimContext, ordinary
@@ -175,7 +175,9 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             reference_frames,
             cfg["termination_softness"],
         )
+        self.input_batch = None
         if isinstance(actor, CnnActor):
+            self.input_batch = PolicyInputBatch(policy.normalizer, mdp.proprio_size, mdp.history_length, layout.joints)
             # Term-major history ends with the most recent action. Keep all references and the scan.
             mdp.value_start = mdp.proprio_size - layout.joints
         observation_width = mdp.observation_layout.width - mdp.value_start
@@ -232,7 +234,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
     @torch.inference_mode()
     def step(self):
         native = self.env.unwrapped
-        if not self.warmup_complete and self.normalize_during_warmup:
+        if self.input_batch is None and not self.warmup_complete and self.normalize_during_warmup:
             self.policy.normalizer.update(self.observation)
         record = dict(
             contact=ordinary(self.command.contacts.contact.float()),
@@ -252,6 +254,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         record.update(self._collection_fields())
         record["action_noise"] = ordinary(noise)
         action = self.policy.collect(self.observation) + noise
+        if self.input_batch is not None:
+            self.input_batch.observe(self.observation, action)
         self.observation, _, done, info = self._step_and_store(
             action, ordinary(self.rewards.state()), extra_fields=record
         )
@@ -261,7 +265,9 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
 
     def _finish_collection(self):
         self.policy.finish_collection()
-        if self.world_size > 1 and not self.warmup_complete and self.normalize_during_warmup:
+        if self.input_batch is not None:
+            self.input_batch.finish()
+        elif self.world_size > 1 and not self.warmup_complete and self.normalize_during_warmup:
             self.policy.normalizer.sync_across_processes()
 
     def _updates_this_iteration(self):
@@ -319,7 +325,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         }
 
     def _sample_wm_batches(self):
-        self.world_model_learner.update_normalization(self.replay_buffer, self.ids)
+        self.world_model_learner.update_normalization(self.replay_buffer, self.ids, input_ema=self.input_batch is not None)
         return torch.stack(
             [
                 TensorDict(
