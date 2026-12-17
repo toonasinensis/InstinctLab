@@ -5,7 +5,10 @@ import json
 import math
 from dataclasses import asdict, dataclass, field
 
-VERSION = "superpgmt-eval-v1.2"
+VERSION = "superpgmt-eval-v1.3"
+V12 = "superpgmt-eval-v1.2"
+V12_EXECUTION_HASH = "f752813a4655688884cd262cf8703953220be5a01edc2af868436f0a40e01888"
+# v1.3: nested sampling and a reference-only Fall Recovery diagnostic.
 # v1.2 (2026-12-17): main score = case-level mean of two independent unperturbed executions; execution
 # identity (execution_id, output hashes, link/copy guards); stability diagnostics; repeat tolerances
 # recalibrated for single, double and paired-difference comparisons; execution-only spec hash so that
@@ -95,10 +98,12 @@ HS_CELLS = {c: 1 / len(HS_LIST) for c in HS_LIST}
 S3_CELLS = {Cell("flat", 0): 0.5, Cell("stairs_up", 2): 0.25, Cell("stairs_down", 2): 0.25}
 SUITES = {"S1": S1_CELLS, "S2": S2_CELLS, "HS": HS_CELLS, "S3": S3_CELLS}
 
-# Starts per clip per cell. 16 time strata per clip; S1 takes one stratum of each adjacent pair
-# (0/1, 2/3, ...) chosen with S1_PAIR_SEED, the same 8 starts on every terrain; S2 cells use all 16.
-S1_STARTS = 8
-S2_STARTS = 16
+# Each group of eight HS strata contributes four starts to S2 and one to S1.
+S1_STARTS = 16
+S2_STARTS = 64
+HS_STARTS = 128
+FALL_LOW_M = 0.30
+FALL_HIGH_M = 0.65
 # Replicates: spawn XY offset magnitude in metres (direction fixed per case). 0 = nominal start.
 REPLICATE_OFFSETS_M = (0.0, 0.01)
 TABLE_SEED = 20261216
@@ -106,8 +111,8 @@ S1_PAIR_SEED = 20261217
 # Reference root path must stay this far inside the tile edge over the horizon.
 TILE_SIZE_M = 20.4
 TILE_MARGIN_M = 1.0
-# Pinned stairs geometry (pyramid and inverted pyramid): centre platform 1.3 m, treads 0.3 m.
-# Verified against the task configuration at run time.
+# Isaac Lab uses platform_width as a quantization bound, not the centre plateau width.
+STAIRS_PLATEAU_WIDTH_M = 1.0
 STAIRS_PLATFORM_WIDTH_M = 1.3
 STAIRS_STEP_WIDTH_M = 0.3
 # HS-Cross: HS cases whose precomputed reference root path leaves the centre platform (crosses at least
@@ -128,7 +133,8 @@ TABLE_COMPATIBLE = {"superpgmt-eval-v1.1": "f6692265e9ff3e6cf14648879323a0ba1da6
 TOLERANCE_ENDPOINTS = ("S1.NR", "S2.NR", "HS.NR", "S1.SR", "S2.SR", "HS.SR")
 # Calibrated 2026-12-17 (K=6 executions of Base 200k, L3b 100k, R6c 20k; RTX 4090, driver 550, 1536 envs).
 # Valid for that machine configuration only; other machines need their own calibration.
-TOLERANCE_STATUS = "calibrated-single-machine"
+TOLERANCE_STATUS = "uncalibrated"
+V12_TOLERANCE_STATUS = "calibrated-single-machine"
 TOLERANCE = {
     "single": {"S1.NR": 0.25, "S2.NR": 0.35, "HS.NR": 0.6, "S1.SR": 0.55, "S2.SR": 0.9, "HS.SR": 1.55},
     "double": {"S1.NR": 0.2, "S2.NR": 0.25, "HS.NR": 0.45, "S1.SR": 0.4, "S2.SR": 0.65, "HS.SR": 1.1},
@@ -180,18 +186,21 @@ def spec_dict():
         suites={k: cells(v) for k, v in SUITES.items()},
         s1_starts=S1_STARTS,
         s2_starts=S2_STARTS,
+        hs_starts=HS_STARTS,
+        fall_cycle_m=(FALL_HIGH_M, FALL_LOW_M, FALL_HIGH_M),
         replicate_offsets_m=REPLICATE_OFFSETS_M,
         table_seed=TABLE_SEED,
         tile_size_m=TILE_SIZE_M,
         tile_margin_m=TILE_MARGIN_M,
         s1_pair_seed=S1_PAIR_SEED,
+        stairs_plateau_width_m=STAIRS_PLATEAU_WIDTH_M,
         stairs_platform_width_m=STAIRS_PLATFORM_WIDTH_M,
         stairs_step_width_m=STAIRS_STEP_WIDTH_M,
         hs_cross_min_steps=HS_CROSS_MIN_STEPS,
         main_replicate=MAIN_REPLICATE,
         main_executions=MAIN_EXECUTIONS,
         formal=dict(min_seeds=FORMAL_MIN_SEEDS, checkpoints=FORMAL_CHECKPOINTS, spacing=CHECKPOINT_SPACING),
-        tolerance=TOLERANCE,
+        tolerance=None,
         tolerance_status=TOLERANCE_STATUS,
         tolerance_sigmas=TOLERANCE_SIGMAS,
         decision=asdict(DECISION),
@@ -199,7 +208,7 @@ def spec_dict():
 
 
 # Analysis-only constants: they decide how results are judged, not how episodes are executed.
-ANALYSIS_KEYS = ("formal", "tolerance", "tolerance_status", "tolerance_sigmas", "decision", "main_executions")
+ANALYSIS_KEYS = ("stairs_plateau_width_m", "formal", "tolerance", "tolerance_status", "tolerance_sigmas", "decision", "main_executions")
 
 
 def spec_hash():
@@ -224,10 +233,10 @@ def min_frames_after_start():
     return HORIZON_STEPS + round(MOTION_END_MARGIN_S * CONTROL_HZ) + SAFETY_STEPS + 1
 
 
-def steps_crossed(extent_m):
+def steps_crossed(extent_m, *, width=STAIRS_PLATEAU_WIDTH_M):
     """Riser lines of the pinned stairs passed by a root path of max-norm extent (from the platform centre)."""
     # Riser lines sit at half + k * tread (k = 0, 1, ...); count those strictly inside the extent.
-    half = STAIRS_PLATFORM_WIDTH_M / 2
+    half = width / 2
     if extent_m <= half:
         return 0
     return int(math.ceil((extent_m - half) / STAIRS_STEP_WIDTH_M - 1e-9))

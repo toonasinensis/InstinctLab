@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import scoring, spec, starts
+from . import phases, scoring, spec, starts
 
 # Every v1.2 execution records these; a result without them is historical (summaries only, never compared).
 REQUIRED = (
@@ -69,7 +69,10 @@ def load_run(directory, table_rows, table_meta, strict=True):
         raw = {k: data[k] for k in data.files}
     stored_id = str(raw.pop("execution_id")) if "execution_id" in raw else None
     missing = [k for k in REQUIRED if k not in meta]
-    if meta.get("version") != spec.VERSION or meta.get("execution_spec_sha256") != spec.execution_spec_hash() or missing:
+    archived = table_meta["version"] != spec.VERSION
+    version = spec.V12 if archived else spec.VERSION
+    expected = spec.V12_EXECUTION_HASH if archived else spec.execution_spec_hash()
+    if meta.get("version") != version or meta.get("execution_spec_sha256") != expected or missing:
         if strict:
             raise HistoricalResult(f"{directory}: version {meta.get('version')}, missing {missing}; historical only")
         meta["historical"] = True
@@ -218,11 +221,73 @@ def endpoint_values(layout, outcome):
             for s in scoring.FULL_SUITES for m, n in (("nr", "NR"), ("success", "SR"))}
 
 
+def _phase_scores(rows, ids, selected, unit, baseline):
+    """Micro averages on reference-selected HS cases. Failures count for NR and SR."""
+    result = {}
+    groups = {"all": selected}
+    for cell in spec.HS_LIST:
+        groups[f"{spec.GEOMETRY[cell.terrain]}_L{cell.level}"] = [
+            i for i in selected if rows[i]["terrain"] == cell.terrain and rows[i]["level"] == cell.level
+        ]
+    common = unit["all_success"].copy()
+    if baseline is not None:
+        common &= baseline["all_success"]
+    for name, group in groups.items():
+        keep = [i for i in group if common[i]]
+        row = dict(cases=len(group), common=len(keep))
+        for metric in ("nr", "success", *ERRORS):
+            sample = keep if metric in ERRORS else group
+            def mean(u):
+                return float(np.mean(u[metric][sample])) if sample else None
+
+            value = mean(unit)
+            if baseline is None:
+                row[metric] = value
+            else:
+                ref = mean(baseline)
+                row[metric] = dict(baseline=ref, candidate=value, delta=value - ref if sample else None)
+        result[name] = row
+    return dict(eligible_hs=len(ids), **result)
+
+
+def phase_report(layout, unit, baseline=None):
+    """Per-category union and overlapping subgroups. Never used for gates."""
+    rows = layout.rows
+    labeled = "motion_phases" in rows[0]
+    if not labeled and "fall_cycle" not in rows[0]:
+        return {}
+    hs = layout.members("HS")
+    result = {}
+    for cat, labels in phases.LABELS.items():
+        if not labeled and cat != "Fall Recovery":
+            continue
+        ids = [i for i in hs if rows[i]["category"] == cat]
+        if not ids:
+            continue
+        selected = [i for i in ids if rows[i]["motion_phases"]] if labeled else [i for i in ids if rows[i]["fall_cycle"]]
+        scores = _phase_scores(rows, ids, selected, unit, baseline)
+        if len(labels) > 1:
+            scores["subgroups"] = {
+                label: _phase_scores(rows, ids, [i for i in selected if label in rows[i]["motion_phases"]], unit, baseline)
+                for label in labels
+            }
+        result[cat] = scores
+    return result
+
+
+def fall_recovery(layout, unit, baseline=None):
+    return phase_report(layout, unit, baseline).get("Fall Recovery")
+
+
 def summary(layout, raws):
     """Main (case-level mean over executions) scores, per-execution scores and, for two executions, diagnostics."""
     unit = scoring.merge(raws)
     out = dict(executions=len(raws), mode="main" if len(raws) == spec.MAIN_EXECUTIONS else "single-debug"
                if len(raws) == 1 else f"{len(raws)}-execution")
+    if layout.rows[0].get("replicate", 0) != spec.MAIN_REPLICATE:
+        out["mode"] = "perturbation-diagnostic"
+    out["motion_phases_hs"] = phase_report(layout, unit)
+    out["fall_recovery_hs"] = out["motion_phases_hs"].get("Fall Recovery")
     out["audit"] = dict(
         tile_exit_pct=float(unit["tile_exit"].mean()),
         motion_end_pct=float(unit["motion_end"].mean()),
@@ -261,8 +326,11 @@ def execution_consistency(layout, raws):
     """|execution 1 - execution 2| per endpoint against the single-execution tolerance."""
     a, b = (endpoint_values(layout, scoring.outcomes(r)) for r in raws[:2])
     diff = {k: b[k] - a[k] for k in ENDPOINTS}
+    if "fall_cycle" in layout.rows[0]:
+        return dict(diff=diff, tolerance=None, tolerance_status=spec.TOLERANCE_STATUS,
+                    within_tolerance=None, consistent=None)
     within = {k: bool(abs(diff[k]) <= spec.TOLERANCE["single"][k]) for k in ENDPOINTS}
-    return dict(diff=diff, tolerance=spec.TOLERANCE["single"], tolerance_status=spec.TOLERANCE_STATUS,
+    return dict(diff=diff, tolerance=spec.TOLERANCE["single"], tolerance_status=spec.V12_TOLERANCE_STATUS,
                 within_tolerance=within, consistent=all(within.values()))
 
 
@@ -388,7 +456,11 @@ def compare(layout, baseline, candidate, mode="screening", budget=None, gates=No
                 table[f"{suite}.{name}.{scheme}"] = r
                 if scheme == "sqrt" and suite != "HS-Cross":
                     endpoints[f"{suite}.{name}"] = r
-    verdict = scoring.decide(endpoints, decision, gates)
+    if all_units[0]["meta"][0]["replicate"] != spec.MAIN_REPLICATE:
+        mode = "perturbation-diagnostic"
+        verdict = dict(verdict=mode, noninferiority={}, note="Spawn perturbation only; no algorithm gates.")
+    else:
+        verdict = scoring.decide(endpoints, decision, gates)
     review = []
     cat = {}
     for cs, bs in zip(_per_seed(candidate, "success"), _per_seed(baseline, "success")):
@@ -420,7 +492,9 @@ def compare(layout, baseline, candidate, mode="screening", budget=None, gates=No
         review.append(f"both-success tracking error {t['value']:+.2f} cm")
     floor = noise_floor(layout, baseline, candidate) if executions > 1 else None
     consistency = [execution_consistency(layout, u["raws"]) for u in all_units] if executions == 2 else []
-    if any(not c["consistent"] for c in consistency):
+    if any(c["consistent"] is None for c in consistency):
+        review.append("Dense table repeat tolerances are not calibrated")
+    if any(c["consistent"] is False for c in consistency):
         review.append("an execution pair exceeds the single-execution tolerance (execution inconsistency)")
     verdict.update(
         review=review, category_success_diff={k: float(np.mean(v)) for k, v in cat.items()}, tracking_diff_cm=tracking,
@@ -436,7 +510,54 @@ def compare(layout, baseline, candidate, mode="screening", budget=None, gates=No
         verdict["note"] = ("Screening only (seed count, checkpoints, subset or executions); no formal adopt."
                            + (" Single-execution debug mode." if executions == 1 else ""))
     verdict["paired_breakdown"] = paired_breakdown(layout, baseline, candidate)
+    verdict["hard_motion"] = []
+    for bg, cg in zip(baseline, candidate):
+        for bu, cu in zip(bg, cg):
+            special = phase_report(layout, cu["unit"], bu["unit"])
+            verdict["hard_motion"].append(dict(
+                baseline=bu["checkpoint_sha256"], candidate=cu["checkpoint_sha256"],
+                motion_phases_hs=special, fall_recovery_hs=special.get("Fall Recovery"),
+                **hard_motion(layout, bu["unit"], cu["unit"]),
+            ))
     return verdict, table
+
+
+def hard_motion(layout, base, cand):
+    """Per checkpoint pair, no gates. NR/SR use every start. Errors require all runs to succeed.
+    S2 and HS are balanced across clips and cells. Only the overall row weights categories by sqrt.
+    """
+    both = base["all_success"] & cand["all_success"]
+    categories = np.array([layout.category[c] for c in layout.clips])
+    result = {}
+    for suite in ("S2", "HS"):
+        counts = layout.cell_means(base["success"], suite)[1]
+        common = layout.cell_means(base["success"], suite, both)[1]
+        metrics = {
+            key: [layout.cell_means(u[key], suite, both if key in ERRORS else None)[0] for u in (base, cand)]
+            for key in ("nr", "success", *ERRORS)
+        }
+
+        def describe(idx):
+            # Within the category each clip has equal nominal weight. Drop empty error cells only.
+            weights = scoring.clip_weights(layout, "sqrt")[idx, None] * np.array(list(spec.SUITES[suite].values()))
+            valid = common[idx] > 0
+            row = dict(cases=int(counts[idx].sum()), common=int(common[idx].sum()),
+                       weight_coverage=float(weights[valid].sum() / weights.sum()))
+            for key, pair in metrics.items():
+                mask = valid if key in ERRORS else counts[idx] > 0
+                if not mask.any():
+                    row[key] = dict(baseline=None, candidate=None, delta=None)
+                    continue
+                a, b = (float(np.average(m[idx][mask], weights=weights[mask])) for m in pair)
+                row[key] = dict(baseline=a, candidate=b, delta=b - a)
+            return row
+
+        result[suite] = dict(
+            overall=describe(slice(None)),
+            category={cat: describe(categories == cat) for cat in spec.CATEGORIES if cat in categories},
+            clip={clip: describe([i]) for i, clip in enumerate(layout.clips)},
+        )
+    return result
 
 
 def paired_breakdown(layout, baseline, candidate):
@@ -468,6 +589,11 @@ def stability(layout, first, second, decision=spec.DECISION):
     than the tolerance are reported as noise-level, not instability. A changed screening signal with all
     differences inside tolerance is reported as borderline.
     """
+    identities = [u["checkpoint_sha256"] for u in first]
+    if len(set(identities)) != 2 or identities != [u["checkpoint_sha256"] for u in second]:
+        raise ValueError("stability requires the same two distinct checkpoints in baseline/candidate order")
+    if any(m["replicate"] != spec.MAIN_REPLICATE for pair in (first, second) for u in pair for m in u["meta"]):
+        raise ValueError("stability requires unperturbed executions")
     diffs, signals = [], []
     for base, cand in (first, second):
         e = {}
@@ -477,6 +603,9 @@ def stability(layout, first, second, decision=spec.DECISION):
                                                       "sqrt", decision.bootstrap, decision.bootstrap_seed)
         diffs.append({k: dict(estimate=v["estimate"], lo=v["lo"], hi=v["hi"]) for k, v in e.items()})
         signals.append(scoring.decide(e, decision)["verdict"])
+    if "fall_cycle" in layout.rows[0]:
+        return dict(differences=diffs, screening_signals=signals, stable=None, borderline=None,
+                    tolerance=None, tolerance_status=spec.TOLERANCE_STATUS)
     tol = spec.TOLERANCE["pair"]
     moved = [k for k in ENDPOINTS if abs(diffs[1][k]["estimate"] - diffs[0][k]["estimate"]) > tol[k]]
     material = [k for k in ENDPOINTS if np.sign(diffs[0][k]["estimate"]) != np.sign(diffs[1][k]["estimate"])
@@ -486,7 +615,7 @@ def stability(layout, first, second, decision=spec.DECISION):
     stable = not moved and not material
     borderline = stable and signals[0] != signals[1]
     return dict(differences=diffs, screening_signals=signals, moved_beyond_tolerance=moved, material_sign_flips=material,
-                noise_level_sign_flips=noise_level, tolerance=tol, tolerance_status=spec.TOLERANCE_STATUS,
+                noise_level_sign_flips=noise_level, tolerance=tol, tolerance_status=spec.V12_TOLERANCE_STATUS,
                 stable=stable, borderline=borderline,
                 note="Unstable: no superiority judgement." if not stable else
                 "Borderline: decision changes within tolerance." if borderline else "Stable across re-execution.")
@@ -561,7 +690,7 @@ def _scalar(writer, tag, value, step):
         writer.add_scalar(tag, value, step)
 
 
-def write_tensorboard(runs, logdir, tag="eval_v1_2"):
+def write_tensorboard(runs, logdir, tag="eval_v1_3"):
     """runs: list of (iteration, summary). main/ = case-level mean over executions (the main score)."""
     from torch.utils.tensorboard import SummaryWriter
 
@@ -577,10 +706,20 @@ def write_tensorboard(runs, logdir, tag="eval_v1_2"):
                     _scalar(writer, f"{head}_category/{suite}/{metric}/{cat.replace(' ', '_')}", value, iteration)
         for metric in ("nr", "success"):
             _scalar(writer, f"{head}/HS-Cross/{metric}_sqrt", s["HS-Cross"][metric], iteration)
+        for cat, scores in s.get("motion_phases_hs", {}).items():
+            prefix = "FallRecoveryHS" if cat == "Fall Recovery" else f"MotionPhasesHS/{cat}"
+            for label, subset in {"": scores, **scores.get("subgroups", {})}.items():
+                section = f"{prefix}/{label}" if label else prefix
+                _scalar(writer, f"{head}/{section}/eligible_hs", subset["eligible_hs"], iteration)
+                for group in ("all", "ascend_L6", "descend_L6", "ascend_L8", "descend_L8"):
+                    for key, value in subset[group].items():
+                        _scalar(writer, f"{head}/{section}/{group}/{key}", value, iteration)
         for key, value in s["S3"].items():
             _scalar(writer, f"{head}/S3/{key}_all_success", value["value"], iteration)
         for key, value in s["audit"].items():
             _scalar(writer, f"{head}/audit/{key}", value, iteration)
+        if s["mode"] == "perturbation-diagnostic":
+            continue
         for k, ep in enumerate(s["per_execution"]):
             for key, value in ep.items():
                 _scalar(writer, f"{tag}/execution_{k + 1}/{key}", value, iteration)

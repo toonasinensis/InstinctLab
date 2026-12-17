@@ -10,11 +10,12 @@ import numpy as np
 
 from . import spec
 
-FIELDS = (
+LEGACY_FIELDS = (
     "case_id", "clip", "category", "frame", "frames", "start_index", "terrain", "level", "geometry",
     "yaw", "replicate", "spawn_x", "spawn_y", "in_s1", "in_s2", "max_extent_m", "steps_crossed", "leaves_platform",
     "yaw_retries",
 )
+FIELDS = LEGACY_FIELDS + ("fall_cycle",)
 
 
 def cells_with_starts():
@@ -22,13 +23,14 @@ def cells_with_starts():
     s1, s2 = set(spec.S1_CELLS), set(spec.S2_CELLS)
     if not s2 <= s1:
         raise ValueError("S2 cells must be nested in S1")
-    return [(cell, spec.S2_STARTS if cell in s2 else spec.S1_STARTS) for cell in spec.S1_CELLS]
+    return [(c, spec.HS_STARTS if c in spec.HS_CELLS else spec.S2_STARTS if c in s2 else spec.S1_STARTS)
+            for c in spec.S1_CELLS]
 
 
 def root_path(named_dir, name):
     with np.load(Path(named_dir) / name, allow_pickle=False) as data:
         names = data["body_names"].tolist()
-        return data["body_pos_w"][:, names.index("pelvis"), :2].astype(np.float64)
+        return data["body_pos_w"][:, names.index("pelvis"), :].astype(np.float64)
 
 
 def path_fits(path, frame, yaw, limit):
@@ -41,17 +43,29 @@ def path_fits(path, frame, yaw, limit):
     return extent <= limit, extent
 
 
+def fall_cycle(z):
+    """Reference pelvis goes high, low, then high within the evaluated window."""
+    high = z > spec.FALL_HIGH_M
+    down = np.maximum.accumulate(high) & (z < spec.FALL_LOW_M)
+    return bool(np.any(np.maximum.accumulate(down) & high))
+
+
 def clip_starts(name, frames, path, rng, pair_rng):
-    """Stratified starts in [0, frames - min_frames_after_start]. S1 keeps one stratum of each adjacent pair,
-    drawn from pair_rng (independent of the frame and yaw draws)."""
-    last = frames - spec.min_frames_after_start()
-    if last + 1 < spec.S2_STARTS:
-        raise ValueError(f"{name}: {frames} frames cannot hold {spec.S2_STARTS} distinct valid starts")
-    width = (last + 1) / spec.S2_STARTS
+    """Sample unique frames in disjoint time strata, then nest S1 inside S2 inside HS."""
+    valid = frames - spec.min_frames_after_start() + 1
+    if valid < spec.HS_STARTS:
+        raise ValueError(f"{name}: {frames} frames cannot hold {spec.HS_STARTS} distinct valid starts")
+    edges = np.arange(spec.HS_STARTS + 1) * valid // spec.HS_STARTS
+    def pick(indices, count):
+        blocks = indices.reshape(count, -1)
+        return blocks[np.arange(count), pair_rng.integers(blocks.shape[1], size=count)]
+
+    s2 = pick(np.arange(spec.HS_STARTS), spec.S2_STARTS)
+    s1 = pick(s2, spec.S1_STARTS)
     limit = spec.TILE_SIZE_M / 2 - spec.TILE_MARGIN_M
     rows = []
-    for j in range(spec.S2_STARTS):
-        frame = min(last, int(math.floor((j + rng.random()) * width)))
+    for j in range(spec.HS_STARTS):
+        frame = int(rng.integers(edges[j], edges[j + 1]))
         for retry in range(256):
             yaw = float(rng.uniform(-math.pi, math.pi))
             ok, extent = path_fits(path, frame, yaw, limit)
@@ -60,10 +74,9 @@ def clip_starts(name, frames, path, rng, pair_rng):
         else:
             raise ValueError(f"{name}: no yaw keeps frame {frame} inside the tile (extent {extent:.2f} m)")
         angle = float(rng.uniform(-math.pi, math.pi))
-        rows.append(dict(start_index=j, frame=frame, yaw=yaw, yaw_retries=retry, extent=extent, angle=angle))
-    picks = pair_rng.integers(0, 2, spec.S2_STARTS // 2)
-    for k, row in enumerate(rows):
-        row["in_s1"] = bool(k % 2 == picks[k // 2])
+        cycle = spec.category_of(name) == "Fall Recovery" and fall_cycle(path[frame:frame + spec.HORIZON_STEPS + 1, 2])
+        rows.append(dict(start_index=j, frame=frame, yaw=yaw, yaw_retries=retry, extent=extent,
+                         angle=angle, in_s1=j in s1, in_s2=j in s2, fall_cycle=cycle))
     return rows
 
 
@@ -86,7 +99,11 @@ def build(manifest_path, named_dir=None):
             raise ValueError(f"{clip}: manifest frames {entry['frames']} != data {len(path)}")
         starts = clip_starts(clip, entry["frames"], path, rng, pair_rng)
         for cell, count in cells_with_starts():
-            for start in [s for s in starts if s["in_s1"]] if count < spec.S2_STARTS else starts:
+            for start in starts:
+                if count == spec.S1_STARTS and not start["in_s1"]:
+                    continue
+                if count == spec.S2_STARTS and not start["in_s2"]:
+                    continue
                 for replicate, offset in enumerate(spec.REPLICATE_OFFSETS_M):
                     rows.append(
                         dict(
@@ -95,7 +112,8 @@ def build(manifest_path, named_dir=None):
                             level=cell.level, geometry=spec.GEOMETRY[cell.terrain], yaw=start["yaw"],
                             replicate=replicate, spawn_x=offset * math.cos(start["angle"]),
                             spawn_y=offset * math.sin(start["angle"]), in_s1=start["in_s1"],
-                            in_s2=cell in spec.S2_CELLS, max_extent_m=round(start["extent"], 6),
+                            in_s2=cell in spec.S2_CELLS and start["in_s2"], fall_cycle=start["fall_cycle"],
+                            max_extent_m=round(start["extent"], 6),
                             steps_crossed=spec.steps_crossed(round(start["extent"], 6)),
                             leaves_platform=spec.steps_crossed(round(start["extent"], 6)) >= spec.HS_CROSS_MIN_STEPS,
                             yaw_retries=start["yaw_retries"],
@@ -116,11 +134,12 @@ def build(manifest_path, named_dir=None):
 
 
 def table_hash(rows):
-    canonical = [[r[k] if not isinstance(r[k], float) else round(r[k], 9) for k in FIELDS] for r in rows]
+    fields = FIELDS if rows and "fall_cycle" in rows[0] else LEGACY_FIELDS
+    canonical = [[r[k] if not isinstance(r[k], float) else round(r[k], 9) for k in fields] for r in rows]
     return hashlib.sha256(json.dumps(canonical).encode()).hexdigest()
 
 
-def validate(rows):
+def validate(rows, *, width=spec.STAIRS_PLATEAU_WIDTH_M):
     """Structural invariants every table must satisfy; raises on violation."""
     need = spec.min_frames_after_start()
     keys = set()
@@ -138,20 +157,28 @@ def validate(rows):
     for r in rows:
         if r["replicate"] == 0:
             per.setdefault((r["clip"], r["terrain"], r["level"]), []).append(r)
-    s1_frames = {}
+    dense = "fall_cycle" in rows[0]
+    n1, n2, nh = (spec.S1_STARTS, spec.S2_STARTS, spec.HS_STARTS) if dense else (8, 16, 16)
+    s1_frames, s2_frames = {}, {}
     for (clip, terrain, level), group in per.items():
         cell = spec.Cell(terrain, level)
         s1 = sorted(r["start_index"] for r in group if r["in_s1"])
-        if len(s1) != spec.S1_STARTS:
-            raise ValueError(f"{clip} {cell.key}: {len(s1)} S1 starts")
-        if sorted(k // 2 for k in s1) != list(range(spec.S2_STARTS // 2)):
-            raise ValueError(f"{clip} {cell.key}: S1 must take exactly one stratum of each adjacent pair")
+        if sorted(k // (nh // n1) for k in s1) != list(range(n1)):
+            raise ValueError(f"{clip} {cell.key}: S1 needs one start per stratum")
         if s1_frames.setdefault(clip, s1) != s1:
             raise ValueError(f"{clip}: S1 starts differ between terrain cells")
-        if cell in spec.S2_CELLS and sorted(r["start_index"] for r in group) != list(range(spec.S2_STARTS)):
-            raise ValueError(f"{clip} {cell.key}: S2 cells need all {spec.S2_STARTS} strata")
+        if cell in spec.S2_CELLS:
+            s2 = sorted(r["start_index"] for r in group if r["in_s2"])
+            if sorted(k // (nh // n2) for k in s2) != list(range(n2)) or not set(s1) <= set(s2):
+                raise ValueError(f"{clip} {cell.key}: invalid nested S2 strata")
+            if s2_frames.setdefault(clip, s2) != s2:
+                raise ValueError(f"{clip}: S2 starts differ between terrain cells")
+        expected = nh if cell in spec.HS_CELLS else n2 if cell in spec.S2_CELLS else n1
+        if len(group) != expected or (cell in spec.HS_CELLS and sorted(r["start_index"] for r in group) != list(range(nh))):
+            raise ValueError(f"{clip} {cell.key}: expected {expected} starts")
     for r in rows:
-        if r["leaves_platform"] != (spec.steps_crossed(r["max_extent_m"]) >= spec.HS_CROSS_MIN_STEPS):
+        steps = spec.steps_crossed(r["max_extent_m"], width=width)
+        if r["steps_crossed"] != steps or r["leaves_platform"] != (steps >= spec.HS_CROSS_MIN_STEPS):
             raise ValueError(f"case {r['case_id']}: leaves_platform disagrees with its reference extent")
     return True
 
@@ -178,16 +205,23 @@ def read(path):
                 r[k] = float(r[k])
             for k in ("in_s1", "in_s2", "leaves_platform"):
                 r[k] = r[k] == "True"
+            if "fall_cycle" in r:
+                r["fall_cycle"] = r["fall_cycle"] == "True"
             rows.append(r)
     meta = json.loads((path / "starts_meta.json").read_text())
-    if meta["version"] == spec.VERSION:
-        if meta.get("execution_spec_sha256") != spec.execution_spec_hash():
+    if meta["version"] in (spec.VERSION, spec.V12):
+        dense = meta["version"] == spec.VERSION
+        expected = spec.execution_spec_hash() if dense else spec.V12_EXECUTION_HASH
+        if not rows or ("fall_cycle" in rows[0]) != dense or meta.get("execution_spec_sha256") != expected:
             raise ValueError("Start table was generated under a different execution specification")
     elif spec.TABLE_COMPATIBLE.get(meta["version"]) != meta["table_sha256"]:
         raise ValueError("Start table belongs to a different protocol version")
     if table_hash(rows) != meta["table_sha256"]:
         raise ValueError("Start table content does not match its recorded hash")
-    validate(rows)
+    # Preserve the archived rows for per-run hash checks. Layout derives the physical crossings.
+    legacy = (meta["table_sha256"] in spec.TABLE_COMPATIBLE.values()
+              or meta.get("spec_sha256") == "bae33c9fc7a57e0269188eebc8879a91ef3b0d6516f791435d26eef6a6394ab7")
+    validate(rows, width=spec.STAIRS_PLATFORM_WIDTH_M if legacy else spec.STAIRS_PLATEAU_WIDTH_M)
     return rows, meta
 
 

@@ -80,19 +80,34 @@ def main(argv=None):
     table_args(t)
     t.add_argument("--logdir", required=True, type=Path)
     t.add_argument("--runs", required=True, type=Path, nargs="+")
+    for cmd in (m, c, t):
+        cmd.add_argument("--phase-data", type=Path, help="Rebuild phase labels from named/ and contacts/ for an existing table")
     args = p.parse_args(argv)
 
-    from . import report, scoring, spec, starts
+    from . import phases, report, scoring, spec, starts
 
     if args.command == "starts":
         rows, meta = starts.build(args.manifest)
+        index = phases.build(rows, meta, args.manifest.parent)
         starts.write(rows, meta, args.output)
+        _dump(args.output / "motion_phases.json", index)
         print(json.dumps({k: v for k, v in meta.items() if k != "clip_output_sha256"}, indent=2))
         return
     table, table_meta = starts.read(args.starts)
     if args.command in ("run", "selfcheck"):
+        if table_meta["version"] != spec.VERSION:
+            raise SystemExit("Archived tables are for analysis only. Generate a v1.3 table with starts.")
         run(args, table, table_meta)
         return
+
+    if args.command in ("summarize", "compare", "tensorboard"):
+        index_file = args.starts / "motion_phases.json"
+        if args.phase_data:
+            phases.attach(table, table_meta, phases.build(table, table_meta, args.phase_data))
+        elif index_file.exists():
+            phases.attach(table, table_meta, json.loads(index_file.read_text()))
+        elif table_meta["version"] == spec.VERSION:
+            raise SystemExit("Missing motion_phases.json. Supply --phase-data with named/ and contacts/.")
 
     def load_units(dirs, executions=None, mix=False):
         loaded = [report.load_run(d, table, table_meta) for d in dirs]
@@ -153,8 +168,14 @@ def main(argv=None):
             )
         print(_dump(args.output, out))
     elif args.command == "stability":
-        first = [load_units(getattr(args, n))[0] for n in ("baseline", "candidate")]
-        second = [load_units(getattr(args, n))[0] for n in ("baseline2", "candidate2")]
+        def one_unit(name):
+            units = load_units(getattr(args, name))
+            if len(units) != 1:
+                raise ValueError(f"stability requires exactly one checkpoint for {name}")
+            return units[0]
+
+        first = [one_unit("baseline"), one_unit("candidate")]
+        second = [one_unit("baseline2"), one_unit("candidate2")]
         metas = [m for u in first + second for m in u["meta"]]
         report.check_comparable(metas)
         report.check_independent(metas)
@@ -174,7 +195,8 @@ def main(argv=None):
     elif args.command == "tensorboard":
         runs = [(u["iteration"], report.summary(scoring.Layout(u["rows"]), u["raws"]))
                 for u in load_units(args.runs, args.executions)]
-        report.write_tensorboard(runs, args.logdir)
+        tag = "eval_v1_3" if table_meta["version"] == spec.VERSION else "eval_v1_2"
+        report.write_tensorboard(runs, args.logdir, tag=tag)
 
 
 def run(args, table, table_meta):

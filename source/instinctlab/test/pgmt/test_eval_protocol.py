@@ -55,9 +55,9 @@ def test_last_valid_start_never_triggers_motion_end(frames):
 def test_table_structure_and_determinism(tmp_path):
     manifest = synthetic_dataset(tmp_path)
     rows, meta = starts.build(manifest)
-    assert meta["version"] == spec.VERSION == "superpgmt-eval-v1.2"
-    per_clip = sum(spec.S2_STARTS if c in spec.S2_CELLS else spec.S1_STARTS for c in spec.S1_CELLS)
-    assert per_clip == 176
+    assert meta["version"] == spec.VERSION == "superpgmt-eval-v1.3"
+    per_clip = sum(n for _, n in starts.cells_with_starts())
+    assert per_clip == 832
     assert len(rows) == 40 * per_clip * len(spec.REPLICATE_OFFSETS_M) == meta["cases"]
     assert all(r["frames"] - r["frame"] >= 512 for r in rows)
     assert starts.build(manifest)[1]["table_sha256"] == meta["table_sha256"]
@@ -69,11 +69,13 @@ def test_table_structure_and_determinism(tmp_path):
             if r["in_s1"]:
                 s1_by_cell.setdefault((r["terrain"], r["level"]), set()).add(r["start_index"])
         chosen = s1_by_cell[("flat", 0)]
-        # One stratum of each adjacent pair, identical on every terrain cell.
-        assert sorted(k // 2 for k in chosen) == list(range(8))
+        # One stratum of each block of eight, identical on every terrain cell.
+        assert sorted(k // 8 for k in chosen) == list(range(16))
         assert all(v == chosen for v in s1_by_cell.values()) and len(s1_by_cell) == len(spec.S1_CELLS)
         hard = {r["start_index"] for r in mine if (r["terrain"], r["level"]) == ("stairs_up", 8)}
-        assert hard == set(range(16)) and chosen <= hard
+        medium = {r["start_index"] for r in mine if r["in_s2"] and r["terrain"] == "stairs_up" and r["level"] == 8}
+        assert hard == set(range(128)) and chosen <= medium <= hard
+        assert sorted(k // 2 for k in medium) == list(range(64))
         patterns.add(tuple(sorted(chosen)))
     assert len(patterns) > 1  # random per clip, not always the even strata
     # Replicates differ only by a 1 cm spawn offset.
@@ -100,7 +102,7 @@ def test_s1_violations_are_refused(tmp_path):
     flat = [r for r in drift if r["clip"] == clip and r["terrain"] == "flat" and r["replicate"] == 0]
     s1 = {r["start_index"] for r in flat if r["in_s1"]}
     k = min(s1)
-    swap = k ^ 1
+    swap = next(r["start_index"] for r in rows if r["clip"] == clip and r["in_s2"] and r["start_index"] // 8 == k // 8 and not r["in_s1"])
     for r in drift:  # move one S1 start on the stairs cell only
         if r["clip"] == clip and (r["terrain"], r["level"]) == ("stairs_up", 8) and r["start_index"] in (k, swap):
             r["in_s1"] = r["start_index"] == swap
@@ -108,9 +110,9 @@ def test_s1_violations_are_refused(tmp_path):
         starts.validate(drift)
 
 
-@pytest.mark.parametrize("extent, steps", [(0.5, 0), (0.65, 0), (0.66, 1), (0.95, 1), (0.951, 2), (2.0, 5)])
+@pytest.mark.parametrize("extent, steps", [(0.5, 0), (0.501, 1), (0.65, 1), (0.8, 1), (0.801, 2), (2.0, 5)])
 def test_steps_crossed_hand_cases(extent, steps):
-    # Platform 1.3 m (riser line at 0.65 m), treads 0.3 m: lines at 0.65, 0.95, 1.25, ...
+    # Generated plateau 1 m, riser lines at 0.5, 0.8, 1.1, ...
     assert spec.steps_crossed(extent) == steps
 
 
@@ -270,7 +272,7 @@ def test_subset_by_clip_and_replicate(tmp_path):
     rows, _ = starts.build(synthetic_dataset(tmp_path))
     clip = rows[0]["clip"]
     kept = starts.subset(rows, [clip])
-    assert len(kept) == 176 * 2 and {r["clip"] for r in kept} == {clip}
+    assert len(kept) == 832 * 2 and {r["clip"] for r in kept} == {clip}
     main = starts.subset(rows, None, 0)
     assert len(main) == len(rows) // 2 and {r["replicate"] for r in main} == {0}
     assert [r["case_id"] for r in main] == sorted(r["case_id"] for r in main)  # table order kept
@@ -657,15 +659,15 @@ def test_diagnostics_cover_suites_categories_directions_levels(tmp_path, table):
     assert "level:L8" in d and d["all"]["n"] == n
 
 
-def unit_stub(nr, sr):
-    return {"unit": {"nr": np.asarray(nr, float), "success": np.asarray(sr, float)}}
+def unit_stub(nr, sr, sha="candidate"):
+    return {"checkpoint_sha256": sha, "meta": [{"replicate": 0}], "unit": {"nr": np.asarray(nr, float), "success": np.asarray(sr, float)}}
 
 
 def test_stability_rule_distinguishes_material_and_noise_level_flips():
     rows = two_clip_rows()
     layout = scoring.Layout(rows)
     n = len(rows)
-    base = unit_stub(np.full(n, 90.0), np.full(n, 99.0))
+    base = unit_stub(np.full(n, 90.0), np.full(n, 99.0), "base")
     same = report.stability(layout, (base, unit_stub(np.full(n, 90.05), np.full(n, 99.0))),
                             (base, unit_stub(np.full(n, 89.97), np.full(n, 99.0))))
     assert same["stable"] and same["noise_level_sign_flips"] == ["S1.NR", "S2.NR", "HS.NR"] and not same["material_sign_flips"]
@@ -727,3 +729,138 @@ def test_copied_result_with_rewritten_id_is_refused(tmp_path, table):
     forged = report.load_run(f, rows, meta)  # internally consistent, so it loads
     with pytest.raises(ValueError, match="byte-identical"):
         report.units([a, forged])
+
+
+def test_archived_crossings_are_derived_without_mutating_rows():
+    row = dict(two_clip_rows()[0], max_extent_m=0.6, leaves_platform=False, steps_crossed=0)
+    corrected = scoring.Layout([row]).rows[0]
+    assert corrected["steps_crossed"] == 1 and corrected["leaves_platform"]
+    assert row["steps_crossed"] == 0 and not row["leaves_platform"]
+
+
+def test_stability_checks_model_order_and_replicate():
+    base, cand = unit_stub([], [], "base"), unit_stub([], [])
+    for second in ((cand, base), (base, unit_stub([], [], "other")), (base, base)):
+        with pytest.raises(ValueError, match="distinct checkpoints"):
+            report.stability(None, (base, cand), second)
+    cand["meta"][0]["replicate"] = 1
+    with pytest.raises(ValueError, match="unperturbed"):
+        report.stability(None, (base, cand), (base, cand))
+
+
+def test_perturbation_is_descriptive_only(tmp_path, table):
+    from dataclasses import replace
+
+    b = arm_units(tmp_path, table, "base", 0.9)
+    c = arm_units(tmp_path, table, "cand", 1.0)
+    for u in b + c:
+        for m in u["meta"]:
+            m["replicate"] = 1
+    layout = scoring.Layout([dict(r, replicate=1) for r in table[2]])
+    assert report.summary(layout, b[0]["raws"])["mode"] == "perturbation-diagnostic"
+    v, tab = report.compare(layout, [b], [c], decision=replace(spec.DECISION, bootstrap=10))
+    assert "HS.SR.sqrt" in tab and v["verdict"] == "perturbation-diagnostic"
+    assert not v["gates_applied"] and "screening_signal" not in v
+
+
+def test_hard_motion_preserves_failed_starts_for_reward_only():
+    layout = scoring.Layout(hs_rows())
+    n = len(layout.rows)
+    walk = np.array([r["category"] == "Walk" for r in layout.rows])
+    base = dict(nr=np.full(n, 90.), success=np.full(n, 100.), all_success=np.ones(n, bool),
+                **{key: np.full(n, 5.) for key in report.ERRORS})
+    cand = dict(nr=np.where(walk, 95., 80.), success=np.where(walk, 100., 50.), all_success=walk,
+                **{key: np.where(walk, 4., 99.) for key in report.ERRORS})
+    result = report.hard_motion(layout, base, cand)
+    for suite, cells in (("HS", 4), ("S2", 7)):
+        rows = result[suite]
+        assert rows["overall"]["common"] == cells
+        assert rows["overall"]["cases"] == 2 * cells
+        assert rows["overall"]["err_all_cm"]["delta"] == pytest.approx(-1)
+        assert rows["category"]["Sprint"]["err_all_cm"]["candidate"] is None
+        assert rows["category"]["Sprint"]["success"]["delta"] == pytest.approx(-50)
+        assert rows["clip"]["sprintB"]["nr"]["delta"] == pytest.approx(-10)
+        assert rows["category"]["Walk"]["err_lower_cm"]["baseline"] == pytest.approx(5)
+
+
+def test_dense_masks_and_reference_cycle(table):
+    layout = scoring.Layout(table[2])
+    assert [len(layout.members(k)) for k in ("S1", "S2", "HS", "S3")] == [9600, 17920, 20480, 1920]
+    assert starts.fall_cycle(np.array([.7, .2, .7]))
+    assert not starts.fall_cycle(np.array([.2, .7, .2]))
+    assert not starts.fall_cycle(np.array([.65, .2, .7]))
+
+
+def test_reference_cycle_keeps_failures():
+    rows = [dict(r, category="Fall Recovery", fall_cycle=True) for r in hs_rows() if r["clip"] == "walkA"]
+    layout = scoring.Layout(rows)
+    n = len(rows)
+    a = dict(nr=np.full(n, 90.), success=np.full(n, 100.), all_success=np.ones(n, bool),
+             **{k: np.full(n, 5.) for k in report.ERRORS})
+    b = {k: v.copy() for k, v in a.items()}
+    i = layout.members("HS")[0]
+    b["all_success"][i], b["success"][i], b["nr"][i], b["err_all_cm"][i] = False, 0, 50, 99
+    r = report.fall_recovery(layout, b, a)
+    assert r["all"]["cases"] == 4 and r["all"]["common"] == 3
+    assert r["all"]["nr"]["delta"] == -10 and r["all"]["success"]["delta"] == -25
+    assert r["all"]["err_all_cm"]["delta"] == 0
+    assert r["descend_L6"]["err_all_cm"]["candidate"] is None
+
+
+def test_motion_phases_thresholds_and_order():
+    from instinctlab.tasks.shadowing.pgmt.supermimic.evaluation.protocol import phases
+
+    v = np.zeros((501, 2))
+    v[:49, 0] = 3.1
+    assert not phases.classify("Sprint", {"velocity": v})["sustained"]
+    v[49, 0] = 3.1
+    assert phases.classify("Sprint", {"velocity": v})["sustained"]
+    assert phases.classify("Run", {"velocity": v}) == {"fast": True, "turn": False}
+    v[50:80, 1] = 2
+    assert phases.classify("Run", {"velocity": v})["turn"]
+    assert phases.classify("Dance", {"joint_rms": np.full(501, 3.2)})["dynamic"]
+    assert not phases.classify("Dance", {"joint_rms": np.zeros(501)})["dynamic"]
+    assert phases.classify("Fall Recovery", {"height": np.array([.7, .2, .7])})["cycle"]
+
+
+def test_jump_needs_takeoff_clearance_and_landing():
+    from instinctlab.tasks.shadowing.pgmt.supermimic.evaluation.protocol import phases
+
+    ground = np.zeros((501, 2), bool)
+    bottom = np.zeros((501, 2))
+    signals = dict(ground=ground, bottom=bottom)
+    ground[10] = True
+    bottom[11:30] = .08
+    assert not phases.classify("Jump", signals)["flight"]
+    ground[30] = True
+    assert phases.classify("Jump", signals)["flight"]
+    bottom[:, 0] = 0
+    assert not phases.classify("Jump", signals)["flight"]
+
+
+def test_fight_and_paired_phase_coverage():
+    from instinctlab.tasks.shadowing.pgmt.supermimic.evaluation.protocol import phases
+
+    ground = np.zeros((501, 2), bool)
+    ground[:20, 0] = True
+    signals = dict(ground=ground, free=~ground, yaw_rate=np.full(501, 5.),
+                   foot_height=np.full((501, 2), .4), foot_speed=np.full((501, 2), 3.))
+    assert all(phases.classify("Fight", signals).values())
+    signals["free"][:] = False
+    assert phases.classify("Fight", signals) == {"spin": True, "kick": False, "single_support": False}
+    rows = [dict(r, category="Run", frame=i) for i, r in enumerate(hs_rows()) if r["clip"] == "walkA"]
+    meta = dict(table_sha256="a")
+    index = dict(version=phases.VERSION, table_sha256="b", clips={"walkA": {str(r["frame"]): ["fast", "turn"] for r in rows}})
+    with pytest.raises(ValueError, match="different"):
+        phases.attach(rows, meta, index)
+    index.update(meta)
+    phases.attach(rows, meta, index)
+    layout = scoring.Layout(rows)
+    n = len(rows)
+    base = dict(nr=np.full(n, 80.), success=np.full(n, 100.), all_success=np.ones(n, bool),
+                **{k: np.full(n, 5.) for k in report.ERRORS})
+    cand = dict(base, success=np.zeros(n), all_success=np.zeros(n, bool))
+    r = report.phase_report(layout, cand, base)["Run"]
+    assert r["all"]["cases"] == r["subgroups"]["fast"]["all"]["cases"] == 4
+    assert r["subgroups"]["turn"]["all"]["success"]["delta"] == -100
+    assert r["all"]["err_all_cm"]["delta"] is None

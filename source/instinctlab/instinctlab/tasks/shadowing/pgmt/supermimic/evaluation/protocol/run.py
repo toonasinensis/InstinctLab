@@ -143,9 +143,14 @@ def load_any_policy(saved, num_actions, device):
 
 
 def _check_geometry(cfg):
-    terrains = cfg.scene.terrain.terrain_generator.sub_terrains
+    generator = cfg.scene.terrain.terrain_generator
+    terrains = generator.sub_terrains
     for name in ("stairs_up", "stairs_down"):
         sub = terrains[name]
+        span = min(generator.size) - 2 * sub.border_width
+        rings = int((span - sub.platform_width) // (2 * sub.step_width)) + 1
+        if abs(span - 2 * rings * sub.step_width - spec.STAIRS_PLATEAU_WIDTH_M) > 1e-9:
+            raise ValueError(f"{name}: generated plateau differs from the protocol")
         if abs(sub.platform_width - spec.STAIRS_PLATFORM_WIDTH_M) > 1e-9 or abs(sub.step_width - spec.STAIRS_STEP_WIDTH_M) > 1e-9:
             raise ValueError(f"{name}: platform {sub.platform_width} m / tread {sub.step_width} m differ from the protocol")
 

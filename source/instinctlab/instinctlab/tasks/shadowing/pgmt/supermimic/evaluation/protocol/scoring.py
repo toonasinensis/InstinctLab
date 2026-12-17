@@ -73,7 +73,13 @@ class Layout:
     """Index cases by (clip, cell) for a suite; replicate and start are averaged inside a cell."""
 
     def __init__(self, rows):
-        self.rows = rows
+        # Archived starts used the generator bound. Never mutate hash-checked source rows.
+        self.rows = []
+        for row in rows:
+            if "max_extent_m" in row:
+                steps = spec.steps_crossed(row["max_extent_m"])
+                row = dict(row, steps_crossed=steps, leaves_platform=steps >= spec.HS_CROSS_MIN_STEPS)
+            self.rows.append(row)
         self.clips = sorted({r["clip"] for r in rows})
         self.category = {r["clip"]: r["category"] for r in rows}
         self.clip_index = {c: i for i, c in enumerate(self.clips)}
@@ -86,7 +92,9 @@ class Layout:
             key = spec.Cell(r["terrain"], r["level"]).key
             if key not in keys:
                 continue
-            # S1 and S3 use only the S1 starts; S2 and HS use all starts of their cells.
+            # HS-only starts must not enter S2.
+            if suite == "S2" and not r.get("in_s2", True):
+                continue
             if suite in ("S1", "S3") and not r["in_s1"]:
                 continue
             # HS-Cross: reference path leaves the stairs platform (precomputed, outcome-independent).
