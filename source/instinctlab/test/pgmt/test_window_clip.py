@@ -563,6 +563,26 @@ def sparse_worker(rank, directory):
 
 
 class SparseClippingTests(unittest.TestCase):
+    def test_split_survival_includes_velocity_gradient_once(self):
+        from unittest.mock import patch
+        from instinctlab.tasks.shadowing.pgmt.supermimic.learners import pgmt_policy_learner
+
+        batch = risk_batch(64)
+        base, split = (risk_learner(64, True, True) for _ in range(2))
+        base._train_batch(batch)
+        network = split.policy.network
+        split.policy.normalizer = nn.Identity()
+        network.estimate_velocity = lambda x: network(x)
+        # The toy state has no quaternion. Supply a fixed body velocity for both paths.
+        target = torch.ones(64, A)
+        initial = split.wm_env.reset(batch)["actor"]
+        loss = (network(initial) - target).square().mean()
+        extra = torch.cat([g.flatten() for g in torch.autograd.grad(loss, network.parameters())])
+        with patch.object(pgmt_policy_learner, "quat_apply_inverse", return_value=target):
+            result = split._train_batch(batch)
+        torch.testing.assert_close(result["velocity_loss"], loss)
+        torch.testing.assert_close(grads(split), grads(base) + extra, rtol=1e-5, atol=1e-6)
+
     def test_split_ddp_matches_dense_reference_and_global_percentile(self):
         with tempfile.TemporaryDirectory() as directory:
             mp.spawn(sparse_worker, args=(directory,), nprocs=2)
