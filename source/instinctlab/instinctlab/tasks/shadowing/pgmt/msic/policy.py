@@ -7,6 +7,7 @@ from torch.nn import functional as F
 
 from instinctlab.assets.pgmt_g1 import BODY_NAMES
 from instinctlab.tasks.shadowing.pgmt.models.cross_attention import unpack_terms
+from instinctlab.tasks.shadowing.pgmt.models.restored_cnn import CnnActor
 from instinctlab.tasks.shadowing.pgmt.models.terrain import TerrainActor
 from instinctlab.tasks.shadowing.pgmt.models.terrain_cnn import TerrainCNNActor
 from instinctlab.utils.instinct_rl_cli import load_saved_yaml
@@ -19,18 +20,19 @@ class TerrainPolicy:
         native = saved.get("supermimic", {})
         self.cnn = native.get("schema") == "pgmt-supermimic-upstream-v2"
         if not self.cnn and saved.get("infos", {}).get("schema") != "pgmt-lafan-terrain-v1":
-            raise ValueError("Select a native PGMT terrain or SuperMimic TerrainCNNActor checkpoint")
+            raise ValueError("Select a native PGMT terrain or SuperMimic height-scan checkpoint")
         self.env_cfg = load_saved_yaml(str(self.path.parent / "params/env.yaml"))
         if self.cnn:
             config = native["contract"]["policy"]
-            if config["class_name"] != "instinctlab.tasks.shadowing.pgmt.models.terrain_cnn:TerrainCNNActor":
+            actors = {f"{cls.__module__}:{cls.__name__}": cls for cls in (TerrainCNNActor, CnnActor)}
+            if config["class_name"] not in actors:
                 raise ValueError(f"Unsupported SuperMimic actor: {config['class_name']}")
             self.scan_shape = tuple(config["scan_shape"])
             scan = saved.get("scan187", {}).get("scan", self.env_cfg.get("height_scan"))
             if scan is None or tuple(round(size / scan["spacing"]) + 1 for size in scan["size"]) != self.scan_shape:
                 raise ValueError(f"Height scan configuration must match the checkpoint shape {self.scan_shape}")
             self.env_cfg["height_scan"] = scan
-            self.actor = TerrainCNNActor(29, self.scan_shape).eval()
+            self.actor = actors[config["class_name"]](29, self.scan_shape).eval()
         else:
             self.scan_shape = (21, 21)
             self.actor = TerrainActor().eval()
@@ -68,6 +70,8 @@ class TerrainPolicy:
     def _forward(self, obs, *, terrain_off=False):
         x = self.normalize(obs)
         actor = self.actor
+        if isinstance(actor, CnnActor):
+            return dict(actions=actor.action_from_inputs(*actor.inputs(x), terrain_off=terrain_off))
         if self.cnn:
             if terrain_off:
                 state, scan = actor.inputs(x)

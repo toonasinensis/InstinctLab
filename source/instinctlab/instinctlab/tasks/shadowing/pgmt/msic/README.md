@@ -25,9 +25,9 @@ Space pauses; R resets; G toggles the reference; H toggles the scan; V switches 
 terrain-adjusted reference display. Time-based reset defaults off (`--reset-seconds 0`);
 failure, motion-end and tile-exit resets stay active.
 
-The player loads native `TerrainActor` (21 × 21) and SuperMimic `TerrainCNNActor` checkpoints,
+The player loads native `TerrainActor` (21 × 21) and SuperMimic `TerrainCNNActor` and multi-encoder `CnnActor` checkpoints,
 including Height187 (17 × 11). It uses the raw actor weights, frozen observation statistics,
-and the checkpoint's scan size, spacing, and offset for the CNN. Both actors receive raw terrain
+and the checkpoint's scan size, spacing, and offset for the CNN. All actors receive raw terrain
 heights. Joint mapping, PD, action scales, armature, limits and reset duration come from the saved environment.
 NPZ remains WXYZ at the boundary. Scan point order matches the native ray pattern exactly;
 the panel converts it to physical XY for display. There is no training, automatic evaluation,
