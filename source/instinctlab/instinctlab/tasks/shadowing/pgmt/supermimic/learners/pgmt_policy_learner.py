@@ -20,6 +20,7 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.learners.policy_learner import 
     ActorCriticPolicyLearner as SuperMimicPolicyLearner,
 )
 
+from ...tensor_math import quat_apply_inverse
 from .learner_utils import _capture_stream_and_pool
 from .pgmt_learner_utils import build_optimizers, hidden_matrices, optimize
 from .pgmt_survival import SurvivalReplay, survival_rows
@@ -218,13 +219,14 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             imagination_survival=result["survival"],
             reward_means=result["reward_means"],
             **{key: value for key, value in critic.items() if key.startswith("ValueGradient/")},
-            **{key: value for key, value in result.items() if key.startswith(("Encoder/", "WindowClip/"))}
+            **{key: value for key, value in result.items() if key == "velocity_loss" or key.startswith(("Encoder/", "WindowClip/"))}
         )
 
     def imagine(self, inputs):
         """The learner owns actor execution, value bootstrap and return targets."""
         clip = self.cfg.window_clip != "none" and torch.is_grad_enabled()
         observation = self.wm_env.reset(inputs)
+        initial_obs = observation["actor"]
         if clip:
             data = inputs["data"]
             family = data["family"][:, 0].long().clamp(0, WINDOW_CLIP_FAMILIES - 1)
@@ -286,8 +288,20 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
                 # Keep the forward return intact. Only these survival derivatives move to replay.
                 trajectory["survival"] = survival.index_copy(0, rows, selected)
         loss, targets = self.objective_forward(trajectory["rewards"], trajectory["survival"], terminal_value, values)
+        # This auxiliary loss belongs to the primary path only, never to survival replay.
+        diagnostics = {}
+        if hasattr(self.policy.network, "estimate_velocity"):
+            state = inputs["data", "state"][:, 0]
+            target = quat_apply_inverse(state[:, 3:7], state[:, 7:10]).detach()
+            prediction = self.policy.network.estimate_velocity(self.policy.normalizer(initial_obs))
+            velocity_loss = (prediction - target).square().mean()
+            diagnostics["velocity_loss"] = velocity_loss.detach()
+            loss = loss + velocity_loss
+            if clip and self.cfg.window_clip == "exact":
+                self._window_clip["velocity_target"] = target
         return dict(
             loss=loss,
+            **diagnostics,
             features=features[:, :-1].detach(),
             targets=targets,
             survival=trajectory["survival"].prod(1).detach().mean(),
@@ -535,10 +549,15 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
     def _window_clip_surrogate(self, actor_inputs, weighted_gradient):
         # d/dtheta sum_t <mu_theta(o_t), w_i g_{i,t}> = sum_i w_i dLoss_i/dtheta, with o_t held fixed.
         # One actor call per step keeps the rollout's batch shape (compiled kernels, conv workspace).
-        return sum(
+        loss = sum(
             (self.policy(observation.detach()) * gradient).sum()
             for observation, gradient in zip(actor_inputs.unbind(0), weighted_gradient.unbind(0))
         )
+
+        if "velocity_target" in self._window_clip:
+            velocity = self.policy.network.estimate_velocity(self.policy.normalizer(actor_inputs[0].detach()))
+            loss = loss + (velocity - self._window_clip["velocity_target"]).square().mean()
+        return loss
 
     @staticmethod
     def _gather_windows(*values):

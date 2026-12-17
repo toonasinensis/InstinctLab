@@ -70,7 +70,9 @@ class G1PGMTSuperMimicCfg:
     runner_class_name: str = "instinctlab.tasks.shadowing.pgmt.supermimic.runners.pgmt_runner:PGMTSuperMimicRunner"
     seed: int = 42
     device: str = "cuda:0"
-    policy: HeightScanActorCfg = HeightScanActorCfg()
+    policy: HeightScanActorCfg = HeightScanActorCfg(
+        class_name="instinctlab.tasks.shadowing.pgmt.models.restored_cnn:CnnActor"
+    )
     normalizers: NormalizersCfg = NormalizersCfg()
     supermimic: dict = asdict(full_recipe())
     foot_contact: dict = asdict(ContactRewardCfg())
@@ -92,6 +94,7 @@ class G1PGMTSuperMimicCfg:
 
 @configclass
 class G1PGMTSuperMimicBaselineCfg(G1PGMTSuperMimicCfg):
+    policy: HeightScanActorCfg = HeightScanActorCfg()
     supermimic: dict = asdict(baseline_recipe())
     run_name: str = "Baseline"
 
@@ -105,6 +108,7 @@ class Height187PPOAlgorithmCfg(AlgorithmCfg):
 
 @configclass
 class G1PGMTHeight187PPOCfg(G1PGMTSuperMimicCfg):
+    policy: HeightScanActorCfg = HeightScanActorCfg()
     runner_class_name: str = "instinctlab.tasks.shadowing.pgmt.height187_ppo:Height187PPORunner"
     supermimic: dict = asdict(full_recipe(l3b=False))
     algorithm: Height187PPOAlgorithmCfg = Height187PPOAlgorithmCfg()

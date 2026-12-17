@@ -87,7 +87,8 @@ class PGMTPolicy(nn.Module):
         return self.network.action_from_inputs(*inputs)
 
     def finish_collection(self):
-        self.network.intent = self.network.intent.detach()
+        if hasattr(self.network, "intent"):
+            self.network.intent = self.network.intent.detach()
 
     def collect(self, observation):
         # Native forward records encoder/selector diagnostics used by the viewer.
