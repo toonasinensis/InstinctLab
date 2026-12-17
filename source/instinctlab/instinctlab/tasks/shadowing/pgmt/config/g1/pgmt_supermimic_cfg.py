@@ -1,6 +1,7 @@
 """Readable training recipes for the composed SuperMimic backend."""
 
 import math
+import os
 from dataclasses import asdict, replace
 
 from isaaclab.utils import configclass
@@ -33,6 +34,19 @@ def full_recipe(*, l3b=True):
     cfg = SuperMimicCfg()
     policy = cfg.policy
     if l3b:
+        # NCCL graph capture requires this launch setting before process group creation.
+        capture = int(os.getenv("WORLD_SIZE", "1")) > 1 and os.getenv("TORCH_NCCL_ASYNC_ERROR_HANDLING") == "0"
+        cfg = replace(
+            cfg,
+            collection=replace(cfg.collection, replay_steps=500),
+            execution=replace(
+                cfg.execution,
+                compile="chain",
+                distributed_actor_cuda_graph=capture,
+                distributed_critic_cuda_graph=capture,
+                distributed_wm_cuda_graph=capture,
+            ),
+        )
         policy = replace(
             policy,
             window_clip="suffix",
