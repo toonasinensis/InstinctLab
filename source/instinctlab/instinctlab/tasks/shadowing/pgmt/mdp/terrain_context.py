@@ -28,14 +28,8 @@ class TerrainContext:
             [TERRAIN_FAMILIES[name] for name in self.column_names], device=device, dtype=torch.long
         )
 
-    def query(self, xy):
-        """World xy of ANY shape [...,2] -> height, upward normal, validity."""
-        shape = xy.shape[:-1]
-        if self.env.scene.terrain.cfg.terrain_type == "plane":
-            h = xy.new_zeros(shape)
-            normal = xy.new_zeros(*shape, 3)
-            normal[..., 2] = 1
-            return h, normal, torch.ones(shape, dtype=torch.bool, device=xy.device)
+    @property
+    def mesh(self):
         if not hasattr(self, "_mesh"):
             import numpy as np
 
@@ -55,7 +49,17 @@ class TerrainContext:
             points = points @ transform[:3, :3].T + transform[:3, 3]
             indices = np.asarray(geometry.GetFaceVertexIndicesAttr().Get())
             self._mesh = convert_to_warp_mesh(points, indices, device=self.command.device)
-        mesh = self._mesh
+        return self._mesh
+
+    def query(self, xy):
+        """World xy of ANY shape [...,2] -> height, upward normal, validity."""
+        shape = xy.shape[:-1]
+        if self.env.scene.terrain.cfg.terrain_type == "plane":
+            h = xy.new_zeros(shape)
+            normal = xy.new_zeros(*shape, 3)
+            normal[..., 2] = 1
+            return h, normal, torch.ones(shape, dtype=torch.bool, device=xy.device)
+        mesh = self.mesh
         starts = xy.new_zeros(xy.numel() // 2, 3)
         starts[:, :2] = xy.reshape(-1, 2)
         starts[:, 2] = 100.0

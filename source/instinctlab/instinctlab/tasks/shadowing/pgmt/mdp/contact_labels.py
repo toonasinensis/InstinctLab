@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 
-def collision_vertices(urdf):
+def collision_vertices(urdf, *, cylinders_as_capsules=False):
     tree = ET.parse(urdf)
     output = {}
     for link in tree.findall("link"):
@@ -27,7 +27,7 @@ def collision_vertices(urdf):
                 points = shape.convex_hull.vertices * np.fromstring(mesh.get("scale", "1 1 1"), sep=" ")
             elif geometry.find("box") is not None:
                 points = trimesh.creation.box(np.fromstring(geometry.find("box").attrib["size"], sep=" ")).vertices
-            elif geometry.find("cylinder") is not None:
+            elif geometry.find("cylinder") is not None and not cylinders_as_capsules:
                 cylinder = geometry.find("cylinder")
                 points = trimesh.creation.cylinder(
                     float(cylinder.attrib["radius"]),
@@ -39,13 +39,18 @@ def collision_vertices(urdf):
                     subdivisions=2,
                     radius=float(geometry.find("sphere").attrib["radius"]),
                 ).vertices
-            elif geometry.find("capsule") is not None:
+            elif geometry.find("capsule") is not None or geometry.find("cylinder") is not None:
                 # Roban uses URDF capsules: length is the cylindrical segment,
                 # centred at the link collision origin, with spherical end caps.
-                capsule = geometry.find("capsule")
+                capsule = (
+                    geometry.find("capsule") if geometry.find("capsule") is not None else geometry.find("cylinder")
+                )
                 sphere = trimesh.creation.icosphere(subdivisions=2, radius=float(capsule.attrib["radius"])).vertices
                 half = np.array([0.0, 0.0, float(capsule.attrib["length"]) / 2])
                 points = np.concatenate((sphere - half, sphere + half))
+                if cylinders_as_capsules:
+                    # Sample the shaft too, where a step edge can sit between the two caps.
+                    points = np.unique(np.concatenate((points, sphere * [1, 1, 0])).round(8), axis=0)
             else:
                 raise ValueError(f"Unsupported collision geometry on {link.attrib['name']}: {ET.tostring(geometry)}")
             origin = collision.find("origin")

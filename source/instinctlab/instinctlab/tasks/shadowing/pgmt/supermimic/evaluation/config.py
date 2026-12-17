@@ -21,6 +21,7 @@ class EnvironmentOverrides:
     motion_buffer: str = "LAFAN"
     motion_names: list[str] | None = None
     finish_flat_warmup: bool = False
+    spawn_height_mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,8 @@ def apply_overrides(cfg, overrides):
             terrain.proportion = overrides.terrain_proportions.get(name, 0.0)
     if overrides.terrain_sampling_weights is not None:
         cfg.commands.motion.terrain_sampling_weights = copy.deepcopy(overrides.terrain_sampling_weights)
+    if overrides.spawn_height_mode is not None:
+        cfg.commands.motion.spawn_height_mode = overrides.spawn_height_mode
     if overrides.motion_names is not None:
         cfg.scene.motion_reference.motion_buffers[overrides.motion_buffer].motion_names = list(overrides.motion_names)
 
@@ -91,6 +94,9 @@ def prepare_config(settings):
     weights = saved_env["commands"]["motion"].pop("terrain_sampling_weights", {})
     cfg, _ = cli.resolve_saved_cfg(settings.task, [], env_yaml=copy.deepcopy(saved_env), play_mode=False)
     cfg.commands.motion.terrain_sampling_weights = weights
+    # Older training YAML predates the new default. Reproduce its original spawn unless explicitly overridden.
+    if "spawn_height_mode" not in saved_env["commands"]["motion"] and hasattr(cfg.commands.motion, "spawn_height_mode"):
+        cfg.commands.motion.spawn_height_mode = "legacy"
     before = canonical(cfg)
     for section in ("observations", "terminations", "events", "actions"):
         if canonical(saved_env[section]) != before[section]:

@@ -116,6 +116,18 @@ class TerrainMotion(CommandTerm):
                 else None
             ),
         )
+        self.collision_spawn = None
+        if cfg.spawn_height_mode == "collision":
+            if not cfg.randomize_platform_spawn:
+                raise ValueError("Collision spawn requires a generated platform terrain")
+            from .collision_spawn import CollisionSpawn
+
+            self.collision_spawn = CollisionSpawn(
+                self.reference.cfg.robot_model_path, self.robot.joint_names, self.device
+            )
+            self.sampling_contract["platform_spawn"]["height_mode"] = "collision_3cm_v1"
+        elif cfg.spawn_height_mode != "legacy":
+            raise ValueError(f"Unknown spawn height mode: {cfg.spawn_height_mode}")
         if cfg.spawn_root_only or cfg.off_platform_half_width != 1.1:
             self.sampling_contract["platform_spawn"]["root_only"] = cfg.spawn_root_only
             self.sampling_contract["off_platform_half_width"] = cfg.off_platform_half_width
@@ -383,8 +395,8 @@ class TerrainMotion(CommandTerm):
         self.offset[ids, :2] -= quat_apply(self.rotation[ids], local)[:, :2]
         # 出生先以地形原点高度为基准，之后由 TerrainContext 查询局部地面并更新参考支撑高度。
         self.terrain.support_z[ids] = self.env.scene.env_origins[ids, 2]
-        bottom = self.label_bottom[self.frame_ids[ids]].nan_to_num(nan=0).amin(-1)
-        spawn_lift = (0.075 - bottom).clamp_min(0)
+        state_quat = self.anchor_quat_w[ids]
+        joint_pos = self.joint_pos[ids]
         if self.cfg.randomize_platform_spawn:
             relative_xy = self.body_pos_w[ids, :, :2] - self.env.scene.env_origins[ids, None, :2]
             if forced is not None:
@@ -417,24 +429,29 @@ class TerrainMotion(CommandTerm):
                 labels.any(-1), (foot_height * labels).sum(-1) / labels.sum(-1).clamp_min(1), root_height
             )
             self.terrain.support_z[ids] = support
-            # Probe each body center and a 20 cm square around it. These samples
-            # preserve the old flat-ground clearance while accounting for roughness.
-            margin = self.cfg.spawn_platform_margin
-            offsets = body_xy.new_tensor(
-                [[0, 0], [-margin, -margin], [-margin, margin], [margin, -margin], [margin, margin]]
-            )
-            heights, _, valid = self.terrain.query(body_xy[:, :, None, :] + offsets)
-            if not (root_valid.all() and foot_valid.all() and valid.all()):
+            state_pos = self.anchor_pos_w[ids]
+            if self.collision_spawn is not None:
+                spawn_lift = self.collision_spawn.lift(self.terrain.mesh, state_pos, state_quat, joint_pos)
+                valid = torch.isfinite(spawn_lift)
+            else:
+                # Preserve the five-probe rule for historical checkpoints.
+                margin = self.cfg.spawn_platform_margin
+                offsets = body_xy.new_tensor(
+                    [[0, 0], [-margin, -margin], [-margin, margin], [margin, -margin], [margin, margin]]
+                )
+                heights, _, valid = self.terrain.query(body_xy[:, :, None, :] + offsets)
+                body_bottom = self.label_bottom[self.frame_ids[ids]].nan_to_num(nan=0)
+                spawn_lift = (0.075 + heights.amax(-1) - support[:, None] - body_bottom).amax(-1).clamp_min(0)
+            if not (root_valid.all() & foot_valid.all() & valid.all()):
                 raise FloatingPointError("Random platform spawn produced an invalid terrain height query")
-            body_bottom = self.label_bottom[self.frame_ids[ids]].nan_to_num(nan=0)
-            spawn_lift = (0.075 + heights.amax(-1) - support[:, None] - body_bottom).amax(-1).clamp_min(0)
             self.spawn_lift[ids] = spawn_lift
-        state_pos = self.anchor_pos_w[ids].clone()
-        # 按源帧所有部位的最低碰撞点，仅向上抬高实际机器人，争取相对基准面 7.5 cm 的净空。
-        # 此额外出生抬升不写入参考轨迹，也不是对局部地形逐个碰撞点做避障。
+        else:
+            state_pos = self.anchor_pos_w[ids]
+            bottom = self.label_bottom[self.frame_ids[ids]].nan_to_num(nan=0).amin(-1)
+            spawn_lift = (0.075 - bottom).clamp_min(0)
+        # Only lift the simulated robot. Reference and support height stay unchanged.
         state_pos[:, 2] += spawn_lift
-        self.robot.write_root_pose_to_sim(torch.cat((state_pos, self.anchor_quat_w[ids]), -1), env_ids=ids)
-        # 根部速度随出生 yaw 旋转；关节位置和速度直接使用所选参考帧。
+        self.robot.write_root_pose_to_sim(torch.cat((state_pos, state_quat), -1), env_ids=ids)
         self.robot.write_root_velocity_to_sim(
             torch.cat(
                 (
@@ -445,7 +462,7 @@ class TerrainMotion(CommandTerm):
             ),
             env_ids=ids,
         )
-        self.robot.write_joint_state_to_sim(self.joint_pos[ids], self.joint_vel[ids], env_ids=ids)
+        self.robot.write_joint_state_to_sim(joint_pos, self.joint_vel[ids], env_ids=ids)
         # 重置时用已知参考脚位置查询地形，避免读取尚未刷新的旧身体缓存；同时清空接触事件历史。
         self.terrain.update(reset_ids=ids)
         self.contacts.reset(ids)
@@ -461,6 +478,7 @@ class TerrainMotionCfg(CommandTermCfg):
     randomize_terrain_on_reset: bool = False
     randomize_platform_spawn: bool = False
     spawn_root_only: bool = False
+    spawn_height_mode: str = "legacy"
     off_platform_half_width: float = 1.1
     spawn_platform_margin: float = 0.2
     spawn_center_region_width: float = 2.0

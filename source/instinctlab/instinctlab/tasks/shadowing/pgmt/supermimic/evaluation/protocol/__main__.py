@@ -29,6 +29,7 @@ def main(argv=None):
         q.add_argument("--num-envs", type=int, default=1536)
         q.add_argument("--eval-seed", type=int, default=42, help="Evaluation RNG seed (not the training seed)")
         q.add_argument("--device")
+        q.add_argument("--spawn-height-mode", choices=("legacy", "collision"), help="Override the pinned spawn rule")
         q.add_argument("--clips", nargs="+", help="Screening only: evaluate whole clips by name")
 
     r = sub.add_parser("run", help="One execution per checkpoint on one replicate (needs the simulator)")
@@ -233,7 +234,7 @@ def run(args, table, table_meta):
         checkpoint=args.checkpoint[0],
         env_config=args.env_config,
         output=args.output,
-        environment=environment_overrides(args.num_envs, args.eval_seed),
+        environment=environment_overrides(args.num_envs, args.eval_seed, args.spawn_height_mode),
     )
     cfg = prepare_config(settings)
     # The training task staggers the first episode (initial_time_out); protocol episodes always get the full horizon.

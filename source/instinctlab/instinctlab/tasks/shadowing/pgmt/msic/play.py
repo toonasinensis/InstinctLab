@@ -32,6 +32,11 @@ def parser():
     p.add_argument("--start-frame", type=int, default=1500)
     p.add_argument("--start-xy", type=float, nargs=2, default=(0.0, 0.0))
     p.add_argument("--heading-deg", type=float, default=0.0)
+    p.add_argument(
+        "--spawn-height-mode",
+        choices=("collision", "legacy"),
+        help="Override saved placement. Older Height187 CNNs use collision in the interactive viewer.",
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--port", type=int, default=6020)
     p.add_argument("--speed", type=float, default=1.0)
@@ -53,6 +58,8 @@ def main():
         raise ValueError("Speed must be positive and steps nonnegative")
     torch.set_num_threads(1)
     policy = TerrainPolicy(args.checkpoint)
+    if args.spawn_height_mode is not None:
+        policy.env_cfg["commands"]["motion"]["spawn_height_mode"] = args.spawn_height_mode
     model, _, info = build_scene(args.terrain, args.level, args.seed, policy.env_cfg["sim"]["dt"])
     sim = PGMTMuJoCo(
         model,

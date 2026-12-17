@@ -25,6 +25,15 @@ Space pauses; R resets; G toggles the reference; H toggles the scan; V switches 
 terrain-adjusted reference display. Time-based reset defaults off (`--reset-seconds 0`);
 failure, motion-end and tile-exit resets stay active.
 
+The interactive MuJoCo viewer honors the saved `spawn_height_mode`. Older Height187
+CNNs without this setting default to `collision` here. Use `--spawn-height-mode legacy`
+for the original viewer placement, or `--spawn-height-mode collision` for the new rule.
+The latter samples the training collision surfaces at the reference joint angles and
+raises only the robot by the positive depth plus 3 cm. Both modes check remaining
+MuJoCo penetration. The scene state reports this extra correction in `collision_lift_m`
+and total height above the reference in `total_lift_m`. For historical comparisons,
+select the same mode explicitly in the viewer and evaluation.
+
 The player loads native `TerrainActor` (21 × 21) and SuperMimic `TerrainCNNActor` and multi-encoder `CnnActor` checkpoints,
 including Height187 (17 × 11). It uses the raw actor weights, frozen observation statistics,
 and the checkpoint's scan size, spacing, and offset for the CNN. All actors receive raw terrain

@@ -69,3 +69,17 @@ The original trace files stay unchanged. Macro results average episodes within e
 terrain and then give each terrain equal weight; valid foot-frame counts are also saved.
 Tracking errors, failures and episode duration accompany edge rates so reduced exposure
 from an early failure is visible.
+
+## Height187 SuperMimic spawn height
+
+New SuperMimic and SuperMimicBaseline runs default to
+`env.commands.motion.spawn_height_mode=collision`. Reset uses the commanded pose and
+the simulation mesh. It lifts the robot by the largest positive terrain penetration
+sampled on the G1 collision surfaces plus 3 cm. The reference, support filter and
+termination thresholds are unchanged. Use `legacy` to reproduce the five probes
+per link and 7.5 cm margin.
+
+Evaluation inherits the saved environment. YAML without this field uses `legacy`.
+To compare existing policies with the new placement, pass `--spawn-height-mode collision`
+to `evaluation.protocol run` or set `environment.spawn_height_mode` in the evaluation
+settings YAML. Use the same mode for every model in a comparison.

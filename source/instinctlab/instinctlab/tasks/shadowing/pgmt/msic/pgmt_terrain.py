@@ -158,8 +158,15 @@ def layout_heights(info, xy):
     """Exact vertical intersection with the same axis-aligned boxes as the sim."""
     xy = np.asarray(xy, dtype=float)
     height = np.full(xy.shape[:-1], info["plane_height_m"])
+    if not xy.size:
+        return height
+    # Skip distant tiles before evaluating thousands of collision vertices per reset.
+    points = xy.reshape(-1, 2)
+    lo, hi = points.min(axis=0), points.max(axis=0)
     for box in info["boxes"]:
         center, size = np.array(box["center"]), np.array(box["dimensions"])
+        if (center[:2] + size[:2] / 2 < lo).any() or (center[:2] - size[:2] / 2 > hi).any():
+            continue
         inside = (np.abs(xy - center[:2]) <= size[:2] / 2).all(-1)
         height[inside] = np.maximum(height[inside], center[2] + size[2] / 2)
     return height

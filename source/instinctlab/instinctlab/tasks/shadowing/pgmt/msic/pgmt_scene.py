@@ -22,7 +22,7 @@ TERRAINS = {
 
 
 class SceneCatalog:
-    def __init__(self, motion_dir, contacts, seed=42, clearance=0.075):
+    def __init__(self, motion_dir, contacts, seed=42, clearance=None):
         self.motion_dir, self.contacts = Path(motion_dir), Path(contacts)
         self.seed, self.clearance = seed, clearance
         manifest = json.loads((self.contacts / "manifest.json").read_text())

@@ -47,6 +47,8 @@ class TerrainPolicy:
         self.gate = float(self.actor.terrain_gate)
         self.update = saved["iter"]
         command = self.env_cfg["commands"]["motion"]
+        if self.cnn and self.scan_shape == (17, 11):
+            command.setdefault("spawn_height_mode", "collision")
         command.update(
             body_names=list(BODY_NAMES),
             future_step_num=list(range(11)),

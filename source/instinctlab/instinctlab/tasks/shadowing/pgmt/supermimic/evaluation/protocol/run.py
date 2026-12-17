@@ -25,7 +25,7 @@ ERROR_FIELDS = (
 REFERENCE_TIMER_TERMS = ("joint_pos_ref_command", "joint_vel_ref_command")
 
 
-def environment_overrides(num_envs, seed):
+def environment_overrides(num_envs, seed, spawn_height_mode=None):
     """Protocol terrain atlas: one column per evaluated terrain, ten level rows, fixed episode length."""
     from ..config import EnvironmentOverrides
 
@@ -37,6 +37,7 @@ def environment_overrides(num_envs, seed):
         terrain_proportions={name: 1.0 / len(TERRAINS) for name in TERRAINS},
         terrain_sampling_weights={},
         finish_flat_warmup=True,
+        spawn_height_mode=spawn_height_mode,
     )
 
 
@@ -59,6 +60,10 @@ def fingerprint(cfg):
         episode_length_s=c.get("episode_length_s"),
         terrain=c.get("scene", {}).get("terrain"),
     )
+    # Legacy runs retain their original fingerprint. Do not pair different placement algorithms.
+    spawn = c["commands"]["motion"].get("spawn_height_mode", "legacy")
+    if spawn != "legacy":
+        parts["spawn_height_mode"] = spawn
     return _sha(parts), _sha(c.get("rewards"))
 
 

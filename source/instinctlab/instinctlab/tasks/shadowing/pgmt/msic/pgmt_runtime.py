@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import re
+from functools import lru_cache
 from pathlib import Path
 
 import mujoco
@@ -12,7 +13,7 @@ from .math_utils import matrix_from_quat, quat_apply_inverse, quat_inv, quat_mul
 from .motion import MotionData
 from .mujoco_robot import name_to_actuator_ids, name_to_body_ids, name_to_joint_qvel_addrs
 from .observations import ImuReader, TermMajorHistory, fallback_prop_terms
-from .pgmt_terrain import TerrainScanner, yaw_rotation
+from .pgmt_terrain import TerrainScanner, layout_heights, yaw_rotation
 
 REFERENCE_DISPLAYS = {"terrain": "地形适配参考", "source": "原始 NPZ（不抬高）"}
 
@@ -80,6 +81,30 @@ def validate_reset_seconds(value):
     return seconds
 
 
+@lru_cache(maxsize=1)
+def _collision_vertices():
+    from instinctlab.assets.pgmt_g1 import G1_CYLINDER_CFG
+
+    from ..mdp.contact_labels import collision_vertices
+
+    return collision_vertices(Path(G1_CYLINDER_CFG.spawn.asset_path), cylinders_as_capsules=True)
+
+
+def collision_depth(model, data, terrain_info):
+    """Sample the training collision surfaces at the commanded pose, before any lift."""
+    mujoco.mj_kinematics(model, data)
+    vertices = _collision_vertices()
+    ids = name_to_body_ids(model, list(vertices))
+    xyz = np.concatenate(
+        [points @ data.xmat[i].reshape(3, 3).T + data.xpos[i] for i, points in zip(ids, vertices.values())]
+    )
+    heights = layout_heights(terrain_info, xyz[:, :2])
+    depth = float(np.max(heights - xyz[:, 2]))
+    if not np.isfinite(depth):
+        raise FloatingPointError("Invalid collision spawn geometry")
+    return max(0.0, depth)
+
+
 class PGMTMuJoCo:
     def __init__(
         self,
@@ -91,7 +116,7 @@ class PGMTMuJoCo:
         start_frame=300,
         yaw=0.0,
         start_xy=(0.0, 0.0),
-        spawn_clearance=0.075,
+        spawn_clearance=None,
         absolute_heading=False,
         surface_placement=False,
         reset_seconds=None,
@@ -133,7 +158,12 @@ class PGMTMuJoCo:
             self.start_xy - rotate(self.placement_quat, self.motion["body_pos_w"][start_frame, self.pelvis])[:2]
         )
         self.surface_placement = surface_placement
-        self.spawn_clearance = spawn_clearance
+        mode = self.command_cfg.get("spawn_height_mode", "legacy")
+        if mode not in ("collision", "legacy"):
+            raise ValueError(f"Unknown spawn height mode: {mode}")
+        self.collision_spawn = mode == "collision"
+        default_clearance = 0.03 if self.collision_spawn else 0.075
+        self.spawn_clearance = default_clearance if spawn_clearance is None else spawn_clearance
         self.terrain_info = terrain_info
         self.scanner = TerrainScanner(model, cfg.get("height_scan"))
         self.imu = ImuReader(model)
@@ -194,28 +224,33 @@ class PGMTMuJoCo:
         self.support_z = 0.0
         self.last_action = np.zeros((1, 29), dtype=np.float32)
         self.history = TermMajorHistory(fallback_prop_terms(930, 29))
-        # Raise the complete reference pose above the actual terrain mesh.
         mujoco.mj_forward(self.model, self.data)
         pos, _ = self.reference_pose()
-        heights = self.scanner.heights(self.data, pos[:, :2])
-        bottoms = self.bottoms[self.frame]
         root_ground = float(self.scanner.heights(self.data, self.start_xy[None])[0])
-        if self.surface_placement:
-            # A high step underneath an already-high arm/torso must not raise the
-            # feet to that step. Compare terrain against each actual body bottom.
-            # Keep the chosen motion's flight clearance when selecting a jump frame.
-            self.support_z = max(root_ground, float(np.max((heights - bottoms)[np.isfinite(bottoms)])))
+        if self.collision_spawn:
+            # Match training's support before lifting only the physical robot.
+            self.support_z = self._support_height(pos[self.feet], self.start_xy)
         else:
-            self.support_z = float(np.max((heights - np.minimum(bottoms, 0))[np.isfinite(bottoms)]))
+            heights = self.scanner.heights(self.data, pos[:, :2])
+            bottoms = self.bottoms[self.frame]
+            if self.surface_placement:
+                self.support_z = max(root_ground, float(np.max((heights - bottoms)[np.isfinite(bottoms)])))
+            else:
+                self.support_z = float(np.max((heights - np.minimum(bottoms, 0))[np.isfinite(bottoms)]))
         pos, quat = self.reference_pose()
         root_q = quat[self.pelvis]
-        self.data.qpos[:3] = pos[self.pelvis] + [0, 0, self.spawn_clearance]
+        self.data.qpos[:3] = pos[self.pelvis]
         self.data.qpos[3:7] = root_q
-        # Training uses 0.9 soft joint limits on initialization.
-        joint_ids = self.model.actuator_trnid[self.actuator_ids, 0]
-        bounds = self.model.jnt_range[joint_ids]
-        mid, half = bounds.mean(-1), (bounds[:, 1] - bounds[:, 0]) * 0.45
-        self.data.qpos[self.qpos_ids] = np.clip(self.motion["joint_pos"][self.frame], mid - half, mid + half)
+        angles = self.motion["joint_pos"][self.frame]
+        if not self.collision_spawn:
+            # Preserve the historical viewer's soft limits for old placements.
+            joint_ids = self.model.actuator_trnid[self.actuator_ids, 0]
+            bounds = self.model.jnt_range[joint_ids]
+            mid, half = bounds.mean(-1), (bounds[:, 1] - bounds[:, 0]) * 0.45
+            angles = np.clip(angles, mid - half, mid + half)
+        self.data.qpos[self.qpos_ids] = angles
+        depth = collision_depth(self.model, self.data, self.terrain_info) if self.collision_spawn else 0.0
+        self.data.qpos[2] += depth + self.spawn_clearance
         self.data.qvel[self.qvel_ids] = np.clip(
             self.motion["joint_vel"][self.frame], -self.velocity_limits, self.velocity_limits
         )
@@ -225,7 +260,7 @@ class PGMTMuJoCo:
         self.data.qvel[3:6] = quat_apply_inverse(root_q, world_omega)
         mujoco.mj_forward(self.model, self.data)
         lift = 0.0
-        if self.surface_placement:
+        if self.surface_placement or self.collision_spawn:
             # Resolve any residual MuJoCo collision-geometry penetration before
             # committing a placement, without advancing time or the reference.
             for _ in range(60):
@@ -243,7 +278,8 @@ class PGMTMuJoCo:
                 mujoco.mj_forward(self.model, self.data)
             else:
                 raise ValueError("所选位置无法消除身体与地形穿插，请稍微移动放置点")
-        self.update_support(reset=True, reference_feet=pos[self.feet])
+        if not self.collision_spawn:
+            self.support_z = self._support_height(pos[self.feet], self.start_xy)
         self.initial_root_xy = self.root_pos[:2]
         heading = yaw_rotation(self.root_quat)
         self.spawn_info = dict(
@@ -253,21 +289,24 @@ class PGMTMuJoCo:
             robot_z_m=float(self.root_pos[2]),
             ground_z_m=root_ground,
             clearance_m=self.spawn_clearance,
+            penetration_m=depth,
             collision_lift_m=lift,
-            placement_method="surface" if self.surface_placement else "training",
+            total_lift_m=float(self.root_pos[2] - self.reference_pose()[0][self.pelvis, 2]),
+            placement_method=(
+                "collision" if self.collision_spawn else ("surface" if self.surface_placement else "training")
+            ),
         )
         self.episodes += 1
 
-    def update_support(self, reset=False, reference_feet=None):
-        feet = self.data.xpos[self.body_ids[self.feet]] if reference_feet is None else reference_feet
-        ground = self.scanner.heights(self.data, feet[:, :2])
+    def _support_height(self, feet, root_xy):
         contact = self.contacts[self.frame, self.feet]
-        target = (
-            float(ground[contact].mean())
-            if contact.any()
-            else float(self.scanner.heights(self.data, self.root_pos[None, :2])[0])
-        )
-        blend = 1.0 if reset else 1 - np.exp(-self.dt / self.command_cfg["support_filter_seconds"])
+        if contact.any():
+            return float(self.scanner.heights(self.data, feet[contact, :2]).mean())
+        return float(self.scanner.heights(self.data, root_xy[None])[0])
+
+    def update_support(self):
+        target = self._support_height(self.data.xpos[self.body_ids[self.feet]], self.root_pos[:2])
+        blend = 1 - np.exp(-self.dt / self.command_cfg["support_filter_seconds"])
         self.support_z += blend * (target - self.support_z)
 
     def observations(self):
@@ -420,7 +459,9 @@ class PGMTMuJoCo:
             reset_seconds=self.reset_seconds,
             reset_clock="simulation episode time; zero disables time_out only",
             reference="episode placement + floating support + corrected reference-yaw velocity",
-            reset="same selected frame and placement on each episode; nominal velocities; 0.075 m clearance by default",
+            reset="same selected frame and placement on each episode; nominal velocities",
+            placement_method=self.spawn_info["placement_method"],
+            clearance_m=self.spawn_clearance,
             limitations=[
                 "MuJoCo contact solver/collision shapes and explicit PD differ from Isaac PhysX implicit drives",
                 "MuJoCo has no Isaac articulation joint-velocity solver limit",
