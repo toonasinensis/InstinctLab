@@ -97,12 +97,29 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         if replay is not None:
             successor = match_rollout(states[rows], successor)
         return self.finish_transition(
-            successor, logits, history, support, action, context, ids, proprio_noise, observation_noise,
+            successor,
+            logits,
+            history,
+            support,
+            action,
+            context,
+            ids,
+            proprio_noise,
+            observation_noise,
             replay_support=None if replay is None else supports[rows],
         )
 
     def finish_transition(
-        self, successor, logits, history, support, action, context, ids, proprio_noise, observation_noise,
+        self,
+        successor,
+        logits,
+        history,
+        support,
+        action,
+        context,
+        ids,
+        proprio_noise,
+        observation_noise,
         replay_support=None,
     ):
         next_support, support_valid = self.rewards.support_from_state(successor, support, context, ids)
@@ -311,7 +328,7 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         command = self.mdp.command
         ids_all = torch.arange(len(self.xi), device=self.device)
         horizon = max(cfg.horizon, wm_cfg.horizon, *wm_cfg.validation_horizons)
-        eligible = ids_all[ids_all % wm_cfg.holdout_stride != 0]
+        eligible = wm_cfg.training_ids(ids_all)
         pieces, total = [], 0
         for _ in range(self.options.collection.sampling_attempts):
             ids = eligible[

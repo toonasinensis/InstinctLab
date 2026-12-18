@@ -47,6 +47,9 @@ def test_r6c_defaults_only_for_height187_supermimic():
         assert agent().supermimic["collection"]["replay_steps"] == 500
         assert agent().supermimic["collection"]["freeze_after"] == 200_000_000
         assert agent().supermimic["dynamics"]["foot_patch"]
+        wm = agent().supermimic["world_model"]
+        assert not wm["wm_holdout"] and wm["delayed_validation"]
+        assert (wm["validation_interval"], wm["validation_batch"]) == (500, 1024)
         policy = agent().supermimic["policy"]
         assert policy["window_clip"] == "suffix"
         assert policy["window_clip_threshold"] == "context"
@@ -62,6 +65,8 @@ def test_r6c_defaults_only_for_height187_supermimic():
     ):
         assert not agent().supermimic["collection"]["freeze_after"]
         assert not agent().supermimic["dynamics"]["foot_patch"]
+        wm = agent().supermimic["world_model"]
+        assert wm["wm_holdout"] and not wm["delayed_validation"]
         policy = agent().supermimic["policy"]
         assert policy["window_clip"] == "none"
         assert policy["terminal_value_gradient"] == 1.0

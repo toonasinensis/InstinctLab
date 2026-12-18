@@ -59,6 +59,28 @@ See the repository-root `REVIEW.md`, `SM_ARCHITECTURE.md` and `SM_VALIDATION.md`
 contracts and measured validation. Only the Newton PGMT path is validated by this migration;
 original mjlab scripts and convergence equivalence require their own checks.
 
+## Height187 world-model sampling and validation
+
+Height187 uses every environment for WM normalization, training and imagined policy starts.
+Every 500 policy updates, each rank freezes its model and normalization statistics. It scores
+the next 32 simulator steps on up to 1024 environments sampled by terrain and level with a
+private generator. The ranks sum counts and errors before reporting `WorldModel/delayed/`.
+Per-level results go to `wm-metrics.jsonl`. A terrain-stage change, replay overwrite or
+resume discards an incomplete window. The 200M freeze budget counts valid training samples,
+so using all environments can reach it sooner.
+
+To reproduce the earlier Height187 split and fixed/current diagnostics, set:
+
+```bash
+agent.supermimic.world_model.wm_holdout=true \
+agent.supermimic.world_model.delayed_validation=false \
+agent.supermimic.world_model.validation_interval=100 \
+agent.supermimic.world_model.validation_batch=256
+```
+
+Keep the original settings on resume. To compare just the training split, change only
+`wm_holdout` and leave delayed validation on. Walk-run SSR keeps its own `agent.ssr.holdout_stride`.
+
 ## Multi-GPU heightscan training
 
 ```bash

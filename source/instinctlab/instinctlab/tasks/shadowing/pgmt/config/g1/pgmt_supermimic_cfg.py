@@ -61,6 +61,9 @@ def height187_recipe():
     return replace(
         cfg,
         dynamics=replace(cfg.dynamics, foot_patch=True),
+        world_model=replace(
+            cfg.world_model, wm_holdout=False, delayed_validation=True, validation_interval=500, validation_batch=1024
+        ),
         collection=replace(cfg.collection, replay_steps=500, freeze_after=200_000_000),
         execution=replace(
             cfg.execution,

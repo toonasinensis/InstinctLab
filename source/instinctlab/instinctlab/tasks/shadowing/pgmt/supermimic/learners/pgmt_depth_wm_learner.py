@@ -94,7 +94,7 @@ class DepthWorldModelLearner(PGMTWorldModelLearner):
         length = data["action"].shape[1]
         data["image_window"] = replay.image_windows(data, length)
         if not validation:
-            eligible = env_ids[env_ids % self.cfg.holdout_stride != 0]
+            eligible = self.cfg.training_ids(env_ids)
             count = self.visual.cfg.reconstruction_batch
             ids = eligible[torch.randint(len(eligible), (count,), device=eligible.device, generator=generator)]
             ages = torch.randint(len(replay), (count,), device=eligible.device, generator=generator)

@@ -111,9 +111,14 @@ class WorldModelLearnerCfg:
     batch_size: int = 2048
     num_batches: int = 10
     holdout_stride: int = 8
+    wm_holdout: bool = True
+    delayed_validation: bool = False
     validation_horizons: tuple[int, ...] = (8, 16, 32)
     validation_batch: int = 256
     validation_interval: int = 100
+
+    def training_ids(self, ids):
+        return ids[ids % self.holdout_stride != 0] if self.wm_holdout else ids
 
 
 @dataclass(frozen=True)
@@ -199,7 +204,15 @@ class SuperMimicCfg:
             raise ValueError("Causal replay requires at least two history samples")
         if not 0 <= self.policy.lam <= 1 or not 0 <= self.schedule.min_factor <= 1:
             raise ValueError("Lambda and minimum LR factor must be in [0, 1]")
-        if self.world_model.holdout_stride < 2:
+        wm = self.world_model
+        if wm.validation_batch < 1 or not wm.validation_horizons or min(wm.validation_horizons) < 1:
+            raise ValueError("Validation needs a positive batch and horizons")
+        if (
+            wm.delayed_validation
+            and wm.validation_interval * self.collection.steps_per_update < max(wm.validation_horizons) + 1
+        ):
+            raise ValueError("Delayed validation must finish before the next snapshot")
+        if wm.holdout_stride < 2:
             raise ValueError("WM holdout must leave training environments")
         captures_policy = (
             self.execution.cuda_graph

@@ -32,12 +32,69 @@ class Prediction(TypedDict):
     probabilities: torch.Tensor | None
 
 
-class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
+class PGMTRollout:
+    """Use the same transition, error and episode masks for fitting and frozen validation."""
+
+    def __init__(self, dynamics, context):
+        self.dynamics, self.context = dynamics, context
+        self.contact_ids = torch.as_tensor(dynamics.contact_indices, device=context.device, dtype=torch.long)
+
+    def prediction_initial(self, data):
+        return data["state"][:, 0], None
+
+    def prediction_step(self, state, carry, data, step, heights):
+        state, logits = self.dynamics.predict_transition(
+            state, data["action"][:, step], data["previous_action"][:, step], heights, self.context[data["env_id"]]
+        )
+        return state, logits, carry
+
+    def predict(self, data, horizon: int) -> Prediction:
+        model = self.dynamics
+        rep = model.representation
+        state, carry = self.prediction_initial(data)
+        norm = model.delta_norm if model.error_norm is None else model.error_norm
+        scale = rep.nominal_error if rep.cfg.loss_scale == "bryson" else torch.maximum(norm.std(), rep.error_floor)
+        states, probabilities, losses, errors, masks, auxiliary = [], [], [], [], [], []
+        valid_prefix = state.new_ones(len(state))
+        for step in range(horizon):
+            heights, valid = model.terrain.local(
+                state[:, rep.layout.state["position"]], yaw_angle(state[:, rep.layout.state["rotation"]])
+            )
+            state, logits, carry = self.prediction_step(state, carry, data, step, heights)
+            if carry is not None:
+                auxiliary.append(carry)
+            error = rep.state_error(state, data["next_state"][:, step])
+            loss = (error / scale).square().mean(-1)
+            if logits is not None:
+                target = data["next_contact"][:, step].index_select(-1, self.contact_ids)
+                loss = loss + model.cfg.contact_bce_weight * F.binary_cross_entropy_with_logits(
+                    logits, target, reduction="none"
+                ).mean(-1)
+                probabilities.append(logits.sigmoid())
+            valid_prefix = valid_prefix * valid
+            masks.append(data["mask"][:, step] * valid_prefix)
+            states.append(state)
+            losses.append(loss)
+            errors.append(error)
+        mask = torch.stack(masks, 1)
+        loss = (torch.stack(losses, 1) * mask).sum() / mask.sum().clamp_min(1)
+        result: Prediction = dict(
+            loss=loss,
+            auxiliary_states=torch.stack(auxiliary, 1) if auxiliary else None,
+            states=torch.stack(states, 1),
+            errors=torch.stack(errors, 1),
+            mask=mask,
+            probabilities=torch.stack(probabilities, 1) if probabilities else None,
+        )
+        return result
+
+
+class PGMTWorldModelLearner(SuperMimicWorldModelLearner, PGMTRollout):
     training_fields = ("state", "action", "previous_action", "next_state", "next_contact")
 
     def __init__(self, dynamics, context, cfg, optimizer_cfg, execution):
-        self.context, self.optimizer_cfg, self.execution = context, optimizer_cfg, execution
-        self.contact_ids = torch.as_tensor(dynamics.contact_indices, device=context.device, dtype=torch.long)
+        PGMTRollout.__init__(self, dynamics, context)
+        self.optimizer_cfg, self.execution = optimizer_cfg, execution
         super().__init__(dynamics, dynamics.representation, cfg, device=str(context.device))
         self.optimizer = self.optimizers[0]
         capture_stream = None
@@ -98,55 +155,6 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
         self.updates += len(batches)
         return result
 
-    def prediction_initial(self, data):
-        return data["state"][:, 0], None
-
-    def prediction_step(self, state, carry, data, step, heights):
-        state, logits = self.dynamics.predict_transition(
-            state, data["action"][:, step], data["previous_action"][:, step], heights, self.context[data["env_id"]]
-        )
-        return state, logits, carry
-
-    def predict(self, data, horizon: int) -> Prediction:
-        model = self.dynamics
-        rep = model.representation
-        state, carry = self.prediction_initial(data)
-        norm = model.delta_norm if model.error_norm is None else model.error_norm
-        scale = rep.nominal_error if rep.cfg.loss_scale == "bryson" else torch.maximum(norm.std(), rep.error_floor)
-        states, probabilities, losses, errors, masks, auxiliary = [], [], [], [], [], []
-        valid_prefix = state.new_ones(len(state))
-        for step in range(horizon):
-            heights, valid = model.terrain.local(
-                state[:, rep.layout.state["position"]], yaw_angle(state[:, rep.layout.state["rotation"]])
-            )
-            state, logits, carry = self.prediction_step(state, carry, data, step, heights)
-            if carry is not None:
-                auxiliary.append(carry)
-            error = rep.state_error(state, data["next_state"][:, step])
-            loss = (error / scale).square().mean(-1)
-            if logits is not None:
-                target = data["next_contact"][:, step].index_select(-1, self.contact_ids)
-                loss = loss + model.cfg.contact_bce_weight * F.binary_cross_entropy_with_logits(
-                    logits, target, reduction="none"
-                ).mean(-1)
-                probabilities.append(logits.sigmoid())
-            valid_prefix = valid_prefix * valid
-            masks.append(data["mask"][:, step] * valid_prefix)
-            states.append(state)
-            losses.append(loss)
-            errors.append(error)
-        mask = torch.stack(masks, 1)
-        loss = (torch.stack(losses, 1) * mask).sum() / mask.sum().clamp_min(1)
-        result: Prediction = dict(
-            loss=loss,
-            auxiliary_states=torch.stack(auxiliary, 1) if auxiliary else None,
-            states=torch.stack(states, 1),
-            errors=torch.stack(errors, 1),
-            mask=mask,
-            probabilities=torch.stack(probabilities, 1) if probabilities else None,
-        )
-        return result
-
     def loss(self, data):
         result = self.predict(data, self.cfg.horizon)
         return self.prediction_loss(result, data)
@@ -165,7 +173,7 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
     @torch.no_grad()
     def update_normalization(self, replay, env_ids, *, input_ema=False, freeze_inputs=False):
         model, rep = self.dynamics, self.dynamics.representation
-        ids = env_ids[env_ids % self.cfg.holdout_stride != 0]
+        ids = self.cfg.training_ids(env_ids)
         inputs, deltas, errors = [], [], []
         ages = torch.arange(len(replay) - replay.added, len(replay), device=ids.device)
         for row in replay.rows(ages):
@@ -190,8 +198,9 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
         return samples
 
     def sample(self, replay, env_ids, generator, *, validation=False, horizon=None, fields=None):
-        selected = env_ids % self.cfg.holdout_stride == 0
-        eligible = env_ids[selected if validation else ~selected]
+        if validation and not self.cfg.wm_holdout:
+            raise ValueError("No held-out WM environments")
+        eligible = env_ids[env_ids % self.cfg.holdout_stride == 0] if validation else self.cfg.training_ids(env_ids)
         count = self.cfg.validation_batch if validation else self.cfg.batch_size
         ids = eligible[torch.randint(len(eligible), (count,), device=eligible.device, generator=generator)]
         return replay.sequences(ids, horizon or self.cfg.horizon, generator, history=False, fields=fields)

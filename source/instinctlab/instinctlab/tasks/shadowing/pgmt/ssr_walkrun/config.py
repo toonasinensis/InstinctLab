@@ -47,6 +47,7 @@ class WalkRunRunnerCfg(G1PGMTHeightContact5SMCfg):
     ssr_imagination_batch_size: int = 4096
     ssr: dict = dict(
         weight=0.25,
+        holdout_stride=8,
         refresh_interval=10,
         updates_per_refresh=20,
         batch_size=1024,

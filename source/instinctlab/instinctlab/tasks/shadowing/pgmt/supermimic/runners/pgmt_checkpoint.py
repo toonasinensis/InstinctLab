@@ -162,6 +162,12 @@ def load(runner, path):
         if key.startswith("window_clip") or key == "terminal_value_gradient":
             saved_policy.setdefault(key, default)
     expected_contract = contract(runner)
+    # Old runs used the WM stride for both learners. Never silently resume into a different split.
+    old_wm = saved_contract["options"].get("world_model", {})
+    old_wm.setdefault("wm_holdout", True)
+    old_wm.setdefault("delayed_validation", False)
+    if "ssr" in saved_contract:
+        saved_contract["ssr"].setdefault("holdout_stride", old_wm["holdout_stride"])
     # Retaining actor activations changes their lifetime, with the same model and optimizer state.
     for settings in (saved_contract, expected_contract):
         execution = settings.get("options", {}).get("execution", {})

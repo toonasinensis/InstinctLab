@@ -23,10 +23,18 @@ from ..distributed import world_size
 from ..envs.pgmt_world_model_env import PGMTWorldModelEnv
 from ..foot_patch import FootPatch
 from ..layouts import RobotLayout
+from ..learners.pgmt_delayed_validation import DelayedValidation
 from ..learners.pgmt_learner_utils import compile_function, set_learning_rate
 from ..learners.pgmt_policy_learner import PGMTActorCriticPolicyLearner
 from ..learners.pgmt_wm_learner import PGMTWorldModelLearner
-from ..pgmt_models import PGMTDynamics, PGMTPolicy, PolicyInputBatch, PolicyNormalizer, Value, initialize_shared_dynamics
+from ..pgmt_models import (
+    PGMTDynamics,
+    PGMTPolicy,
+    PolicyInputBatch,
+    PolicyNormalizer,
+    Value,
+    initialize_shared_dynamics,
+)
 from ..pgmt_replay_buffer import PGMTReplayBuffer
 from ..pgmt_representation import REPRESENTATIONS
 from ..pgmt_sim_context import PGMTSimContext, ordinary
@@ -80,6 +88,11 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         super().__init__(env, cfg, task_id="PGMT", device=self.device)
         self.replay_buffer.store_diagnostics = train_cfg.get("store_replay_diagnostics", True)
         self.ids = torch.arange(env.num_envs, device=self.device)
+        self.delayed = (
+            DelayedValidation(self.world_model_learner, self.rank)
+            if self.options.world_model.delayed_validation
+            else None
+        )
         self.observation, _ = env.get_observations()
         self.env.unwrapped.add_transition_observer(self._capture_transition)
         if train_cfg.get("initialize_checkpoint"):
@@ -407,7 +420,25 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         return phases + [("train", self._remaining_iterations)]
 
     def _diagnostics(self, index, metrics):
-        if index % self.options.world_model.validation_interval == 0:
+        if self.delayed is not None:
+            if not self.warmup_complete:
+                return
+            step = self.current_learning_iteration + 1
+            values = self.delayed.step(
+                self.world_model_learner.dynamics,
+                self.replay_buffer,
+                step,
+                self.collection_steps,
+                self.command.flat_warmup_active,
+            )
+            if values:
+                self.latest_metrics = {"delayed/" + key: value for key, value in values.items()}
+                self.logger.diagnostics(self.latest_metrics, step)
+                metrics.update(
+                    {"WorldModel/" + key: value for key, value in self.latest_metrics.items() if "/L" not in key}
+                )
+            return
+        if self.options.world_model.wm_holdout and index % self.options.world_model.validation_interval == 0:
             self.latest_metrics = self.world_model_learner.validate(
                 self.replay_buffer, self.ids, self.generators["replay"]
             )

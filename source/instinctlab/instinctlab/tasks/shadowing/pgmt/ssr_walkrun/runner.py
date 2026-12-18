@@ -182,7 +182,10 @@ class SSRRunner(PGMTSuperMimicRunner):
             data["done"],
             self.train_cfg["ssr"]["max_contact_steps"],
         )
-        holdout = torch.arange(self.env.num_envs, device=self.device) % self.options.world_model.holdout_stride == 0
+        stride = self.train_cfg["ssr"].get("holdout_stride", self.options.world_model.holdout_stride)
+        if stride < 2:
+            raise ValueError("SSR requires disjoint training and validation environments")
+        holdout = torch.arange(self.env.num_envs, device=self.device) % stride == 0
         self.guidance.fit(features.detach(), target, valid, holdout, self.ssr_generator)
 
     def _update_policy(self, train_actor):

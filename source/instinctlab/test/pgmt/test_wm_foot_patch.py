@@ -9,6 +9,7 @@ from instinctlab.tasks.shadowing.pgmt.heightfield import HeightField
 from instinctlab.tasks.shadowing.pgmt.supermimic.config import DynamicsCfg, ExecutionCfg, RepresentationCfg
 from instinctlab.tasks.shadowing.pgmt.supermimic.foot_patch import FootPatch
 from instinctlab.tasks.shadowing.pgmt.supermimic.layouts import RobotLayout
+from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_delayed_validation import frozen_model
 from instinctlab.tasks.shadowing.pgmt.supermimic.pgmt_models import PGMTDynamics
 from instinctlab.tasks.shadowing.pgmt.supermimic.pgmt_representation import REPRESENTATIONS
 from instinctlab.tasks.shadowing.pgmt.supermimic.utils.pgmt_rewards import RobotKinematics
@@ -87,6 +88,12 @@ class TestFootPatch(unittest.TestCase):
             before, after = getattr(a.input_norm, name), getattr(d.input_norm, name)
             torch.testing.assert_close(after[-2:], before[-2:])
             torch.testing.assert_close(after[:-72], before[:-2])
+        # Validation shares the fixed raster, but never live weights or normalization buffers.
+        snapshot = frozen_model(d)
+        self.assertIs(snapshot.foot_patch, self.patch)
+        self.assertNotEqual(snapshot.trunk[0].weight.data_ptr(), d.trunk[0].weight.data_ptr())
+        self.assertNotEqual(snapshot.input_norm.mean.data_ptr(), d.input_norm.mean.data_ptr())
+        torch.testing.assert_close(snapshot.predict_transition(*args), d.predict_transition(*args))
         # No raster or kinematics in checkpoint. The extended model loads strictly.
         saved = d.state_dict()
         self.assertEqual(saved.keys(), a.state_dict().keys())
