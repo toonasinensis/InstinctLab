@@ -14,20 +14,16 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.runners.pgmt_runner import PGMT
 class Height187Inputs(unittest.TestCase):
     def test_freeze_counts_only_terrain_and_includes_crossing_batch(self):
         runner = object.__new__(PGMTSuperMimicRunner)
-        runner.options = SimpleNamespace(
-            collection=SimpleNamespace(freeze_after=5),
-            world_model=SimpleNamespace(num_batches=1),
-        )
+        runner.options = SimpleNamespace(collection=SimpleNamespace(freeze_after=5))
         runner.terrain_input_samples = 0
         runner.command = SimpleNamespace(flat_warmup_active=True)
         runner.policy, runner.input_batch, runner.world_model_learner = Mock(), Mock(), Mock()
-        runner.world_model_learner.sample.return_value = {"x": torch.ones(1)}
         runner.world_model_learner.update_normalization.side_effect = [8, 3, 3, 0]
         runner.replay_buffer, runner.ids, runner.generators = None, None, {"replay": None}
         for flat, count in [(True, 0), (False, 3), (False, 6), (False, 6)]:
             runner.command.flat_warmup_active = flat
             runner._finish_collection()
-            runner._sample_wm_batches()
+            self.assertIs(runner._sample_wm_batches(), runner.world_model_learner.training_batches.return_value)
             self.assertEqual(runner.terrain_input_samples, count)
         self.assertEqual(runner.input_batch.finish.call_count, 3)
         calls = runner.world_model_learner.update_normalization.call_args_list

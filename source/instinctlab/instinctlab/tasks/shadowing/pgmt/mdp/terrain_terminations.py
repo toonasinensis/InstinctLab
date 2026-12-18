@@ -28,8 +28,8 @@ class InitialTimeOut(ManagerTermBase):
         ids = torch.arange(self.num_envs, device=self.device)[env_ids]
         # The wrapper and runner both reset before stepping. Preserve the first
         # deadline across those calls; any actual episode ending consumes it.
-        ids = ids[self._env.episode_length_buf[ids] > 0]
-        self.limits[ids] = self._env.max_episode_length
+        used = self._env.episode_length_buf[ids] > 0
+        self.limits[ids] = self.limits[ids].masked_fill(used, self._env.max_episode_length)
 
 
 def motion_end(env):
@@ -59,5 +59,6 @@ def body_failure(env, threshold=0.65):
     c = env.command_manager.get_term("motion")
     # Same aligned target and lower-body tolerance as reward; upper-body remains strict.
     error = (c.body_pos_relative_w - c.robot_body_pos_w).norm(dim=-1)
-    error[:, c.lower_ids] = c.terrain.tolerance(error[:, c.lower_ids], c.cfg.tolerance_position_m)
+    lower, _ = c.tracking_indices["lower"]
+    error[:, lower] = c.terrain.tolerance(error[:, lower], c.cfg.tolerance_position_m)
     return error.amax(-1) > threshold

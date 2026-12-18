@@ -2,9 +2,31 @@
 
 import torch
 
-from isaaclab.utils.warp import raycast_mesh
+import warp as wp
 
 from ..selection import TERRAIN_FAMILIES, terrain_column_names
+
+
+@wp.kernel(enable_backward=False)
+def _vertical_rays(
+    mesh: wp.uint64,
+    xy: wp.array(dtype=wp.vec2),
+    heights: wp.array(dtype=float),
+    normals: wp.array(dtype=wp.vec3),
+    valid: wp.array(dtype=bool),
+):
+    i = wp.tid()
+    p = xy[i]
+    hit = wp.mesh_query_ray(mesh, wp.vec3(p[0], p[1], 100.0), wp.vec3(0.0, 0.0, -1.0), 1.0e6)
+    if hit.result:
+        n = hit.normal
+        heights[i] = 100.0 - hit.t
+        normals[i] = wp.where(n[2] < 0.0, -n, n)
+        valid[i] = wp.isfinite(hit.t) and wp.isfinite(n[0]) and wp.isfinite(n[1]) and wp.isfinite(n[2])
+    else:
+        heights[i] = wp.inf
+        normals[i] = wp.vec3(wp.inf, wp.inf, wp.inf)
+        valid[i] = False
 
 
 class TerrainContext:
@@ -18,12 +40,17 @@ class TerrainContext:
         self.off_platform_steps = torch.zeros(n, device=device)
         self.actual_tile = torch.zeros(n, 2, dtype=torch.long, device=device)
         self.initialized = torch.zeros(n, dtype=torch.bool, device=device)
+        self.support_blend = 1 - torch.exp(
+            self.support_z.new_tensor(-self.env.step_dt / command.cfg.support_filter_seconds)
+        )
         self.column_names = []
         if self.env.scene.terrain.cfg.terrain_type == "generator":
             generator = self.env.scene.terrain.cfg.terrain_generator
             if not generator.curriculum or generator.num_rows != 10:
                 raise ValueError("PGMT requires the curriculum terrain grid with ten difficulty rows L0--L9")
             self.column_names = terrain_column_names(generator.sub_terrains, generator.num_cols)
+            self.tile_size = self.support_z.new_tensor(generator.size)
+            self.grid_size = self.actual_tile.new_tensor(self.env.scene.terrain.terrain_origins.shape[:2])
         self.column_families = torch.tensor(
             [TERRAIN_FAMILIES[name] for name in self.column_names], device=device, dtype=torch.long
         )
@@ -59,20 +86,22 @@ class TerrainContext:
             normal = xy.new_zeros(*shape, 3)
             normal[..., 2] = 1
             return h, normal, torch.ones(shape, dtype=torch.bool, device=xy.device)
+        # The generic helper builds start/direction arrays and synchronizes
+        # the device. Launch the same mesh query directly on Torch's stream.
+        points = xy.reshape(-1, 2).float().contiguous()
+        heights = points.new_empty(len(points))
+        normals = points.new_empty(len(points), 3)
+        valid = points.new_empty(len(points), dtype=torch.bool)
         mesh = self.mesh
-        starts = xy.new_zeros(xy.numel() // 2, 3)
-        starts[:, :2] = xy.reshape(-1, 2)
-        starts[:, 2] = 100.0
-        directions = torch.zeros_like(starts)
-        directions[:, 2] = -1
-        hits, _, normals, _ = raycast_mesh(starts, directions, mesh, return_normal=True)
-        valid = torch.isfinite(hits).all(-1) & torch.isfinite(normals).all(-1)
-        normals = normals * torch.where(normals[:, 2:3] < 0, -1, 1)
-        return (
-            hits[:, 2].reshape(shape),
-            normals.reshape(*shape, 3),
-            valid.reshape(shape),
+        wp.launch(
+            _vertical_rays,
+            dim=len(points),
+            inputs=[mesh.id, wp.from_torch(points, dtype=wp.vec2)],
+            outputs=[wp.from_torch(heights), wp.from_torch(normals, dtype=wp.vec3), wp.from_torch(valid)],
+            device=mesh.device,
+            stream=wp.stream_from_torch(torch.cuda.current_stream(xy.device)) if xy.is_cuda else None,
         )
+        return heights.reshape(shape), normals.reshape(*shape, 3), valid.reshape(shape)
 
     def update(self, reset_ids=None):
         c, env = self.command, self.env
@@ -84,38 +113,37 @@ class TerrainContext:
         terrain = env.scene.terrain
         if terrain.cfg.terrain_type == "generator":
             origins = terrain.terrain_origins
-            size = xy.new_tensor(terrain.cfg.terrain_generator.size)
+            size = self.tile_size
             first = origins[0, 0, :2] - size / 2
             ij = ((xy - first) / size).floor().long()
             self.actual_tile.copy_(ij)
-            inside = ((ij >= 0) & (ij < ij.new_tensor(origins.shape[:2]))).all(-1)
+            inside = ((ij >= 0) & (ij < self.grid_size)).all(-1)
             self.family.copy_(self.column_families[ij[:, 1].clamp(0, origins.shape[1] - 1)])
             self.level.copy_(ij[:, 0].clamp(0, 9))
             assigned = torch.stack((terrain.terrain_levels, terrain.terrain_types), -1)
             self.outside.copy_(~inside | (ij != assigned).any(-1))
             away = (xy - env.scene.env_origins[:, :2]).abs().amax(-1) > c.cfg.off_platform_half_width
             self.off_platform_steps += away
-        feet = c.robot_body_pos_w[:, c.foot_ids]
+        feet = c.robot_body_pos_w[:, c.foot_indices]
         if reset_ids is not None:
             # PhysX articulation link caches may still describe the old episode
             # until the next forward pass. The placed reset pose is already known.
             feet = feet.clone()
-            feet[reset_ids] = c.body_pos_w[reset_ids][:, c.foot_ids]
-        height, normal, valid = self.query(feet[..., :2])
-        root_h, _, root_valid = self.query(xy)
-        if not (valid.all() and root_valid.all()):
+            feet[reset_ids] = c.body_pos_w[reset_ids][:, c.foot_indices]
+        heights, normals, valid = self.query(torch.cat((feet[..., :2], xy[:, None]), 1))
+        if not valid.all():
             raise FloatingPointError("PGMT terrain ray missed: refuse invalid height targets")
-        self.foot_height, self.foot_normal, self.foot_valid = height, normal, valid
+        height, root_h = heights[:, :-1], heights[:, -1]
+        self.foot_height, self.foot_normal, self.foot_valid = height, normals[:, :-1], valid[:, :-1]
         # Reference contact selects support; flight uses terrain under root (keeps reference flight clearance).
-        labels = c.reference_contacts[:, c.foot_ids] & c.reference_contact_valid[:, c.foot_ids]
+        labels = c.reference_contacts[:, c.foot_indices] & c.reference_contact_valid[:, c.foot_indices]
         target = torch.where(
             labels.any(-1),
             (height * labels).sum(-1) / labels.sum(-1).clamp_min(1),
             root_h,
         )
-        blend = 1 - torch.exp(xy.new_tensor(-env.step_dt / c.cfg.support_filter_seconds))
-        self.support_z.lerp_(target, blend)
-        self.support_z[~self.initialized] = target[~self.initialized]
+        self.support_z.lerp_(target, self.support_blend)
+        self.support_z.copy_(torch.where(self.initialized, self.support_z, target))
         self.initialized[:] = True
         if reset_ids is not None:
             self.support_z[reset_ids] = target[reset_ids]

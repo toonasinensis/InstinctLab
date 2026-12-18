@@ -31,8 +31,8 @@ def elevation(env):
 
 
 def critic_state(env):
-    state = privileged_state(env)
     c = env.command_manager.get_term("motion")
+    state = privileged_state(env, c.body_indices)
     state[:, 67:68] = c.anchor_pos_w[:, 2:3] - c.terrain.support_z[:, None]
     state[:, 68:71] = quat_apply_inverse(c.robot_anchor_quat_w, c.anchor_pos_w - c.robot_anchor_pos_w)
     state[:, 71:77] = matrix_from_quat(quat_mul(quat_inv(c.robot_anchor_quat_w), c.anchor_quat_w))[..., :2].flatten(1)

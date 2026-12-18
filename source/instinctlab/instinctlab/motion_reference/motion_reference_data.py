@@ -408,20 +408,33 @@ class MotionReferenceData:
 
     def reset(self, env_ids: torch.Tensor | slice) -> None:
         """Reset the motion reference data for the given env_ids. Zeros tensors and marks as invalid."""
+        # A Python scalar in CUDA advanced indexing creates a host-to-device
+        # transfer for every field. index_fill_ takes the scalar by value.
+        # Isaac Lab returns int32 IDs after termination, while index_fill_ needs int64.
+        indexed = torch.is_tensor(env_ids) and env_ids.ndim == 1 and env_ids.dtype in (torch.int32, torch.int64)
+        if indexed:
+            env_ids = env_ids.long()
+
+        def fill(target, value):
+            if indexed and env_ids.device == target.device:
+                target.index_fill_(0, env_ids, value)
+            else:
+                target[env_ids] = value
+
         for field in fields(self):
             tensor = getattr(self, field.name)
             if not isinstance(tensor, ProxyArray) or tensor.shape[0] != self.validity.shape[0]:
                 continue
             if field.name == "validity":
-                tensor[env_ids] = False
+                fill(tensor.torch, False)
             elif field.name == "time_to_target_frame":
-                tensor[env_ids] = -1.0
+                fill(tensor.torch, -1.0)
             elif field.name.endswith("_mask"):
-                tensor[env_ids] = True
+                fill(tensor.torch, True)
             else:
-                tensor[env_ids] = 0
+                fill(tensor.torch, 0)
                 if "quat" in field.name:
-                    tensor[env_ids, ..., 3] = 1.0
+                    fill(tensor.torch[..., 3], 1.0)
 
 
 @dataclass

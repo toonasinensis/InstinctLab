@@ -8,8 +8,15 @@ from .terrain_math import tangent_velocity
 class TerrainContacts:
     def __init__(self, command):
         self.c = command
+        self.touchdown_offsets = torch.tensor(
+            [[0, 0], [-0.08, 0], [0.08, 0], [0, -0.04], [0, 0.04]], device=command.device
+        )
         sensor = command.env.scene["contact_forces"]
-        self.sensor_ids = [sensor.body_names.index(name) for name in command.reference.cfg.link_of_interests]
+        self.sensor_ids = torch.tensor(
+            [sensor.body_names.index(name) for name in command.reference.cfg.link_of_interests],
+            dtype=torch.long,
+            device=command.device,
+        )
         shape = (command.num_envs, len(self.sensor_ids))
         self.contact = torch.zeros(shape, dtype=torch.bool, device=command.device)
         self.touchdown = self.contact.clone()
@@ -23,15 +30,14 @@ class TerrainContacts:
         self.force = torch.zeros(*shape, 3, device=command.device)
 
     def reset(self, ids):
-        self.contact[ids] = False
-        self.touchdown[ids] = False
-        self.switch[ids] = False
-        self.acceleration[ids] = 0
-        self.ref_acceleration[ids] = 0
+        rows = ids.long()
+        for buffer in (self.contact, self.touchdown, self.switch, self.valid_derivative):
+            buffer.index_fill_(0, rows, False)
+        self.acceleration.index_fill_(0, rows, 0)
+        self.ref_acceleration.index_fill_(0, rows, 0)
         self.previous_velocity[ids] = self.c.robot_body_lin_vel_w[ids]
         self.previous_ref_velocity[ids] = self.c.body_lin_vel_w[ids]
-        self.valid_derivative[ids] = False
-        self.just_reset[ids] = True
+        self.just_reset.index_fill_(0, rows, True)
 
     def update(self):
         c = self.c
@@ -51,16 +57,12 @@ class TerrainContacts:
         self.just_reset[:] = False
 
     def terrain_term(self, name):
-        c, feet = self.c, self.c.foot_ids
-        contact = self.contact[:, feet]
+        c, feet = self.c, self.c.foot_indices
         normal = c.terrain.foot_normal
-        velocity = c.robot_body_lin_vel_w[:, feet]
-        force = self.force[:, feet]
         if name == "touchdown":
             # Local 5-point relief at landing, in metres; event reward only.
             xy = c.robot_body_pos_w[:, feet, :2]
-            offsets = xy.new_tensor([[0, 0], [-0.08, 0], [0.08, 0], [0, -0.04], [0, 0.04]])
-            h, _, valid = c.terrain.query(xy[:, :, None] + offsets)
+            h, _, valid = c.terrain.query(xy[:, :, None] + self.touchdown_offsets)
             relief = h.amax(-1) - h.amin(-1)
             quality = torch.exp(-(relief / 0.04).square()) * normal[..., 2].clamp(0, 1)
             return (quality * self.touchdown[:, feet] * valid.all(-1)).mean(-1)
@@ -69,8 +71,11 @@ class TerrainContacts:
             match = (self.contact == c.reference_contacts).float() * valid
             return match.sum(-1) / valid.sum(-1).clamp_min(1)
         if name == "slip":
-            return (tangent_velocity(velocity, normal).square().sum(-1) * contact).sum(-1)
+            slip = tangent_velocity(c.robot_body_lin_vel_w[:, feet], normal).square().sum(-1)
+            return (slip * self.contact[:, feet]).sum(-1)
         if name == "stumble":
+            force = self.force[:, feet]
+            contact = self.contact[:, feet]
             normal_force = (force * normal).sum(-1).abs()
             return (
                 ((tangent_velocity(force, normal).norm(dim=-1) > 5 * normal_force.clamp_min(1)) * contact)
@@ -83,5 +88,5 @@ class TerrainContacts:
             unexpected = self.contact[:, feet] != c.reference_contacts[:, feet]
             return (self.switch[:, feet] * unexpected * valid).float().mean(-1)
         if name == "force":
-            return force.square().sum((-1, -2))
+            return self.force[:, feet].square().sum((-1, -2))
         raise KeyError(name)

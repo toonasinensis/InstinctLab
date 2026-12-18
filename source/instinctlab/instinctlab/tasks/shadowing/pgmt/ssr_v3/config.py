@@ -73,6 +73,7 @@ class Height187RunnerCfg(G1PGMTSuperMimicCfg):
     policy: HeightScanActorCfg = HeightScanActorCfg()
     supermimic: dict = asdict(full_recipe(l3b=False))
     runner_class_name: str = _SSR_V3_DEFAULTS.runner_class_name
+    tune_newton_contacts: bool = False
     ssr_imagination_batch_size: int = _SSR_V3_DEFAULTS.ssr_imagination_batch_size
     ssr_actor_cuda_graph: bool = _SSR_V3_DEFAULTS.ssr_actor_cuda_graph
     ssr: dict = _SSR_V3_DEFAULTS.ssr

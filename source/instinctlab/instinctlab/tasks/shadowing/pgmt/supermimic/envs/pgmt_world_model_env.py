@@ -38,28 +38,28 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         names = ("motion", "frame", "placement_position", "placement_rotation", "level", "family")
         return {key: data[key][:, 0] for key in names} | {"env_id": data["env_id"]}
 
-    def prepare(self, data, generator):
-        batch = len(data["env_id"])
-        steps = self.horizon + 1
+    def rollout_contexts(self, data):
+        batch, steps = len(data["env_id"]), self.horizon + 1
         start = TensorDict(self.start(data), batch_size=[batch]).expand(steps, batch).reshape(-1)
         offsets = torch.arange(steps, device=self.device).repeat_interleave(batch)[:, None]
-        contexts = TensorDict(self.mdp.context(start, offsets), batch_size=[steps * batch]).reshape(steps, batch)
-        observation = [self.mdp.draw_noise(batch, self.mdp.observation_widths, generator)]
-        proprio = []
-        for _ in range(self.horizon):
-            proprio.append(self.mdp.draw_noise(batch, self.mdp.proprio_widths, generator))
-            observation.append(self.mdp.draw_noise(batch, self.mdp.observation_widths, generator))
-        return TensorDict(
+        return TensorDict(self.mdp.context(start, offsets), batch_size=[steps * batch]).reshape(steps, batch)
+
+    def prepare(self, data, generator, *, defer_contexts=False):
+        batch = len(data["env_id"])
+        proprio, observation = self.mdp.draw_rollout_noise(batch, self.horizon, generator)
+        inputs = TensorDict(
             dict(
                 data=TensorDict(data, batch_size=[]),
                 prev_action=data["previous_action"][:, 0],
                 sim_ctx=self.xi[data["env_id"]],
-                contexts=contexts,
-                proprio_noise=torch.stack([TensorDict(n, batch_size=[batch]) for n in proprio]),
-                observation_noise=torch.stack([TensorDict(n, batch_size=[batch]) for n in observation]),
+                proprio_noise=TensorDict(proprio, batch_size=[self.horizon, batch]),
+                observation_noise=TensorDict(observation, batch_size=[self.horizon + 1, batch]),
             ),
             batch_size=[],
         )
+        if not defer_contexts:
+            inputs["contexts"] = self.rollout_contexts(data)
+        return inputs
 
     def features(self, state, history, support, context, ids, noise):
         obs, valid = self.mdp.observations(state, history, support, context, noise)
@@ -152,7 +152,12 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         features, self.observation, self.valid = self.features_forward(
             self.state, self.history, self.support, self.contexts[0], self.ids, self.observation_noise[0]
         )
-        self.feature_rows, self.states = [features], [self.state]
+        # The critic and the return targets read a detached trajectory. Only
+        # the terminal bootstrap is differentiated. Store each row once and
+        # keep the live feature until the next step, including the last one.
+        self.critic_features = features.new_empty(len(self.ids), len(self.contexts), features.shape[-1])
+        self.critic_features[:, 0].copy_(features.detach())
+        self.current_features, self.states = features, [self.state]
         self.actions, self.previous_actions, self.supports, self.logits = [], [], [], []
         self._rollout_step = 0
 
@@ -161,7 +166,7 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         return self.representation.extract_aux_state(state), self.representation.represent(state)
 
     def get_observations(self):
-        return TensorDict(dict(actor=self.observation, critic=self.feature_rows[-1]), batch_size=[len(self.ids)])
+        return TensorDict(dict(actor=self.observation, critic=self.current_features), batch_size=[len(self.ids)])
 
     def _advance_history(self):
         # Native noised history is advanced once inside transition().
@@ -192,7 +197,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
     def record_transition(self, result):
         successor, history, support, action, features, observation, valid, logits = result
         self.valid = self.valid & valid
-        self.feature_rows.append(features)
+        self.critic_features[:, len(self.states)].copy_(features.detach())
+        self.current_features = features
         self.states.append(successor)
         self.actions.append(action)
         self.previous_actions.append(self.previous_action)
@@ -201,10 +207,11 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             self.logits.append(logits)
         self.state, self.history, self.support = successor, history, support
         self.previous_action, self.observation = action, observation
+        represented = self.representation.represent(successor)
         return (
             self.representation.extract_aux_state(successor),
-            self.representation.represent(successor),
-            self.representation.joint_state(self.representation.represent(successor)),
+            represented,
+            self.representation.joint_state(represented),
             None,
             None,
         )
@@ -233,7 +240,6 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         derivative_valid = self.state.new_ones(batch, horizon)
         derivative_valid[:, 0] = self.data["derivative_valid"][:, 0]
         bodies = self.bodies_forward(all_states.flatten(0, 1), ids[:, None].expand(-1, horizon + 1).flatten())
-        features = torch.stack(self.feature_rows, 1)
         reward, survival, means = self.rewards_forward(
             all_states,
             torch.stack(self.actions, 1).flatten(0, 1),
@@ -246,7 +252,14 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             bodies,
             torch.stack(self.logits, 1).flatten(0, 1) if self.logits else None,
         )
-        result = dict(features=features, rewards=reward, survival=survival, valid=self.valid, reward_means=means)
+        result = dict(
+            features=self.critic_features,
+            terminal_features=self.current_features,
+            rewards=reward,
+            survival=survival,
+            valid=self.valid,
+            reward_means=means,
+        )
         return self.augment_trajectory(result, all_states, bodies)
 
     def augment_trajectory(self, result, states, bodies):

@@ -2,6 +2,8 @@
 
 import numpy as np
 import torch
+from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 
 from isaaclab.managers import CommandTerm, CommandTermCfg
@@ -34,7 +36,33 @@ def set_newton_terrain_margin(env, env_ids, margin: float):
     manager.register_solver_init_callback(apply_margin)
 
 
+def _reward_property(getter):
+    """Reuse geometric transforms only within one immutable reward evaluation."""
+
+    @property
+    @wraps(getter)
+    def read(command):
+        cache = command._reward_cache
+        if cache is None:
+            return getter(command)
+        if getter not in cache:
+            cache[getter] = getter(command)
+        return cache[getter]
+
+    return read
+
+
 class TerrainMotion(CommandTerm):
+    _reward_cache = None
+
+    @contextmanager
+    def reward_cache(self):
+        previous, self._reward_cache = self._reward_cache, {}
+        try:
+            yield
+        finally:
+            self._reward_cache = previous
+
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
         if not 0 <= cfg.motion_uniform_fraction <= 1 or not 0 <= cfg.motion_failure_decay < 1:
@@ -64,6 +92,20 @@ class TerrainMotion(CommandTerm):
             i for i, n in enumerate(self.robot.joint_names) if any(s in n for s in ("hip", "knee", "ankle"))
         ]
         self.upper_joint_ids = [i for i in range(self.robot.num_joints) if i not in self.lower_joint_ids]
+
+        # Keep public lists for configuration and export. Using Python lists
+        # in CUDA indexing would copy them from the host on every read.
+        def indices(ids):
+            return torch.tensor(ids, device=self.device, dtype=torch.long)
+
+        self.body_indices = indices(self.body_ids)
+        self.foot_indices = indices(self.foot_ids)
+        self.ee_indices = indices(self.foot_ids + self.hand_ids)
+        self.impact_indices = indices(self.impact_ids)
+        self.tracking_indices = {
+            "upper": (indices(self.upper_ids), indices(self.upper_joint_ids)),
+            "lower": (indices(self.lower_ids), indices(self.lower_joint_ids)),
+        }
         # 每个环境保存独立的参考动作放置变换：出生时确定 XY 平移和 yaw，运行时动态更新支撑高度。
         self.offset = torch.zeros(self.num_envs, 3, device=self.device)
         self.rotation = torch.zeros(self.num_envs, 4, device=self.device)
@@ -165,17 +207,17 @@ class TerrainMotion(CommandTerm):
         self.label_starts = lengths.cumsum(0) - lengths
         self.label_lengths = lengths
 
-    @property
+    @_reward_property
     def frame_ids(self):
         # 源动作按 50 Hz 取帧：片段起始时间 + 当前播放时间，再映射到拼接后的标签索引。
         sample = ((self.motion._motion_buffer_start_time_s + self.reference._timestamp_torch) * 50).round().long()
         return self.label_starts[self.motion_ids] + torch.minimum(sample, self.label_lengths[self.motion_ids] - 1)
 
-    @property
+    @_reward_property
     def reference_contacts(self):
         return self.labels[self.frame_ids]
 
-    @property
+    @_reward_property
     def reference_contact_valid(self):
         return self.label_valid[self.frame_ids]
 
@@ -216,27 +258,27 @@ class TerrainMotion(CommandTerm):
         q = self.rotation.reshape(self.num_envs, *([1] * (raw.ndim - 2)), 4).expand(*raw.shape[:-1], 4)
         return quat_apply(q, raw)
 
-    @property
+    @_reward_property
     def body_pos_w(self):
         return self._position(self.reference.reference_frame.link_pos_w[:, 0])
 
-    @property
+    @_reward_property
     def body_quat_w(self):
         return self._rotate(self.reference.reference_frame.link_quat_w[:, 0])
 
-    @property
+    @_reward_property
     def body_lin_vel_w(self):
         return self._velocity(self.reference.reference_frame.link_lin_vel_w[:, 0])
 
-    @property
+    @_reward_property
     def body_ang_vel_w(self):
         return self._velocity(self.reference.reference_frame.link_ang_vel_w[:, 0])
 
-    @property
+    @_reward_property
     def anchor_pos_w(self):
         return self._position(self.reference.reference_frame.base_pos_w[:, 0])
 
-    @property
+    @_reward_property
     def anchor_quat_w(self):
         return self._rotate(self.reference.reference_frame.base_quat_w[:, 0])
 
@@ -256,21 +298,21 @@ class TerrainMotion(CommandTerm):
     def joint_vel(self):
         return self.reference.reference_frame.joint_vel[:, 0]
 
-    @property
+    @_reward_property
     def robot_body_pos_w(self):
-        return self.robot.data.body_pos_w.torch[:, self.body_ids]
+        return self.robot.data.body_pos_w.torch[:, self.body_indices]
 
-    @property
+    @_reward_property
     def robot_body_quat_w(self):
-        return self.robot.data.body_quat_w.torch[:, self.body_ids]
+        return self.robot.data.body_quat_w.torch[:, self.body_indices]
 
-    @property
+    @_reward_property
     def robot_body_lin_vel_w(self):
-        return self.robot.data.body_lin_vel_w.torch[:, self.body_ids]
+        return self.robot.data.body_lin_vel_w.torch[:, self.body_indices]
 
-    @property
+    @_reward_property
     def robot_body_ang_vel_w(self):
-        return self.robot.data.body_ang_vel_w.torch[:, self.body_ids]
+        return self.robot.data.body_ang_vel_w.torch[:, self.body_indices]
 
     @property
     def robot_joint_pos(self):
@@ -292,7 +334,7 @@ class TerrainMotion(CommandTerm):
     def robot_anchor_lin_vel_w(self):
         return self.robot.data.root_lin_vel_w.torch
 
-    @property
+    @_reward_property
     def body_pos_relative_w(self):
         # 跟踪目标的 XY 和 yaw 对齐实际机器人，但保留地形调整后的参考根部高度。
         delta = yaw_quat(quat_mul(self.robot_anchor_quat_w, quat_inv(self.anchor_quat_w)))
@@ -302,12 +344,12 @@ class TerrainMotion(CommandTerm):
             delta[:, None].expand_as(self.body_quat_w), self.body_pos_w - self.anchor_pos_w[:, None]
         )
 
-    @property
+    @_reward_property
     def body_quat_relative_w(self):
         delta = yaw_quat(quat_mul(self.robot_anchor_quat_w, quat_inv(self.anchor_quat_w)))
         return quat_mul(delta[:, None].expand_as(self.body_quat_w), self.body_quat_w)
 
-    @property
+    @_reward_property
     def corrected_velocity_future_b(self):
         # 在参考 yaw 坐标系中，为 11 帧未来平面速度加入位置误差修正。
         # 修正随参考平面速度门控并限幅，竖直速度输出为零，具体规则见 corrected_planar_velocity。
@@ -421,9 +463,10 @@ class TerrainMotion(CommandTerm):
             body_xy = self.body_pos_w[ids, :, :2]
             root_xy = self.anchor_pos_w[ids, :2]
             root_height, _, root_valid = self.terrain.query(root_xy)
-            foot_height, _, foot_valid = self.terrain.query(body_xy[:, self.foot_ids])
+            foot_height, _, foot_valid = self.terrain.query(body_xy[:, self.foot_indices])
             labels = (
-                self.reference_contacts[ids][:, self.foot_ids] & self.reference_contact_valid[ids][:, self.foot_ids]
+                self.reference_contacts[ids][:, self.foot_indices]
+                & self.reference_contact_valid[ids][:, self.foot_indices]
             )
             support = torch.where(
                 labels.any(-1), (foot_height * labels).sum(-1) / labels.sum(-1).clamp_min(1), root_height

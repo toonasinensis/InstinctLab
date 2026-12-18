@@ -107,17 +107,41 @@ Environment counts and learner batch sizes are per GPU. DDP averages the actor, 
 world-model gradients across ranks before optimizer steps. The warmup policy normalizer pools
 observations across ranks. Configured learning rates apply directly.
 
-Multi-GPU runs use eager optimizer updates and retain the configured network compilation mode.
-Rank zero writes its training metrics and the shared checkpoint, which also stores the environment
-and RNG state for each rank. Resume with the same number of GPUs and the same per-rank configuration.
-This path covers the heightscan runner. Depth and SSR require separate synchronization for their
-encoder and online predictor, respectively.
+The Height187 recipe captures distributed updates in CUDA graphs when launched with
+`TORCH_NCCL_ASYNC_ERROR_HANDLING=0`. Otherwise DDP runs eager updates and retains
+the configured network compilation mode. Rank zero writes training metrics and the
+shared checkpoint, which stores the environment and RNG state for each rank. Resume
+with the same number of GPUs and per-rank configuration. Depth and SSR require separate
+synchronization for their encoder and online predictor, respectively.
 
-For heightscan training, `agent.supermimic.execution.wm_bf16=true` enables BF16 autocast
-in the world model while the policy keeps its configured precision. With the default
-`bf16_heads=false`, its prediction heads stay in FP32. A full FP32 checkpoint can opt
-into this mode on resume. Keep the option enabled on subsequent resumes. The saved actor precision
-settings remain compatible with the original heightscan evaluator.
+### Height187 execution options
+
+For `Instinct-PGMT-SuperMimic-G1-Newton-v0`, the following switches control execution
+independently of the batch size, horizon and number of optimizer steps.
+
+- `agent.store_replay_diagnostics=false` omits historical reference windows and
+  collection noise kept for debugging. Training reconstructs the reference from
+  motion IDs, frame indices and placement. Enable it to inspect the raw samples.
+- `agent.tune_newton_mesh=true` schedules more independent mesh queries on compatible
+  Newton backends before graph capture. Contact capacity and solver settings stay fixed.
+- `agent.tune_newton_contacts=true` increases parallelism for mesh contact
+  reduction. Set it to `false` to restore the original reduction order.
+- `agent.fused_foot_search=true` uses a tiled CUDA search for the closest sole
+  vertex and preserves the selected point's coordinate gradients. Smoothed
+  gradients and `false` use the dense search.
+- `agent.supermimic.execution.wm_recompute=false` keeps world-model activations
+  for the policy backward pass. Set it to `true` to save memory, including
+  when resuming. Actor recomputation stays enabled.
+- `agent.supermimic.execution.wm_bf16=true` uses BF16 for fitting and imagination.
+  Prediction heads, actor and critic stay in FP32. Use `wm_bf16=false` for
+  full precision. Older FP32 checkpoints can resume with WM BF16 enabled.
+  Keep `actor_bf16` and `critic_bf16` unchanged when resuming.
+
+For a single-node four-GPU job, you can compare the default NCCL settings
+with `NCCL_MIN_NCHANNELS=8` set for that launch on all ranks. Leave the DDP
+bucket sizes unchanged for this comparison. Measure steady iteration time
+and peak device memory on the same GPUs. The result depends on the local
+interconnect, so the runner leaves channel selection to NCCL by default.
 
 ## G1 head-depth training
 

@@ -5,6 +5,7 @@ normalization updates consume only newly collected training environments.
 """
 
 import torch
+from tensordict import TensorDict
 from torch.nn import functional as F
 from typing import TypedDict
 
@@ -176,15 +177,21 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner, PGMTRollout):
         ids = self.cfg.training_ids(env_ids)
         inputs, deltas, errors = [], [], []
         ages = torch.arange(len(replay) - replay.added, len(replay), device=ids.device)
-        for row in replay.rows(ages):
-            data = {key: replay.data[key][row, ids] for key in ("state", "action", "previous_action", "next_state")}
+        # Indexing with a 0-D CUDA row would wait on the CPU for each field.
+        # Flatten time before environment, preserving the reduction order. Bound
+        # the temporary scans when processing the entire initial replay fill.
+        storage = replay.data
+        for rows in replay.rows(ages).split(4):
+            selected = ids.repeat(len(rows))
+            row = rows.repeat_interleave(len(ids))
+            data = {key: storage[key][row, selected] for key in ("state", "action", "previous_action", "next_state")}
             heights, valid = model.terrain.local(
                 data["state"][:, rep.layout.state["position"]],
                 yaw_angle(data["state"][:, rep.layout.state["rotation"]]),
             )
             if not freeze_inputs:
                 features = model.inputs(
-                    data["state"], data["action"], data["previous_action"], heights, self.context[ids]
+                    data["state"], data["action"], data["previous_action"], heights, self.context[selected]
                 )
                 inputs.append(features[valid])
             deltas.append(rep.target(data["state"], data["next_state"])[valid])
@@ -196,6 +203,29 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner, PGMTRollout):
             model.error_norm.update(torch.cat(errors))
         replay.added = 0
         return samples
+
+    def training_batches(self, replay, env_ids, generator):
+        """Gather all WM minibatches at once without changing their RNG order."""
+        cfg = self.cfg
+        eligible = cfg.training_ids(env_ids)
+        indices, ages = [], []
+        for _ in range(cfg.num_batches):
+            indices.append(torch.randint(len(eligible), (cfg.batch_size,), device=env_ids.device, generator=generator))
+            ages.append(
+                torch.randint(
+                    len(replay) - cfg.horizon + 1, (cfg.batch_size,), device=env_ids.device, generator=generator
+                )
+            )
+        data = replay.sequences(
+            eligible[torch.cat(indices)],
+            cfg.horizon,
+            generator,
+            history=False,
+            ages=torch.cat(ages),
+            fields=self.training_fields,
+        )
+        shape = (cfg.num_batches, cfg.batch_size)
+        return TensorDict({k: v.unflatten(0, shape) for k, v in data.items()}, batch_size=[cfg.num_batches])
 
     def sample(self, replay, env_ids, generator, *, validation=False, horizon=None, fields=None):
         if validation and not self.cfg.wm_holdout:

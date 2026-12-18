@@ -60,8 +60,10 @@ def contract(runner):
     for flag in DISTRIBUTED_CUDA_GRAPH_FLAGS:
         options["execution"].pop(flag, None)
     # Existing actor evaluators unpack execution into the older policy config.
-    # Record world-model precision separately from those actor-facing settings.
-    wm_bf16 = options["execution"].pop("wm_bf16", False)
+    # Keep the existing options schema for older players and unmodified runs.
+    precision = {
+        flag: True for flag in ("wm_bf16", "actor_bf16", "critic_bf16") if options["execution"].pop(flag, False)
+    }
     sparse = options["policy"]["window_clip_dynamic"] or options["policy"]["window_clip_split_survival"]
     settings = dict(
         **({"window_clip_fast": True} if sparse else {}),
@@ -76,8 +78,7 @@ def contract(runner):
         flat_warmup_updates=runner.train_cfg["flat_warmup_updates"],
         termination_softness=runner.train_cfg["termination_softness"],
     )
-    if wm_bf16:
-        settings["wm_bf16"] = True
+    settings.update(precision)
     return settings
 
 
@@ -168,10 +169,10 @@ def load(runner, path):
     old_wm.setdefault("delayed_validation", False)
     if "ssr" in saved_contract:
         saved_contract["ssr"].setdefault("holdout_stride", old_wm["holdout_stride"])
-    # Retaining actor activations changes their lifetime, with the same model and optimizer state.
+    # Activation checkpointing only changes which intermediates survive the forward pass.
     for settings in (saved_contract, expected_contract):
         execution = settings.get("options", {}).get("execution", {})
-        for flag in (*DISTRIBUTED_CUDA_GRAPH_FLAGS, "actor_recompute"):
+        for flag in (*DISTRIBUTED_CUDA_GRAPH_FLAGS, "actor_recompute", "wm_recompute"):
             execution.pop(flag, None)
         # Early WM-only checkpoints stored the flag beside the policy precision.
         if execution.pop("wm_bf16", False):

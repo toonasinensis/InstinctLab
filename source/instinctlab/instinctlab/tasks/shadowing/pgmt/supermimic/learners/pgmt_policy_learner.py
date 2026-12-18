@@ -195,7 +195,9 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         finally:
             self.wm_env.dynamics.requires_grad_(True)
             self.value.requires_grad_(True)
-        features, targets = result["features"].flatten(0, 1), result["targets"].flatten()
+        # Excluding the terminal column leaves a gap between batches. Copy
+        # directly into the captured critic's contiguous inputs before flattening.
+        features, targets = result["features"], result["targets"].flatten()
         orders = torch.stack(
             [
                 torch.randperm(len(targets), device=targets.device, generator=self.generator)
@@ -265,7 +267,7 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             observation, _, _, _ = self.wm_env.step(action)
         trajectory = self.wm_env.evaluate_trajectory()
         features = trajectory.pop("features")
-        terminal_value = self.value_forward(features[:, -1])
+        terminal_value = self.value_forward(trajectory.pop("terminal_features", features[:, -1]))
         if self.cfg.value_upper_bound is not None:
             terminal_value = terminal_value.clamp(max=self.cfg.value_upper_bound)
         scale = self.cfg.terminal_value_gradient
@@ -364,6 +366,11 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         return -objective.mean(), targets
 
     def _train_batch(self, inputs):
+        if "observation_noise" in inputs and "contexts" not in inputs:
+            # Construct the reference windows on the capture stream. Only starts
+            # and noise need persistent inputs, not a second full H x B window.
+            inputs = inputs.clone(recurse=False)
+            inputs["contexts"] = self.wm_env.rollout_contexts(inputs["data"])
         if self.cfg.value_gradient_weight:
             inputs = inputs.clone()
             initial = inputs["data", "state"][:, 0].detach().requires_grad_()
@@ -425,7 +432,7 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
 
     def _critic(self, inputs):
         orders = [order.tensor_split(self.cfg.critic_minibatches) for order in inputs["orders"].unbind(0)]
-        result = self._regress_critic(inputs["features"], inputs["targets"], orders)
+        result = self._regress_critic(inputs["features"].flatten(0, 1), inputs["targets"], orders)
         self.gradient_data = None
         return result
 

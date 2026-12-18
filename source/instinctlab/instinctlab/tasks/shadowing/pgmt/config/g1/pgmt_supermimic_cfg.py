@@ -68,6 +68,8 @@ def height187_recipe():
         execution=replace(
             cfg.execution,
             compile="chain",
+            wm_bf16=True,
+            wm_recompute=False,
             distributed_actor_cuda_graph=capture,
             distributed_critic_cuda_graph=capture,
             distributed_wm_cuda_graph=capture,
@@ -102,7 +104,12 @@ class G1PGMTSuperMimicCfg:
     termination_softness: dict = dict(height_m=0.03, tilt_cos=0.04, body_m=0.04)
     flat_warmup_updates: int = 2000
     terrain_gate_ramp: int = 1
-    store_replay_diagnostics: bool = True
+    # Training reconstructs reference windows from motion, frame and placement.
+    # Opt in only when inspecting historical raw references and collection noise.
+    store_replay_diagnostics: bool = False
+    tune_newton_mesh: bool = True
+    tune_newton_contacts: bool = True
+    fused_foot_search: bool = True
     initialize_checkpoint: str | None = None
     max_iterations: int = 1000000000
     save_interval: int = 1000
@@ -116,6 +123,7 @@ class G1PGMTSuperMimicCfg:
 
 @configclass
 class G1PGMTSuperMimicBaselineCfg(G1PGMTSuperMimicCfg):
+    tune_newton_contacts: bool = False
     policy: HeightScanActorCfg = HeightScanActorCfg()
     supermimic: dict = asdict(baseline_recipe())
     run_name: str = "Baseline"
@@ -130,6 +138,7 @@ class Height187PPOAlgorithmCfg(AlgorithmCfg):
 
 @configclass
 class G1PGMTHeight187PPOCfg(G1PGMTSuperMimicCfg):
+    tune_newton_contacts: bool = False
     policy: HeightScanActorCfg = HeightScanActorCfg()
     runner_class_name: str = "instinctlab.tasks.shadowing.pgmt.height187_ppo:Height187PPORunner"
     supermimic: dict = asdict(full_recipe(l3b=False))

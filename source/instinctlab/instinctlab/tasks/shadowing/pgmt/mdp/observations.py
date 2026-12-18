@@ -17,12 +17,14 @@ def reference_height(env):
     return env.scene["motion_reference"].data.base_pos_w[..., 2]
 
 
-def privileged_state(env): 
+def privileged_state(env, body_indices=None):
     motion = env.scene["motion_reference"]
     ref = motion.reference_frame
     robot = env.scene["robot"]
     q = ref.base_quat_w[:, 0]
-    gravity = q.new_tensor([0.0, 0.0, -1.0]).expand(env.num_envs, -1)
+    down = q.new_zeros(3)
+    down[2].fill_(-1.0)
+    gravity = down.expand(env.num_envs, -1)
     command = torch.cat(
         (
             ref.joint_pos[:, 0],
@@ -34,7 +36,9 @@ def privileged_state(env):
         ),
         -1,
     )
-    ids = robot.find_bodies(motion.cfg.link_of_interests, preserve_order=True)[0]
+    ids = body_indices
+    if ids is None:
+        ids = robot.find_bodies(motion.cfg.link_of_interests, preserve_order=True)[0]
     pos = robot.data.body_pos_w.torch[:, ids]
     rot = robot.data.body_quat_w.torch[:, ids]
     root_q = robot.data.root_quat_w.torch

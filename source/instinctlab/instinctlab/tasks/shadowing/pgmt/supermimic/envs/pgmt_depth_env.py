@@ -7,8 +7,8 @@ from .pgmt_world_model_env import PGMTWorldModelEnv
 
 
 class PGMTDepthWorldModelEnv(PGMTWorldModelEnv):
-    def prepare(self, data, generator):
-        inputs = super().prepare(data, generator)
+    def prepare(self, data, generator, *, defer_contexts=False):
+        inputs = super().prepare(data, generator, defer_contexts=defer_contexts)
         with torch.no_grad():
             image = self.replay_buffer.images_at(data["replay_age"], data["env_id"])
             inputs["latent"] = self.dynamics.visual.encoder(image)
@@ -20,7 +20,7 @@ class PGMTDepthWorldModelEnv(PGMTWorldModelEnv):
 
     def get_observations(self):
         actor = TensorDict(dict(physical=self.observation, latent=self.latent), batch_size=[len(self.ids)])
-        return TensorDict(dict(actor=actor, critic=self.feature_rows[-1]), batch_size=[len(self.ids)])
+        return TensorDict(dict(actor=actor, critic=self.current_features), batch_size=[len(self.ids)])
 
     def _wm_step(self, rep_state, aux_state, action, last_action, sim_ctx):
         step = self._rollout_step

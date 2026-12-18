@@ -172,6 +172,7 @@ class G1PGMTHeadDepthSMCfg(G1PGMTSuperMimicCfg):
     runner_class_name: str = "instinctlab.tasks.shadowing.pgmt.supermimic.runners.pgmt_depth_runner:PGMTDepthRunner"
     supermimic: dict = asdict(full_recipe(l3b=False))
     policy: DepthActorCfg = DepthActorCfg()
+    tune_newton_contacts: bool = False
     foot_contact: dict = asdict(replace(ContactRewardCfg(), penetration=0.0))
     experiment_name: str = "pgmt_supermimic_depth"
     run_name: str = "G1HeadDepth"

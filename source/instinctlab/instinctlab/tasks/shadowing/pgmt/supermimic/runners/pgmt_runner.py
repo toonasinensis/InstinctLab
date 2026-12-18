@@ -6,7 +6,6 @@ import torch
 import torch.distributed as dist
 from dataclasses import replace
 from pathlib import Path
-from tensordict import TensorDict
 
 from instinct_rl.modules.normalizer import EmpiricalNormalization
 from instinct_rl.utils.utils import get_subobs_size
@@ -44,6 +43,36 @@ from ..utils.pgmt_rewards import AnalyticRewards
 from ..utils.pgmt_terrain import BilinearTerrain
 from . import pgmt_checkpoint
 from .supermimic_runner import SuperMimicRunner, SuperMimicRunnerCfg, WorldModel
+
+
+def _tune_mesh_queries(native, *, tune_contacts=False):
+    """Use one warp per convex-vs-terrain query before the first Newton graph capture."""
+    # Newton's default targets a few complex queries. G1 has ~31 small,
+    # independent queries per environment. Only change scheduling on the
+    # known mesh-only backend, never the contact buffers or solver settings.
+    backend = getattr(native.sim, "backend_manager", None)
+    pipeline = getattr(backend, "_collision_pipeline", None)
+    phase = getattr(pipeline, "narrow_phase", None)
+    if (
+        getattr(backend, "_graph", None) is None
+        and getattr(phase, "has_meshes", False)
+        and not getattr(phase, "has_heightfields", True)
+        and getattr(phase, "tile_size_mesh_convex", None) == 256
+        and hasattr(phase, "num_tile_blocks")
+    ):
+        phase.tile_size_mesh_convex = 32
+        phase.num_tile_blocks = max(phase.num_tile_blocks, min(65536, 16 * native.num_envs))
+        # The reduction kernel shares Newton's grid-stride launch budget.
+        # Spread the contact workload across up to one block per scene.
+        # Changing reduction order can change individual contact points.
+        if (
+            tune_contacts
+            and getattr(phase, "block_dim", None) == 128
+            and getattr(phase, "mesh_triangle_block_dim", None) == 32
+            and getattr(phase, "reduce_contacts", False)
+            and hasattr(phase, "total_num_threads")
+        ):
+            phase.total_num_threads = max(phase.total_num_threads, phase.block_dim * min(native.num_envs, 4096))
 
 
 class PGMTSuperMimicRunner(SuperMimicRunner):
@@ -110,6 +139,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
     def _build_world_model(self):
         env, cfg, options, device = self.env, self.train_cfg, self.options, self.device
         native = env.unwrapped
+        if device.type == "cuda" and cfg.get("tune_newton_mesh", False):
+            _tune_mesh_queries(native, tune_contacts=cfg.get("tune_newton_contacts", False))
         scan = native.cfg.height_scan
         scan_width = 1
         for size in scan["size"]:
@@ -204,11 +235,16 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         width = observation_width + layout.feature_width + context.shape[-1] + mdp.critic_context_width
         with torch.random.fork_rng(devices=[device]):
             torch.manual_seed(cfg["seed"] + options.seeds.value)
-            value = Value(width, options.policy.critic_hidden).to(device)
-        foot_rewards = FootContactRewards(rewards, cfg["foot_contact"])
+            value = Value(width, options.policy.critic_hidden, bf16=options.execution.critic_bf16).to(device)
+        foot_rewards = FootContactRewards(
+            rewards, cfg["foot_contact"], fused_search=cfg.get("fused_foot_search", False)
+        )
         analytic_foot = AnalyticFootRewards(rewards, cfg["analytic_foot"]) if cfg["analytic_foot"]["enabled"] else None
         if (cfg["foot_contact"]["enabled"] or analytic_foot is not None) and not options.dynamics.predict_contact:
             raise ValueError("Enabled contact rewards require the foot probability head")
+        self._capture_actor = options.execution.cuda_graph or options.execution.distributed_actor_cuda_graph
+        if self._capture_actor and device.type == "cuda":
+            mdp.capture_collection_fk(options.execution.capture_warmup)
         self.policy, self.mdp, self.value = policy, mdp, value
         self.foot_rewards, self.analytic_foot = foot_rewards, analytic_foot
         self.wm_env = self.imagination_type(
@@ -247,9 +283,13 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         self.logger.episode_rewards.add(terms, self.env.unwrapped.reset_buf.bool())
 
     def _post_step_fields(self, dones, extras):
-        return dict(
+        fields = dict(
             self.terminal, done=ordinary(dones.bool()), failure=ordinary(self.env.unwrapped.reset_terminated.bool())
         )
+        if not self.replay_buffer.store_diagnostics:
+            # This is the float cast of a binary sensor used for real reward computation.
+            fields["next_contact"] = fields["next_contact"].bool()
+        return fields
 
     @property
     def inputs_frozen(self):
@@ -261,11 +301,12 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         native = self.env.unwrapped
         if self.input_batch is None and not self.warmup_complete and self.normalize_during_warmup:
             self.policy.normalizer.update(self.observation)
+        diagnostics = self.replay_buffer.store_diagnostics
+        contact = self.command.contacts.contact
         record = dict(
-            contact=ordinary(self.command.contacts.contact.float()),
+            contact=ordinary(contact.float() if diagnostics else contact),
             previous_action=ordinary(native.action_manager.action),
             support=ordinary(self.command.terrain.support_z),
-            previous_ref_velocity=ordinary(self.command.contacts.previous_ref_velocity),
             history=ordinary(self.mdp.raw_history(self.observation)),
             episode_step=ordinary(native.episode_length_buf),
             **{key: ordinary(value) for key, value in self.mdp.placement().items()},
@@ -277,15 +318,16 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             * self.options.collection.action_noise
         )
         record.update(self._collection_fields())
-        record["action_noise"] = ordinary(noise)
+        if diagnostics:
+            record["previous_ref_velocity"] = ordinary(self.command.contacts.previous_ref_velocity)
+            record["action_noise"] = ordinary(noise)
         action = self.policy.collect(self.observation) + noise
         if self.input_batch is not None and not self.inputs_frozen:
             self.input_batch.observe(self.observation, action)
-        self.observation, _, done, info = self._step_and_store(
-            action, ordinary(self.rewards.state()), extra_fields=record
-        )
+        self.observation, _, _, info = self._step_and_store(action, ordinary(self.rewards.state()), extra_fields=record)
         self._step_metrics = {key: ordinary(value) for key, value in info["step"].items()}
-        self.logger.process_env_step(self.terminal["native_reward"].sum(-1), done.bool(), info)
+        # PGMT records episode rewards before reset and obtains lengths from replay.
+        # The generic console logger would copy a second, unused set to the host.
         return self.env.num_envs
 
     def _finish_collection(self):
@@ -358,24 +400,13 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         )
         if self.options.collection.freeze_after and not self.command.flat_warmup_active:
             self.terrain_input_samples += samples
-        return torch.stack(
-            [
-                TensorDict(
-                    self.world_model_learner.sample(
-                        self.replay_buffer,
-                        self.ids,
-                        self.generators["replay"],
-                        fields=self.world_model_learner.training_fields,
-                    ),
-                    batch_size=[],
-                )
-                for _ in range(self.options.world_model.num_batches)
-            ]
-        )
+        return self.world_model_learner.training_batches(self.replay_buffer, self.ids, self.generators["replay"])
 
     def _update_policy(self, train_actor):
         data = self.wm_env.sample_initial_states(initial_frame_only=not self.options.policy.window_clip_keep_failures)
-        inputs = self.wm_env.prepare(data, self.generators["observation"])
+        inputs = self.wm_env.prepare(
+            data, self.generators["observation"], defer_contexts=train_actor and self._capture_actor
+        )
         return self.policy_learner.update(inputs, train_actor=train_actor)
 
     def _combine_metrics(self, metrics, wm, policy):

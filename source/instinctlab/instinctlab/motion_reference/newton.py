@@ -23,6 +23,39 @@ class NewtonMotionReferenceManager(MotionReferenceManagerBase):
 
     cfg: MotionReferenceManagerCfg
 
+    # Warp writes the timestamps, so a Torch tensor version is not a clock.
+    # Between sensor updates and resets repeated reads of the same buffers
+    # need neither a GPU mask reduction nor a host synchronization.
+    _frame_current = _data_current = False
+
+    def _initialize_data(self):
+        self._frame_current = self._data_current = False
+        super()._initialize_data()
+
+    def update(self, dt: float, force_recompute: bool = False):
+        self._frame_current = self._data_current = False
+        super().update(dt, force_recompute)
+
+    def _reset_data(self, env_ids: torch.Tensor):
+        # PGMT also reassigns motions directly, at unchanged sensor time.
+        self._frame_current = self._data_current = False
+        super()._reset_data(env_ids)
+
+    @property
+    def reference_frame(self):
+        if self._frame_current:
+            return self._reference_frame
+        frame = super().reference_frame
+        self._frame_current = True
+        return frame
+
+    @property
+    def data(self):
+        if not self._data_current:
+            self._update_outdated_buffers()
+            self._data_current = True
+        return self._data
+
     def _create_articulation_view(self, prim_path: str):
         root_expr = resolve_articulation_root_expression(prim_path)
         articulation_view = ArticulationView(

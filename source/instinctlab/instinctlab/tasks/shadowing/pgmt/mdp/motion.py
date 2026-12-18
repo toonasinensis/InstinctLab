@@ -75,6 +75,57 @@ class LafanNamedMotion(AmassMotion):
                 buffer_length=torch.tensor(len(position)),
             )
 
+    def fill_init_reference_state(self, env_ids, env_origins, state_buffer):
+        """Read the six reset fields at one common frame, preserving AMASS floor rounding."""
+        if self.cfg.ensure_link_below_zero_ground:
+            return super().fill_init_reference_state(env_ids, env_origins, state_buffer)
+        bank = self._all_motion_sequences
+        ids = self.env_ids_to_assigned_ids(env_ids).to(self.buffer_device)
+        motion = self._assigned_env_motion_selection[ids]
+        frame = (self._motion_buffer_start_time_s[ids] * bank.framerate[motion]).floor().long()
+        frame = torch.minimum(frame.clamp_min(0), bank.buffer_length[motion] - 1)
+        rows = bank.joint_pos._batch_starts[motion] + frame
+        for name in ("joint_pos", "joint_vel", "base_pos_w", "base_quat_w", "base_lin_vel_w", "base_ang_vel_w"):
+            value = getattr(bank, name)._concatenated_tensor[rows].to(self.output_device)
+            if name == "base_pos_w":
+                value += self._get_motion_based_origin(env_origins, env_ids)
+                value[..., 2] += self.cfg.motion_start_height_offset
+            getattr(state_buffer, name)[env_ids] = value
+
+    def fill_motion_data(self, env_ids, sample_timestamp, env_origins, data_buffer):
+        """Read all fields of a LAFAN frame using one shared concatenated index."""
+        bank = self._all_motion_sequences
+        ids = self.env_ids_to_assigned_ids(env_ids).to(self.buffer_device)
+        motion = self._assigned_env_motion_selection[ids]
+        time = self._motion_buffer_start_time_s[ids, None] + sample_timestamp.to(self.buffer_device)
+        frames = torch.round(time * bank.framerate[motion, None])
+        lengths = bank.buffer_length[motion, None]
+        valid = frames < lengths
+        data_buffer.validity[env_ids] = valid.to(self.output_device)
+        # MotionSequence builds all 14 fields with the same clip lengths.
+        # Keep the original last-frame padding and the validity flag separately.
+        rows = bank.joint_pos._batch_starts[motion, None] + torch.where(valid, frames, lengths - 1).long()
+        origin = self._get_motion_based_origin(env_origins, env_ids)
+        for name in bank.attrs_with_frame_dim:
+            value = getattr(bank, name)._concatenated_tensor[rows].to(self.output_device)
+            if name == "base_pos_w":
+                value = value + origin[:, None]
+            elif name == "link_pos_w":
+                value = value + origin[:, None, None]
+            getattr(data_buffer, name)[env_ids] = value
+
+        for name in (
+            "joint_pos_mask",
+            "joint_vel_mask",
+            "base_pos_plane_mask",
+            "base_pos_height_mask",
+            "base_orientation_mask",
+            "base_heading_mask",
+            "link_pos_mask",
+            "link_rot_mask",
+        ):
+            getattr(data_buffer, name).torch.index_fill_(0, env_ids, True)
+
     def _init_motion_bin_weights(self) -> None:
         # Include the final partial bin, reserving the entire 11-frame reference window.
         lengths = self._all_motion_sequences.buffer_length.to(self.buffer_device)

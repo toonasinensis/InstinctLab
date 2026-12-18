@@ -30,6 +30,14 @@ import pytorch_kinematics as pk
 import warp as wp
 
 
+def _assigned_rows(ids: torch.Tensor, assignment: slice, count: int) -> slice | torch.Tensor:
+    """The common single-buffer case already owns all the selected environments."""
+    assert assignment.step is None, "Only support continuous env_ids assignment for now."
+    if assignment.start == 0 and assignment.stop == count:
+        return slice(None)
+    return (ids >= assignment.start) & (ids < assignment.stop)
+
+
 class MotionReferenceManagerBase(SensorBase):
     """The manager to handle all motion references. There are multiple types of motion references
     should be supported:
@@ -105,15 +113,11 @@ class MotionReferenceManagerBase(SensorBase):
         (Acquired passively)
         """
         outdated_mask = (self._reference_frame_timestamp - self._timestamp_torch).abs() > 1e-6
-        if outdated_mask.any():
-            env_ids_to_update = self._ALL_INDICES[outdated_mask]
+        env_ids_to_update = self._ALL_INDICES[outdated_mask]
+        if env_ids_to_update.numel():
             for name, buffer in self._motion_buffers.items():
-                env_ids_assignment = self._motion_buffer_assignment[name]
-                assert env_ids_assignment.step is None, "Only support continuous env_ids assignment for now."
-                env_ids_this_buffer_mask = torch.logical_and(
-                    env_ids_to_update >= env_ids_assignment.start, env_ids_to_update < env_ids_assignment.stop
-                )
-                env_ids_this_buffer = env_ids_to_update[env_ids_this_buffer_mask]
+                rows = _assigned_rows(env_ids_to_update, self._motion_buffer_assignment[name], len(self._ALL_INDICES))
+                env_ids_this_buffer = env_ids_to_update[rows]
                 buffer.fill_motion_data(
                     env_ids_this_buffer,
                     self._timestamp_torch[env_ids_this_buffer].unsqueeze(-1),  # (N, 1)
@@ -124,7 +128,7 @@ class MotionReferenceManagerBase(SensorBase):
                 if self._symmetric_augmentation_conditions_met:
                     env_ids_to_augment = env_ids_this_buffer[self._env_symmetric_augmentation_mask[env_ids_this_buffer]]
                     self._symmetric_augment_reference_data(self._reference_frame, env_ids_to_augment)
-            self._reference_frame_timestamp[outdated_mask] = self._timestamp_torch[outdated_mask]
+            self._reference_frame_timestamp[env_ids_to_update] = self._timestamp_torch[env_ids_to_update]
         return self._reference_frame
 
     @property
@@ -389,12 +393,8 @@ class MotionReferenceManagerBase(SensorBase):
         """Get the initial reference state for the given env_ids."""
         env_ids = self._resolve_env_ids(env_ids)
         for name, buffer in self._motion_buffers.items():
-            env_ids_assignment = self._motion_buffer_assignment[name]
-            assert env_ids_assignment.step is None, "Only support continuous env_ids assignment for now."
-            env_ids_this_buffer_mask = torch.logical_and(
-                env_ids >= env_ids_assignment.start, env_ids < env_ids_assignment.stop
-            )
-            env_ids_this_buffer = env_ids[env_ids_this_buffer_mask]
+            rows = _assigned_rows(env_ids, self._motion_buffer_assignment[name], len(self._ALL_INDICES))
+            env_ids_this_buffer = env_ids[rows]
             buffer.fill_init_reference_state(
                 env_ids_this_buffer,
                 self.env_origins,
@@ -549,13 +549,15 @@ class MotionReferenceManagerBase(SensorBase):
         env_ids = self._ALL_INDICES[self._is_outdated_torch]
         if env_ids.numel() == 0:
             return
-        self._update_buffers_impl(self._is_outdated)
+        self._fill_selected_frames(env_ids)
         self._timestamp_last_update_torch[env_ids] = self._timestamp_torch[env_ids]
-        self._is_outdated_torch[env_ids] = False
+        self._is_outdated_torch.index_fill_(0, env_ids, False)
 
     def _update_buffers_impl(self, env_mask: wp.array):
         """Update the motion reference buffers for environments selected by a Warp mask."""
-        env_ids = self._ALL_INDICES[wp.to_torch(env_mask)]
+        self._fill_selected_frames(self._ALL_INDICES[wp.to_torch(env_mask)])
+
+    def _fill_selected_frames(self, env_ids: torch.Tensor):
         # Isaac Lab 3 invokes this method even when every outdated-mask entry is
         # false. Avoid repeating dataset interpolation for each passive data
         # property access within the same environment step.
@@ -569,16 +571,11 @@ class MotionReferenceManagerBase(SensorBase):
         time_to_target_frame *= self.frame_interval_s[env_ids].unsqueeze(-1)
 
         for name, buffer in self._motion_buffers.items():
-            env_ids_assignment = self._motion_buffer_assignment[name]
-            assert env_ids_assignment.step is None, "Only support continuous env_ids assignment for now."
-            env_ids_this_buffer_mask = torch.logical_and(
-                env_ids >= env_ids_assignment.start, env_ids < env_ids_assignment.stop
-            )
-            env_ids_this_buffer = env_ids[env_ids_this_buffer_mask]
+            rows = _assigned_rows(env_ids, self._motion_buffer_assignment[name], len(self._ALL_INDICES))
+            env_ids_this_buffer = env_ids[rows]
             buffer.fill_motion_data(
                 env_ids_this_buffer,
-                self._timestamp_torch[env_ids_this_buffer].unsqueeze(-1)
-                + time_to_target_frame[env_ids_this_buffer_mask],
+                self._timestamp_torch[env_ids_this_buffer].unsqueeze(-1) + time_to_target_frame[rows],
                 self.env_origins,
                 self._data,
             )
@@ -820,13 +817,9 @@ class MotionReferenceManagerBase(SensorBase):
     def _reset_motion_buffers(self, env_ids: torch.Tensor):
         """Reset each motion buffers if is selected by the given env_ids."""
         for name in self._motion_buffers.keys():
-            env_ids_assignment = self._motion_buffer_assignment[name]
-            assert env_ids_assignment.step is None, "Only support continuous env_ids assignment for now."
-            env_ids_this_buffer_mask = torch.logical_and(
-                env_ids >= env_ids_assignment.start, env_ids < env_ids_assignment.stop
-            )
+            rows = _assigned_rows(env_ids, self._motion_buffer_assignment[name], len(self._ALL_INDICES))
             self._motion_buffers[name].reset(
-                env_ids=env_ids[env_ids_this_buffer_mask],
+                env_ids=env_ids[rows],
                 symmetric_augmentation_mask_buffer=self._env_symmetric_augmentation_mask,
             )
 
@@ -835,7 +828,10 @@ class MotionReferenceManagerBase(SensorBase):
         self._data.reset(env_ids)
         self._reference_frame.reset(env_ids)
         # A new episode can select another motion at the same timestamp, including zero.
-        self._reference_frame_timestamp[env_ids] = -torch.inf
+        if isinstance(env_ids, torch.Tensor) and env_ids.ndim == 1 and env_ids.dtype in (torch.int32, torch.int64):
+            self._reference_frame_timestamp.index_fill_(0, env_ids.long(), -torch.inf)
+        else:
+            self._reference_frame_timestamp[env_ids] = -torch.inf
 
     def _resample_buffer_collate_params(self, env_ids: torch.Tensor | None = None):
         """Resample values for motion collate behaviors for the given env_ids. E.g. frame_interval_s,

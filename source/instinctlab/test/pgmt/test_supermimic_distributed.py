@@ -156,7 +156,7 @@ def worker(rank, directory):
         path = directory / "model_2.pt"
         local = {"level": torch.tensor([rank])}
         expected_rng, expected_generator = torch.get_rng_state(), generator.get_state()
-        execution = {"actor_recompute": True, "bf16": False}
+        execution = {"actor_recompute": True, "wm_recompute": True, "bf16": False}
         with (
             patch.object(
                 pgmt_checkpoint, "contract", side_effect=lambda _: {"options": {"execution": execution.copy()}}
@@ -180,6 +180,17 @@ def worker(rank, directory):
             torch.testing.assert_close(generator.get_state(), expected_generator)
             assert runner.terrain_input_samples == 101
             assert runner.current_learning_iteration == 2
+
+            # Reuse a low-memory checkpoint for a faster rollout, then go back.
+            execution["wm_recompute"] = False
+            pgmt_checkpoint.load(runner, path)
+            retained_path = directory / "retained.pt"
+            pgmt_checkpoint.save(runner, retained_path)
+            dist.barrier()
+            execution["wm_recompute"] = True
+            pgmt_checkpoint.load(runner, retained_path)
+            assert runner.current_learning_iteration == 2
+            torch.testing.assert_close(generator.get_state(), expected_generator)
 
             execution["wm_bf16"] = True
             pgmt_checkpoint.load(runner, path)

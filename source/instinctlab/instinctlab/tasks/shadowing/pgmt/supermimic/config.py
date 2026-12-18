@@ -35,6 +35,8 @@ class ExecutionCfg:
     bf16: bool = False
     bf16_heads: bool = False
     wm_bf16: bool = False  # Enable dynamics autocast independently of policy precision.
+    actor_bf16: bool = False  # Height187 actor only. Keep actions and the simulated state in float32.
+    critic_bf16: bool = False  # Value hidden layers only. Preserve the final scalar projection.
 
 
 @dataclass(frozen=True)

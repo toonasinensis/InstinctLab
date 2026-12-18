@@ -82,7 +82,7 @@ class PGMTLogger(Logger):
 
     def reward_metrics(self, prefix: str, means) -> dict[str, float]:
         result: dict[str, float] = {
-            prefix + "/" + name: float(value) for name, value in zip(self.terms, means, strict=True)
+            prefix + "/" + name: float(value) for name, value in zip(self.terms, means.tolist(), strict=True)
         }
         offset = 0
         for group, terms in self.term_groups.items():

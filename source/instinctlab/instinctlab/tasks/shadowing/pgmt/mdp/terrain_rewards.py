@@ -7,8 +7,7 @@ from isaaclab.utils.math import quat_error_magnitude
 
 def tracking(env, group, quantity, std):
     c = env.command_manager.get_term("motion")
-    bodies = c.upper_ids if group == "upper" else c.lower_ids
-    joints = c.upper_joint_ids if group == "upper" else c.lower_joint_ids
+    bodies, joints = c.tracking_indices[group]
     if quantity == "position":
         raw = (c.body_pos_relative_w[:, bodies] - c.robot_body_pos_w[:, bodies]).norm(dim=-1)
         maximum = c.cfg.tolerance_position_m
@@ -48,7 +47,7 @@ def auxiliary(env, quantity, std=1.0):
     elif quantity == "vertical_acceleration":
         return c.contacts.acceleration[:, c.motion_anchor_body_index, 2].square() * c.contacts.valid_derivative
     elif quantity == "ee_acceleration":
-        ids = c.foot_ids + c.hand_ids
+        ids = c.ee_indices
         return (c.contacts.acceleration[:, ids] - c.contacts.ref_acceleration[:, ids]).square().sum(-1).mean(
             -1
         ) * c.contacts.valid_derivative
@@ -61,10 +60,10 @@ def auxiliary(env, quantity, std=1.0):
         ).sum(-1)
     elif quantity == "undesired_contact":
         allowed = c.reference_contacts | ~c.reference_contact_valid
-        allowed[:, c.foot_ids] = True
+        allowed[:, c.foot_indices] = True
         return (c.contacts.contact & ~allowed).float().sum(-1)
     elif quantity == "impact":
-        ids = c.impact_ids
+        ids = c.impact_indices
         # Configured trunk bodies use reference-aware impact excess.
         unexpected = ~c.reference_contacts[:, ids] & c.reference_contact_valid[:, ids]
         return (c.contacts.force[:, ids].norm(dim=-1).sub(100).clamp_min(0).square() * unexpected).sum(-1)

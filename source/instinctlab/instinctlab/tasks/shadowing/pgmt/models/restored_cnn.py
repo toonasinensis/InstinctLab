@@ -39,6 +39,7 @@ class CnnActor(nn.Module):
             raise ValueError("The multi-encoder actor requires G1 Height187 observations")
         self.height_shape = tuple(scan_shape)
         self.observation_width = 1678 + math.prod(self.height_shape)
+        self.actor_bf16 = False
         self.history_encoder = mlp((930, 512, 256))
         self.velocity_head = nn.Linear(256, 3)
         self.history_latent = nn.Linear(256, 32)
@@ -68,14 +69,20 @@ class CnnActor(nn.Module):
         return self.encode_history(self.inputs(observation)[0])[0]
 
     def action_from_inputs(self, history, reference, heights, *, terrain_off=False):
+        if self.actor_bf16 and history.is_cuda:
+            with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                hidden = self._features(history, reference, heights, terrain_off)
+                for index in range(len(self.decoder) - 1):
+                    hidden = self.decoder[index](hidden)
+            return self.decoder[-1](hidden.float())
+        return self.decoder(self._features(history, reference, heights, terrain_off))
+
+    def _features(self, history, reference, heights, terrain_off):
         velocity, latent = self.encode_history(history)
         terrain = self.height_encoder(heights)
         if terrain_off:
             terrain = torch.zeros_like(terrain)
-        features = torch.cat(
-            (history[..., -1, :], velocity, latent, self.motion_encoder(reference), terrain), -1
-        )
-        return self.decoder(features)
+        return torch.cat((history[..., -1, :], velocity, latent, self.motion_encoder(reference), terrain), -1)
 
     def action(self, observation):
         return self.action_from_inputs(*self.inputs(observation))

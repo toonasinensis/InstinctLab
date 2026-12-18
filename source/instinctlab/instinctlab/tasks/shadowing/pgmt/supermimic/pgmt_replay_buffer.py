@@ -20,6 +20,7 @@ class PGMTReplayBuffer(ReplayBuffer):
         self.store_diagnostics = True
         self.capacity = capacity
         self._storage = None
+        self._time_major = {}
         self._step = self.num_transitions = 0
         self.added = 0
         self.history_prefix = None
@@ -37,7 +38,7 @@ class PGMTReplayBuffer(ReplayBuffer):
 
     @property
     def data(self):
-        return {} if self._storage is None else {key: value.transpose(0, 1) for key, value in self._storage.items()}
+        return self._time_major.copy()
 
     def rows(self, ages):
         return (self.pointer - self.size + ages) % self.capacity
@@ -66,6 +67,8 @@ class PGMTReplayBuffer(ReplayBuffer):
             schema = {key: FieldSpec(dim=tuple(value.shape[1:]), dtype=value.dtype) for key, value in record.items()}
             with torch.inference_mode(False):
                 super().__init__(schema, self.capacity, record["state"].shape[0], str(record["state"].device))
+                # ReplayBuffer writes the same storage in place, including on ring wrap.
+                self._time_major = {key: value.transpose(0, 1) for key, value in self._storage.items()}
         super().insert(TensorDict(record, batch_size=[self.num_envs]))
         self.added = min(self.added + 1, self.size)
 
@@ -94,6 +97,10 @@ class PGMTReplayBuffer(ReplayBuffer):
         rows = self.rows(age[:, None] + torch.arange(horizon, device=device))
         storage = self.data
         data = {key: storage[key][rows, env_ids[:, None]] for key in (storage if fields is None else fields)}
+        if not self.store_diagnostics:
+            for key in ("contact", "next_contact"):
+                if key in data and data[key].dtype == torch.bool:
+                    data[key] = data[key].float()
         if history and self.history_prefix is not None:
             data["history"] = self.histories(age[:, None] + torch.arange(horizon, device=device), env_ids[:, None])
         done = data["done"] if "done" in data else storage["done"][rows, env_ids[:, None]]

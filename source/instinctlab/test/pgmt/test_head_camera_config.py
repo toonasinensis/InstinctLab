@@ -42,15 +42,21 @@ def test_r6c_defaults_only_for_height187_supermimic():
     assert WalkRunPlainRunnerCfg().supermimic == asdict(cfg.full_recipe())
 
     for agent in (cfg.G1PGMTSuperMimicCfg, recipe.G1PGMTHeightContact5SMCfg):
-        assert agent().policy.class_name.endswith(":CnnActor")
-        assert agent().supermimic["execution"]["compile"] == "chain"
-        assert agent().supermimic["collection"]["replay_steps"] == 500
-        assert agent().supermimic["collection"]["freeze_after"] == 200_000_000
-        assert agent().supermimic["dynamics"]["foot_patch"]
-        wm = agent().supermimic["world_model"]
+        run = agent()
+        assert run.policy.class_name.endswith(":CnnActor")
+        execution = run.supermimic["execution"]
+        assert execution["compile"] == "chain"
+        assert execution["wm_bf16"] and not execution["wm_recompute"]
+        assert not execution["actor_bf16"] and not execution["critic_bf16"]
+        assert run.tune_newton_mesh and run.tune_newton_contacts and run.fused_foot_search
+        assert not run.store_replay_diagnostics
+        assert run.supermimic["collection"]["replay_steps"] == 500
+        assert run.supermimic["collection"]["freeze_after"] == 200_000_000
+        assert run.supermimic["dynamics"]["foot_patch"]
+        wm = run.supermimic["world_model"]
         assert not wm["wm_holdout"] and wm["delayed_validation"]
         assert (wm["validation_interval"], wm["validation_batch"]) == (500, 1024)
-        policy = agent().supermimic["policy"]
+        policy = run.supermimic["policy"]
         assert policy["window_clip"] == "suffix"
         assert policy["window_clip_threshold"] == "context"
         assert policy["window_clip_phase_rate"] == 0.0
@@ -63,11 +69,15 @@ def test_r6c_defaults_only_for_height187_supermimic():
         recipe.G1PGMTHeadDepthSMCfg,
         Height187RunnerCfg,
     ):
-        assert not agent().supermimic["collection"]["freeze_after"]
-        assert not agent().supermimic["dynamics"]["foot_patch"]
-        wm = agent().supermimic["world_model"]
+        run = agent()
+        assert not run.tune_newton_contacts
+        execution = run.supermimic["execution"]
+        assert not execution["wm_bf16"] and execution["wm_recompute"]
+        assert not run.supermimic["collection"]["freeze_after"]
+        assert not run.supermimic["dynamics"]["foot_patch"]
+        wm = run.supermimic["world_model"]
         assert wm["wm_holdout"] and not wm["delayed_validation"]
-        policy = agent().supermimic["policy"]
+        policy = run.supermimic["policy"]
         assert policy["window_clip"] == "none"
         assert policy["terminal_value_gradient"] == 1.0
         assert not policy["window_clip_dynamic"] and not policy["window_clip_split_survival"]

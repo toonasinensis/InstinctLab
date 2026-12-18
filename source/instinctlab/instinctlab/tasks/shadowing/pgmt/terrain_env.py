@@ -27,8 +27,12 @@ class PGMTTerrainEnv(InstinctRlEnv):
             return termination()
 
         def compute_reward(dt):
-            values = reward(dt)
             c = self.command_manager.get_term("motion")
+            with c.reward_cache():
+                return evaluate_reward(c, dt)
+
+        def evaluate_reward(c, dt):
+            values = reward(dt)
             self.extras["step"] = {
                 "PGMT/body_position_error_m": (c.body_pos_relative_w - c.robot_body_pos_w).norm(dim=-1).mean(),
                 "PGMT/joint_position_error_rad": (c.joint_pos - c.robot_joint_pos).abs().mean(),

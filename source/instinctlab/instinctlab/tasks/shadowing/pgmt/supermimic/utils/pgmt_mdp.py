@@ -15,8 +15,42 @@ from ..layouts import TensorLayout
 from ..pgmt_sim_context import ordinary
 
 
+class _CollectionKinematics:
+    """One independent, fixed-size FK graph for real pre-reset rewards.
+
+    The learner graphs share a pool and replay in a fixed order. This graph
+    runs a variable number of times between updates, so it owns its pool.
+    The reward code consumes all outputs before the next collection step.
+    """
+
+    def __init__(self, rewards, warmup):
+        self.rewards = rewards
+        self.warmup = warmup
+        self.graph = None
+
+    def __call__(self, state, ids):
+        if self.warmup > 0:
+            self.warmup -= 1
+            return self.rewards.bodies(state, ids)
+        if self.graph is None:
+            self.state, self.ids = state.clone(), ids.clone()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                self.outputs = self.rewards.bodies(self.state, self.ids)
+            self.graph = graph
+        else:
+            self.state.copy_(state)
+            self.ids.copy_(ids)
+        self.graph.replay()
+        return self.outputs
+
+
 class PGMTMDP:
     value_start = 0
+    _collection_fk = None
+
+    def capture_collection_fk(self, warmup):
+        self._collection_fk = _CollectionKinematics(self.rewards, warmup)
 
     def __init__(self, rewards, normalizer, dynamics, history_length, reference_frames, softness):
         self.rewards, self.normalizer, self.dynamics = rewards, normalizer, dynamics
@@ -83,16 +117,25 @@ class PGMTMDP:
             value = value * cfg.scale
         return value
 
-    def draw_noise(self, batch, widths, generator):
-        # Same individual shapes and draw order as process_observation. Keeping
-        # RNG outside compile/checkpoint must not change the stochastic inputs.
-        return {
-            name: torch.rand(
-                (batch, width), device=self.default_q.device, dtype=self.default_q.dtype, generator=generator
-            )
-            for name, width in widths.items()
-            if self.observation_terms[name].noise is not None
-        }
+    def draw_rollout_noise(self, batch, horizon, generator):
+        # Keep the shape and order of every Philox draw. Writing each sample
+        # directly into the sequence avoids stacking H extra TensorDicts.
+        def allocate(steps, widths):
+            return {
+                name: self.default_q.new_empty(steps, batch, width)
+                for name, width in widths.items()
+                if self.observation_terms[name].noise is not None
+            }
+
+        observation = allocate(horizon + 1, self.observation_widths)
+        proprio = allocate(horizon, self.proprio_widths)
+        for step in range(horizon + 1):
+            if step:
+                for value in proprio.values():
+                    torch.rand(value.shape[1:], out=value[step - 1], generator=generator)
+            for value in observation.values():
+                torch.rand(value.shape[1:], out=value[step], generator=generator)
+        return proprio, observation
 
     def placement(self):
         c = self.command
@@ -112,11 +155,12 @@ class PGMTMDP:
         valid = ((frames >= 0) & (frames < lengths)).all(-1)
         # Real terminal windows may reach the clip end. Match the reference's final-frame padding.
         frames = torch.minimum(frames.clamp_min(0), lengths - 1)
-        grid = motion[:, None].expand_as(frames).flatten()
+        # The windows are clamped above. Reuse the LAFAN bank's common
+        # frame offsets instead of synchronizing to check each field again.
+        rows = self.bank.joint_pos._batch_starts[motion, None] + frames
 
         def read(name):
-            value = getattr(self.bank, name)[grid, frames.flatten()]
-            return value.reshape(len(ids), self.reference_frames, *value.shape[1:]).to(ids.device)
+            return getattr(self.bank, name)._concatenated_tensor[rows].to(ids.device)
 
         p, q, v = read("base_pos_w"), read("base_quat_w"), read("base_lin_vel_w")
         joint, joint_velocity = read("joint_pos"), read("joint_vel")
@@ -125,7 +169,7 @@ class PGMTMDP:
 
         # Body targets use only the current frame, even when the policy sees a future window.
         def read_body(name):
-            return getattr(self.bank, name)[motion, frames[:, 0]].to(ids.device)
+            return getattr(self.bank, name)._concatenated_tensor[rows[:, 0]].to(ids.device)
 
         body_q = read_body("link_quat_w")
         body_rotation = placement[:, None].expand_as(body_q)
@@ -139,8 +183,10 @@ class PGMTMDP:
             ref_body_velocity=quat_apply(body_rotation, read_body("link_lin_vel_w")),
             ref_body_angular=quat_apply(body_rotation, read_body("link_ang_vel_w")),
             ref_velocity=quat_apply(placement, v[:, 0]),
-            ref_q=joint[:, 0],
-            ref_qd=joint_velocity[:, 0],
+            # The full 11-frame arrays are already represented in ref_joints.
+            # Avoid retaining their underlying storage for the current frame.
+            ref_q=joint[:, 0].contiguous(),
+            ref_qd=joint_velocity[:, 0].contiguous(),
             ref_contact=self.command.labels[labels].float(),
             ref_valid=self.command.label_valid[labels].float(),
             ref_joints=torch.cat(
@@ -152,7 +198,7 @@ class PGMTMDP:
             ),
             window_rotation=quat_mul(future_rotation, q),
             window_velocity=quat_apply(future_rotation, v),
-            ref_clearance=p[..., 2],
+            ref_clearance=p[..., 2].contiguous(),
             reference_valid=valid,
             level=start["level"],
             family=start["family"],
@@ -274,27 +320,32 @@ class PGMTMDP:
             derivative_valid=ordinary(command.contacts.valid_derivative.float()),
             action=ordinary(native.action_manager.action),
         )
-        return terminal, capture_real_rewards(self.rewards, foot_rewards, analytic_foot, ids, dt, terminal)
+        return terminal, capture_real_rewards(
+            self.rewards, foot_rewards, analytic_foot, ids, dt, terminal, self._collection_fk
+        )
 
 
-def capture_real_rewards(rewards, foot_rewards, analytic_foot, ids, dt, terminal):
+def capture_real_rewards(rewards, foot_rewards, analytic_foot, ids, dt, terminal, collection_fk=None):
     """Use the same weighted pre-reset reward terms for PPO and SuperMimic logging."""
     native, command = rewards.env, rewards.command
     terminal["native_reward"] = ordinary(native.reward_terms(rewards.terms, dt))
+    bodies = None
+    if analytic_foot is not None or (collection_fk is not None and foot_rewards.cfg["enabled"]):
+        bodies = (collection_fk or rewards.bodies)(terminal["next_state"], ids)
     terminal["native_foot_reward"] = ordinary(
         foot_rewards(
             terminal["next_state"],
-            terminal["next_contact"][:, command.foot_ids],
+            terminal["next_contact"].index_select(1, rewards.foot_ids),
             terminal["ref_ref_contact"],
             terminal["ref_ref_valid"],
             ids,
+            bodies=bodies,
         )
     )
     episode_terms = [terminal["native_reward"], terminal["native_foot_reward"]]
     if analytic_foot is not None:
         analytic_foot.memory.mul_(terminal["derivative_valid"])
         terminal["foot_acceleration_memory"] = analytic_foot.memory.clone()
-        bodies = rewards.bodies(terminal["next_state"], ids)
         terms, memory = analytic_foot.evaluate(
             bodies,
             command.contacts.acceleration,
@@ -302,7 +353,7 @@ def capture_real_rewards(rewards, foot_rewards, analytic_foot, ids, dt, terminal
             ids,
             analytic_foot.memory,
             1,
-            contact=terminal["next_contact"][:, command.foot_ids],
+            contact=terminal["next_contact"].index_select(1, rewards.foot_ids),
             hard=True,
         )
         terminal["native_analytic_reward"] = ordinary(terms)

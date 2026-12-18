@@ -127,6 +127,10 @@ class PGMTPolicy(nn.Module):
         self.network, self.execution = network, execution
         object.__setattr__(self, "normalizer", normalizer)
         self.network.amp, self.network.amp_heads = execution.bf16, execution.bf16_heads
+        if hasattr(network, "actor_bf16"):
+            network.actor_bf16 = execution.actor_bf16
+        elif execution.actor_bf16:
+            raise ValueError("actor_bf16 requires the Height187 multi-encoder actor")
 
     def forward(self, observation):
         inputs = self.network.inputs(self.normalizer(observation))
@@ -266,13 +270,20 @@ class PGMTDynamics(SuperMimicDynamics):
 
 
 class Value(nn.Module):
-    def __init__(self, width: int, hidden: tuple[int, ...]):
+    def __init__(self, width: int, hidden: tuple[int, ...], *, bf16=False):
         super().__init__()
+        self.bf16 = bf16
         self.network = mlp((width, *hidden, 1))
         nn.init.zeros_(self.network[-1].weight)
         nn.init.zeros_(self.network[-1].bias)
 
     def forward(self, features):
+        if self.bf16 and features.is_cuda:
+            # Quantizing the value head itself can erase small differences in returns.
+            with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                for index in range(len(self.network) - 1):
+                    features = self.network[index](features)
+            return self.network[-1](features.float()).squeeze(-1)
         return self.network(features).squeeze(-1)
 
 

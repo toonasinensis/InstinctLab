@@ -1,6 +1,7 @@
 """v010 geometric AE and delta-z supervision on the shared PGMT WM loop."""
 
 import torch
+from tensordict import TensorDict
 from typing import cast
 
 from .pgmt_wm_learner import PGMTWorldModelLearner, Prediction
@@ -88,6 +89,15 @@ class DepthWorldModelLearner(PGMTWorldModelLearner):
             "Perception/latent_delta_std": row[5],
             "Perception/latent_mean": row[6],
         }
+
+    def training_batches(self, replay, env_ids, generator):
+        # Depth also draws reconstruction examples between consecutive batches.
+        return torch.stack(
+            [
+                TensorDict(self.sample(replay, env_ids, generator, fields=self.training_fields), batch_size=[])
+                for _ in range(self.cfg.num_batches)
+            ]
+        )
 
     def sample(self, replay, env_ids, generator, *, validation=False, horizon=None, fields=None):
         data = super().sample(replay, env_ids, generator, validation=validation, horizon=horizon, fields=fields)
