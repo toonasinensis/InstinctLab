@@ -118,6 +118,7 @@ class WorldModelLearnerCfg:
 @dataclass(frozen=True)
 class CollectionCfg:
     replay_steps: int = 1000
+    freeze_after: int = 0  # Global valid WM rows after flat warmup. Zero keeps inputs adaptive.
     history_length: int = 10
     steps_per_update: float = 2.5
     initial_steps: int = 32
@@ -171,6 +172,8 @@ class SuperMimicCfg:
             raise ValueError("Unknown WM loss scale")
         if not 0 <= self.policy.ema_decay < 1 or not 0 < self.policy.gamma <= 1:
             raise ValueError("Invalid EMA decay or discount")
+        if self.collection.freeze_after < 0:
+            raise ValueError("Input normalization sample budget cannot be negative")
         if self.collection.steps_per_update < 1:
             raise ValueError("At least one real step is required per update")
         required = max(self.policy.horizon, self.world_model.horizon, *self.world_model.validation_horizons)

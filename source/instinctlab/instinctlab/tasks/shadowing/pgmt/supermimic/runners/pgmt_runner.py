@@ -65,6 +65,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             for name in ("replay", "actor", "collection", "critic", "observation", "gradient")
         }
         self.current_learning_iteration = self.learner_round = self.collection_steps = 0
+        self.terrain_input_samples = 0
         self.step_accumulator = 0.0
         self.warmup_complete = False
         self.normalize_during_warmup = self.options.collection.update_normalizer_during_warmup
@@ -231,6 +232,11 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             self.terminal, done=ordinary(dones.bool()), failure=ordinary(self.env.unwrapped.reset_terminated.bool())
         )
 
+    @property
+    def inputs_frozen(self):
+        budget = self.options.collection.freeze_after
+        return budget > 0 and self.terrain_input_samples >= budget
+
     @torch.inference_mode()
     def step(self):
         native = self.env.unwrapped
@@ -254,7 +260,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         record.update(self._collection_fields())
         record["action_noise"] = ordinary(noise)
         action = self.policy.collect(self.observation) + noise
-        if self.input_batch is not None:
+        if self.input_batch is not None and not self.inputs_frozen:
             self.input_batch.observe(self.observation, action)
         self.observation, _, done, info = self._step_and_store(
             action, ordinary(self.rewards.state()), extra_fields=record
@@ -265,6 +271,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
 
     def _finish_collection(self):
         self.policy.finish_collection()
+        if self.inputs_frozen:
+            return
         if self.input_batch is not None:
             self.input_batch.finish()
         elif self.world_size > 1 and not self.warmup_complete and self.normalize_during_warmup:
@@ -325,7 +333,12 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         }
 
     def _sample_wm_batches(self):
-        self.world_model_learner.update_normalization(self.replay_buffer, self.ids, input_ema=self.input_batch is not None)
+        # The crossing batch updates both policy and WM inputs. Freeze on the next collection.
+        samples = self.world_model_learner.update_normalization(
+            self.replay_buffer, self.ids, input_ema=self.input_batch is not None, freeze_inputs=self.inputs_frozen
+        )
+        if self.options.collection.freeze_after and not self.command.flat_warmup_active:
+            self.terrain_input_samples += samples
         return torch.stack(
             [
                 TensorDict(
@@ -363,6 +376,9 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
                 "Curriculum/actor_updates_before_collection": float(self._actor_updates_before_collection),
             }
         )
+        if self.options.collection.freeze_after:
+            metrics["InputEMA/terrain_samples"] = self.terrain_input_samples
+            metrics["InputEMA/frozen"] = float(self.inputs_frozen)
         return metrics
 
     def _prepare_training(self):

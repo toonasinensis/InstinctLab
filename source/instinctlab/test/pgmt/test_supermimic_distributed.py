@@ -133,6 +133,8 @@ def worker(rank, directory):
             world_model_learner=world_model,
             generators={"replay": generator},
             normalizers={"policy": policy.normalizer},
+            options=config.SuperMimicCfg(collection=config.CollectionCfg(freeze_after=100)),
+            terrain_input_samples=101,
             current_learning_iteration=2,
             learner_round=3,
             warmup_complete=True,
@@ -169,12 +171,14 @@ def worker(rank, directory):
             dist.barrier()
             torch.manual_seed(99)
             generator.manual_seed(99)
+            runner.terrain_input_samples = 0
             runner.current_learning_iteration = 0
             execution["actor_recompute"] = False
             pgmt_checkpoint.load(runner, path)
             torch.testing.assert_close(restore.call_args.args[1]["level"], local["level"])
             torch.testing.assert_close(torch.get_rng_state(), expected_rng)
             torch.testing.assert_close(generator.get_state(), expected_generator)
+            assert runner.terrain_input_samples == 101
             assert runner.current_learning_iteration == 2
 
             execution["wm_bf16"] = True

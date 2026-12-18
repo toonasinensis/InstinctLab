@@ -75,15 +75,16 @@ class RunningMoments(nn.Module):
     @torch.no_grad()
     def update(self, values, *, ema=False):
         if not ema and self.count >= self.max_count:
-            return
+            return 0
         values = values.reshape(-1, self.mean.numel()).float()
         shifted = values - self.mean
         stats = torch.cat((shifted.sum(0), shifted.square().sum(0), values.new_tensor([len(values)])))
         if dist.is_initialized():
             dist.all_reduce(stats)
         total_batch = stats[-1]
-        if total_batch == 0:
-            return
+        samples = int(total_batch.item())
+        if not samples:
+            return 0
         if not torch.isfinite(stats).all():
             raise FloatingPointError("Nonfinite world-model normalization data")
         summed, squared = stats[:-1].chunk(2)
@@ -91,7 +92,7 @@ class RunningMoments(nn.Module):
         variance = (squared / total_batch - delta.square()).clamp_min(0)
         if ema:
             _merge_ema(self.mean, self.variance, self.count, delta, variance, total_batch)
-            return
+            return samples
         total = self.count + total_batch
         self.variance.copy_(
             (self.variance * self.count + variance * total_batch + delta.square() * self.count * total_batch / total)
@@ -99,6 +100,7 @@ class RunningMoments(nn.Module):
         )
         self.mean.add_(delta * (total_batch / total))
         self.count.copy_(total)
+        return samples
 
     def std(self):
         return (self.variance + self.epsilon**2).sqrt()

@@ -2,13 +2,39 @@
 
 import torch
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from instinctlab.tasks.shadowing.pgmt.models.restored_cnn import CnnActor
 from instinctlab.tasks.shadowing.pgmt.msic.policy import TerrainPolicy
 from instinctlab.tasks.shadowing.pgmt.supermimic.pgmt_models import PolicyInputBatch, PolicyNormalizer, RunningMoments
+from instinctlab.tasks.shadowing.pgmt.supermimic.runners.pgmt_runner import PGMTSuperMimicRunner
 
 
 class Height187Inputs(unittest.TestCase):
+    def test_freeze_counts_only_terrain_and_includes_crossing_batch(self):
+        runner = object.__new__(PGMTSuperMimicRunner)
+        runner.options = SimpleNamespace(
+            collection=SimpleNamespace(freeze_after=5),
+            world_model=SimpleNamespace(num_batches=1),
+        )
+        runner.terrain_input_samples = 0
+        runner.command = SimpleNamespace(flat_warmup_active=True)
+        runner.policy, runner.input_batch, runner.world_model_learner = Mock(), Mock(), Mock()
+        runner.world_model_learner.sample.return_value = {"x": torch.ones(1)}
+        runner.world_model_learner.update_normalization.side_effect = [8, 3, 3, 0]
+        runner.replay_buffer, runner.ids, runner.generators = None, None, {"replay": None}
+        for flat, count in [(True, 0), (False, 3), (False, 6), (False, 6)]:
+            runner.command.flat_warmup_active = flat
+            runner._finish_collection()
+            runner._sample_wm_batches()
+            self.assertEqual(runner.terrain_input_samples, count)
+        self.assertEqual(runner.input_batch.finish.call_count, 3)
+        calls = runner.world_model_learner.update_normalization.call_args_list
+        self.assertEqual([c.kwargs["freeze_inputs"] for c in calls], [False, False, False, True])
+        runner.options.collection.freeze_after = 0
+        self.assertFalse(runner.inputs_frozen)
+
     def test_shared_action_scale_and_frozen_playback(self):
         norm = PolicyNormalizer(1865, scan_width=187).eval()
         batch = PolicyInputBatch(norm, 930, 10, 29)

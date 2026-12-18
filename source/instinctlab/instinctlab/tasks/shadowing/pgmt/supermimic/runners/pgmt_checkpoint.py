@@ -51,6 +51,8 @@ def restore_environment(runner, state):
 
 def contract(runner):
     options = asdict(runner.options)
+    if not options["collection"]["freeze_after"]:
+        del options["collection"]["freeze_after"]
     # These flags change how updates are launched, so they need not match on resume.
     for flag in DISTRIBUTED_CUDA_GRAPH_FLAGS:
         options["execution"].pop(flag, None)
@@ -100,6 +102,7 @@ def save(runner, path, **extra_state):
         world_model=runner.world_model_learner.state_dict(),
         **local,
         normalizers={key: module.state_dict() for key, module in runner.normalizers.items()},
+        terrain_input_samples=runner.terrain_input_samples,
         iteration=runner.current_learning_iteration,
         learner_round=runner.learner_round,
         warmup_complete=runner.warmup_complete,
@@ -178,6 +181,7 @@ def load(runner, path):
     torch.set_rng_state(local["torch_rng"].cpu())
     if runner.device.type == "cuda":
         torch.cuda.set_rng_state(local["cuda_rng"].cpu(), runner.device)
+    runner.terrain_input_samples = payload["terrain_input_samples"] if runner.options.collection.freeze_after else 0
     runner.current_learning_iteration = payload["iteration"]
     runner.learner_round = payload["learner_round"]
     runner.warmup_complete = payload["warmup_complete"]
