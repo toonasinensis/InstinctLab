@@ -60,6 +60,7 @@ def height187_recipe():
     capture = int(os.getenv("WORLD_SIZE", "1")) > 1 and os.getenv("TORCH_NCCL_ASYNC_ERROR_HANDLING") == "0"
     return replace(
         cfg,
+        dynamics=replace(cfg.dynamics, foot_patch=True),
         collection=replace(cfg.collection, replay_steps=500, freeze_after=200_000_000),
         execution=replace(
             cfg.execution,

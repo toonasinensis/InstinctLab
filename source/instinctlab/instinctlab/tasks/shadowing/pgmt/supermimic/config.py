@@ -58,6 +58,7 @@ class DynamicsCfg:
     contact_bce_weight: float = 0.1
     probability_epsilon: float = 1e-6
     contact_threshold: float = 0.5
+    foot_patch: bool = False  # G1 Height187: add 2 x 7 x 5 fine-terrain clearances only to the WM.
 
 
 @dataclass(frozen=True)

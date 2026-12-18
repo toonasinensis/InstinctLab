@@ -21,6 +21,7 @@ from ...models.restored_cnn import CnnActor
 from ..config import DISTRIBUTED_CUDA_GRAPH_FLAGS, from_dict
 from ..distributed import world_size
 from ..envs.pgmt_world_model_env import PGMTWorldModelEnv
+from ..foot_patch import FootPatch
 from ..layouts import RobotLayout
 from ..learners.pgmt_learner_utils import compile_function, set_learning_rate
 from ..learners.pgmt_policy_learner import PGMTActorCriticPolicyLearner
@@ -151,6 +152,11 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         self.context, self.command = context, command
         object.__setattr__(representation, "terrain", terrain)
         initialize_shared_dynamics(dynamics, cfg["seed"] + options.seeds.world_model, native.cfg.decimation)
+        if options.dynamics.foot_patch:
+            if scan_width != 187 or type(dynamics) is not PGMTDynamics:
+                raise ValueError("Foot patch requires the Height187 state-based world model")
+            fine = HeightField.from_context(command.terrain, FootPatch.resolution).to(device)
+            dynamics.enable_foot_patch(FootPatch(rewards.support_kinematics, fine), cfg["seed"])
         return WorldModel(representation, dynamics, sim_context, command.reference.cfg.num_frames, env.num_actions)
 
     def _build_replay_buffer(self):

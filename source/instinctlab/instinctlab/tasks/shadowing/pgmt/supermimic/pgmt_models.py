@@ -9,6 +9,7 @@ from torch.utils.checkpoint import checkpoint
 from instinct_rl.modules.normalizer import EmpiricalNormalization
 
 from .config import DynamicsCfg, ExecutionCfg
+from .foot_patch import FootPatch
 from .models import Dynamics as SuperMimicDynamics
 from .pgmt_representation import DeltaRepresentation
 
@@ -168,6 +169,7 @@ class PGMTDynamics(SuperMimicDynamics):
         self.predict_contact, self.predict_force = cfg.predict_contact, False
         self.contact_input = False
         self.contact_indices = tuple(contact_ids)
+        self.foot_patch = None
         self.input_norm = RunningMoments(
             layout.feature_width + 2 * layout.joints + context_width, representation.cfg.state_norm_epsilon
         )
@@ -190,16 +192,44 @@ class PGMTDynamics(SuperMimicDynamics):
         nn.init.zeros_(self.delta_head.weight)
         nn.init.zeros_(self.delta_head.bias)
 
+    def enable_foot_patch(self, patch: FootPatch, seed: int):
+        """Extend the freshly initialized Base without perturbing its shared parameters or RNG."""
+        old = self.trunk[0]
+        device = old.weight.device
+        layer = nn.utils.skip_init(nn.Linear, old.in_features + patch.width, old.out_features, device=device)
+        generator = torch.Generator(device=device).manual_seed(seed + 90001)
+        with torch.no_grad():
+            bound = layer.in_features**-0.5
+            layer.weight.uniform_(-bound, bound, generator=generator)
+            layer.weight[:, : old.in_features].copy_(old.weight)
+            layer.bias.copy_(old.bias)
+        self.trunk[0] = layer
+        # Collect the extra channels with the normal input moments, including
+        # the same training-only rows and distributed reduction.
+        self.input_norm = RunningMoments(self.input_norm.mean.numel() + patch.width, self.input_norm.epsilon).to(device)
+        self.foot_patch = patch
+
     def inputs(self, state, action, previous_action, heights, context):
         position = state[..., self.representation.layout.state["position"]]
         ground, _ = self.terrain.query(position[..., :-1])
-        return torch.cat((self.representation.represent(state, ground), action, previous_action, context), -1)
+        parts = (self.representation.represent(state, ground), action, previous_action)
+        if self.foot_patch is not None:
+            parts += (self.foot_patch(state),)
+        # PGMTMDP.value_features reads the physical context from the final channels.
+        return torch.cat((*parts, context), -1)
 
     def predict_delta(self, normalized, heights):
         with torch.autocast(
             device_type=heights.device.type, dtype=torch.bfloat16, enabled=self.execution.bf16 and heights.is_cuda
         ):
-            hidden = self.trunk(torch.cat((normalized, self.terrain_encoder(heights)), -1))
+            terrain = self.terrain_encoder(heights)
+            if self.foot_patch is None:
+                features = (normalized, terrain)
+            else:
+                end = normalized.shape[-1] - self.context_width
+                start = end - self.foot_patch.width
+                features = (normalized[:, :start], normalized[:, end:], terrain, normalized[:, start:end])
+            hidden = self.trunk(torch.cat(features, -1))
             if self.execution.bf16 and not self.execution.bf16_heads:
                 with torch.autocast(device_type=heights.device.type, enabled=False):
                     return self.predict_heads(hidden.float())

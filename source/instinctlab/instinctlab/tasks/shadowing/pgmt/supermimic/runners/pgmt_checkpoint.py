@@ -51,6 +51,9 @@ def restore_environment(runner, state):
 
 def contract(runner):
     options = asdict(runner.options)
+    # Keep the previous checkpoint contract when these features are disabled.
+    if not options["dynamics"]["foot_patch"]:
+        del options["dynamics"]["foot_patch"]
     if not options["collection"]["freeze_after"]:
         del options["collection"]["freeze_after"]
     # These flags change how updates are launched, so they need not match on resume.
