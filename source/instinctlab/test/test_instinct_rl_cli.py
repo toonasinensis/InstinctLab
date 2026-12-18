@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import gymnasium as gym
+import os
 from datetime import datetime
 
 import pytest
@@ -400,6 +401,23 @@ def test_play_no_yaml_matches_resolve_task_config(dummy_task):
     assert to_dict(env_a) == to_dict(env_b)
     assert to_dict(agent_a) == to_dict(agent_b)
     assert env_a.played and env_b.played
+
+
+@pytest.mark.parametrize("cpus, ranks, expected", [(64, 4, "6"), (12, 4, "3"), (2, 4, "1"), (4, None, "4")])
+def test_height187_compile_threads(monkeypatch, cpus, ranks, expected):
+    monkeypatch.setattr(os, "environ", {} if ranks is None else {"LOCAL_WORLD_SIZE": str(ranks)})
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(cpus)), raising=False)
+    cli.configure_inductor_threads("Instinct-PGMT-SuperMimic-G1-Newton-v0")
+    assert os.environ["TORCHINDUCTOR_COMPILE_THREADS"] == expected
+
+
+def test_compile_threads_respect_task_and_launcher(monkeypatch):
+    monkeypatch.setattr(os, "environ", {})
+    cli.configure_inductor_threads("Instinct-PGMT-Height187PPO-G1-Newton-v0")
+    assert "TORCHINDUCTOR_COMPILE_THREADS" not in os.environ
+    os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
+    cli.configure_inductor_threads("Instinct-PGMT-SuperMimic-G1-Newton-v0")
+    assert os.environ["TORCHINDUCTOR_COMPILE_THREADS"] == "1"
 
 
 def test_resolve_train_cfg_applies_overrides(dummy_task):

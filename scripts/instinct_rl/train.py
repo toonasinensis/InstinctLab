@@ -50,6 +50,7 @@ def auto_affinity():
 
 def main():
     """Launch the configured simulator and train with Instinct-RL."""
+    cli.configure_inductor_threads(args_cli.task)
     env_cfg, agent_cfg = cli.resolve_train_cfg(args_cli.task, overrides)
     agent_cfg = cli.update_instinct_rl_cfg(agent_cfg, args_cli)
     if args_cli.num_envs is not None:

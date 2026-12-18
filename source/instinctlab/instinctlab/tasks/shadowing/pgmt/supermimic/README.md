@@ -88,6 +88,11 @@ torchrun --standalone --nproc-per-node=2 scripts/instinct_rl/train.py \
   --task Instinct-PGMT-SuperMimic-G1-Newton-v0 --num_envs 2048 --run_name height187-ddp
 ```
 
+On Linux, the Height187 training command above uses up to six Inductor compiler
+workers per rank. It divides the visible CPU affinity count by `LOCAL_WORLD_SIZE`
+before applying this limit. An explicit `TORCHINDUCTOR_COMPILE_THREADS` takes
+precedence. Remove any launcher setting of `1` to enable parallel compilation.
+
 To reuse compiler artifacts between runs, place the wrapper before the training command.
 Pass a new cache directory for each run. The first launch creates the four compiler caches.
 A later launch can copy a completed cache from the same hardware and software stack.

@@ -271,6 +271,15 @@ def with_hydra_output_suppressed(overrides: list[str]) -> list[str]:
 # -- config composition
 
 
+def configure_inductor_threads(task: str) -> None:
+    """Limit each Height187 rank's compiler pool before task resolution imports Inductor."""
+    if task != "Instinct-PGMT-SuperMimic-G1-Newton-v0" or not hasattr(os, "sched_getaffinity"):
+        return
+    local_ranks = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+    cpus_per_rank = max(1, len(os.sched_getaffinity(0)) // local_ranks)
+    os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", str(min(6, cpus_per_rank)))
+
+
 def resolve_train_cfg(task: str, overrides: list[str]):
     """Compose the training env and agent configs: task defaults, then the Hydra overrides."""
     from isaaclab_tasks.utils import resolve_task_config
