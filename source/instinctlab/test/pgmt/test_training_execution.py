@@ -15,6 +15,52 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.utils.pgmt_mdp import PGMTMDP, 
 
 
 class TrainingExecutionTests(unittest.TestCase):
+    def test_kinematics_preserves_joint_order_fixed_links_and_gradients(self):
+        import tempfile
+        from pathlib import Path
+
+        from instinctlab.tasks.shadowing.pgmt.supermimic.utils.pgmt_rewards import RobotKinematics
+
+        # The state order differs from the tree order. The tip omits one entire branch.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "arm.urdf"
+            path.write_text("""<robot name="arm">
+              <link name="pelvis"/><link name="arm"/><link name="wrist"/><link name="tip"/><link name="side"/>
+              <joint name="shoulder" type="revolute"><parent link="pelvis"/><child link="arm"/>
+                <axis xyz="0 0 1"/></joint>
+              <joint name="other" type="revolute"><parent link="pelvis"/><child link="side"/>
+                <axis xyz="1 0 0"/></joint>
+              <joint name="elbow" type="revolute"><parent link="arm"/><child link="wrist"/>
+                <origin xyz="1 0 0"/><axis xyz="0 0 1"/></joint>
+              <joint name="weld" type="fixed"><parent link="wrist"/><child link="tip"/>
+                <origin xyz="1 0 0"/></joint>
+            </robot>""")
+            order = ["elbow", "other", "shoulder"]
+            full = RobotKinematics(path, order, ["tip", "side"], "cpu")
+            arm = RobotKinematics(path, order, ["tip"], "cpu")
+
+        state = torch.zeros(3, 19)
+        state[:, 6] = 1
+        state[1:, 13:] = torch.tensor([[0.2, 0.7, -0.5, 1, 2, 3], [-0.8, 1, 0.2, -0.4, 3, 0.6]])
+        state.requires_grad_()
+        a, b = state[:, 15], state[:, 15] + state[:, 13]
+        da, db = state[:, 18], state[:, 18] + state[:, 16]
+        zero = torch.zeros_like(a)
+        position = torch.stack((a.cos() + b.cos(), a.sin() + b.sin(), zero), 1)
+        velocity = torch.stack((-da * a.sin() - db * b.sin(), da * a.cos() + db * b.cos(), zero), 1)
+        for model in (full, arm):
+            com = torch.zeros(3, len(model.tracked), 3)
+            pos, rot, vel, spin = model.forward(state, torch.zeros(3, 3), com)
+            torch.testing.assert_close(pos[:, 0], position)
+            torch.testing.assert_close(vel[:, 0], velocity)
+            torch.testing.assert_close(spin[:, 0, 2], db)
+            torch.testing.assert_close(rot[:, 0, 0, 0], b.cos())
+            feet = model.forward(state, None, None, velocities=False)[0]
+            torch.testing.assert_close(feet[:, 0], position)
+            grad = torch.autograd.grad((pos[:, 0] + vel[:, 0]).sum(), state)[0]
+            ref = torch.autograd.grad((position + velocity).sum(), state, retain_graph=True)[0]
+            torch.testing.assert_close(grad[:, 13:], ref[:, 13:])
+
     @unittest.skipUnless(torch.cuda.is_available() and torch.version.cuda, "requires an NVIDIA GPU")
     def test_tiled_sole_search_handles_ties_boundaries_and_partial_tiles(self):
         from instinctlab.tasks.shadowing.pgmt.foot_search import sole_search
@@ -349,6 +395,14 @@ class TrainingExecutionTests(unittest.TestCase):
         a, b = (torch.autograd.grad(value, xy, weights)[0] for value in (current, original))
         torch.testing.assert_close(a, b, rtol=3e-5, atol=6e-6)
         self.assertGreater(float(a.abs().amax()), 0)
+
+        # Exercise fake dispatch, AOT forward and registered coordinate-only backward.
+        compiled = torch.compile(field.query, backend="aot_eager", fullgraph=True)
+        values, valid = compiled(xy)
+        self.assertTrue(torch.equal(valid, mask))
+        self.assertTrue(torch.equal(values, current))
+        grad = torch.autograd.grad(values, xy, weights)[0]
+        torch.testing.assert_close(grad, a, rtol=0, atol=0)
 
     def test_compact_binary_contacts_keep_float_targets_and_sampling_masks(self):
         replay = PGMTReplayBuffer(5, 2)

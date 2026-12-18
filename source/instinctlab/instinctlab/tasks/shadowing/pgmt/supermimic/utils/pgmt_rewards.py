@@ -72,6 +72,15 @@ class RobotKinematics:
         self.axis = self.axis[selected]
         self.tracked = [remap[index] for index in self.tracked]
 
+        # Evaluate the independent joint rotations in one batch, in state order.
+        # Support only needs the two leg chains. Fixed links have no joint column.
+        moving = sorted((joint, i) for i, joint in enumerate(self.joint_ids) if joint >= 0)
+        self.rotation_slots = {joint: slot for slot, (joint, _) in enumerate(moving)}
+        self.joint_axes = self.axis[[i for _, i in moving]][:, None, :]
+        self.joint_columns = None
+        if len(moving) != len(joint_names):
+            self.joint_columns = torch.tensor([j for j, _ in moving], device=device, dtype=torch.long)
+
     def forward(self, state, root_com, tracked_com, velocities=True):
         positions, rotations = [state[:, :3]], [matrix_from_quat(state[:, 3:7])]
         # Native state pairs a link-origin position with a COM linear velocity.
@@ -80,6 +89,10 @@ class RobotKinematics:
             linear = [state[:, 7:10] - cross(state[:, 10:13], root_offset, dim=-1)]
             angular = [state[:, 10:13]]
         q, qd = state[:, 13:].chunk(2, dim=-1)
+        if self.joint_columns is not None:
+            q = q.index_select(1, self.joint_columns)
+        local_rotations = matrix_from_quat(rotation_increment(self.joint_axes * q.T[..., None])).unbind(0)
+        speeds = qd.unbind(1)
         for index in range(1, len(self.names)):
             parent, joint = self.parents[index], self.joint_ids[index]
             offset = (rotations[parent] @ self.offset[index, :, None]).squeeze(-1)
@@ -91,8 +104,8 @@ class RobotKinematics:
             if joint >= 0:
                 if velocities:
                     axis = (rotation @ self.axis[index, :, None]).squeeze(-1)
-                    spin = spin + axis * qd[:, joint : joint + 1]
-                rotation = rotation @ matrix_from_quat(rotation_increment(self.axis[index] * q[:, joint : joint + 1]))
+                    spin = spin + axis * speeds[joint][:, None]
+                rotation = rotation @ local_rotations[self.rotation_slots[joint]]
             positions.append(position)
             rotations.append(rotation)
             if velocities:

@@ -93,6 +93,13 @@ Pass a new cache directory for each run. The first launch creates the four compi
 A later launch can copy a completed cache from the same hardware and software stack.
 The training command selects the checkpoint and training settings independently.
 
+For repeated runs on the same trusted machine, a launcher that already sets stable,
+writable `TORCHINDUCTOR_CACHE_DIR` and `TRITON_CACHE_DIR` paths can skip this wrapper.
+Use a cache dedicated to your project and software stack. Size, precision and graph
+changes can require new compilations. Time to the first policy update includes
+simulator initialization, replay collection and warmup. Compare steady iteration
+times after CUDA graph capture.
+
 ```bash
 python scripts/instinct_rl/with_compile_cache.py /runs/first/cache \
   torchrun --standalone --nproc-per-node=4 scripts/instinct_rl/train.py \

@@ -20,21 +20,29 @@ from torch import nn
 from torch.nn import functional as F
 
 
-class _BilinearHeights(torch.autograd.Function):
-    """Keep grid_sample's exact forward and skip gradients for the fixed raster."""
+@torch.library.custom_op("instinctlab::pgmt_fixed_terrain_heights", mutates_args=(), device_types="cuda")
+def _bilinear_heights(raster: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+    """Keep the exact grid_sample forward. A registered op lets AOTAutograd cache its callers."""
+    return F.grid_sample(raster, grid, align_corners=True, padding_mode="zeros")
 
-    @staticmethod
-    def forward(ctx, raster, grid):
-        ctx.save_for_backward(raster, grid)
-        return F.grid_sample(raster, grid, align_corners=True, padding_mode="zeros")
 
-    @staticmethod
-    def backward(ctx, grad):
-        raster, grid = ctx.saved_tensors
-        # cuDNN clears and accumulates an entire height map per lookup even
-        # though the raster is immutable. ATen can compute just dL/d(x, y).
-        _, grad_xy = torch.ops.aten.grid_sampler_2d_backward.default(grad, raster, grid, 0, 0, True, [False, True])
-        return None, grad_xy
+@_bilinear_heights.register_fake
+def _fake_heights(raster, grid):
+    return raster.new_empty((grid.shape[0], raster.shape[1], grid.shape[1], grid.shape[2]))
+
+
+def _save_grid(ctx, inputs, output):
+    ctx.save_for_backward(*inputs)
+
+
+def _grid_backward(ctx, grad):
+    raster, grid = ctx.saved_tensors
+    # Only coordinates vary. Avoid allocating and clearing a full terrain gradient per query.
+    _, grad_xy = torch.ops.aten.grid_sampler_2d_backward.default(grad, raster, grid, 0, 0, True, [False, True])
+    return None, grad_xy
+
+
+_bilinear_heights.register_autograd(_grid_backward, setup_context=_save_grid)
 
 
 class HeightField(nn.Module):
@@ -75,7 +83,7 @@ class HeightField(nn.Module):
         # One shared input raster, not B duplicated copies of the full terrain.
         grid = coordinates.reshape(1, 1, -1, 2)
         if raster.is_cuda and grid.requires_grad and not raster.requires_grad:
-            sampled = _BilinearHeights.apply(raster, grid)
+            sampled = _bilinear_heights(raster, grid)
         else:
             sampled = F.grid_sample(raster, grid, align_corners=True, padding_mode="zeros")
         return sampled.reshape(xy.shape[:-1]), (coordinates.abs() <= 1).all(-1)

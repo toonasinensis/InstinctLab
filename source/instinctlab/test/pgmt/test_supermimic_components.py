@@ -15,7 +15,7 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.config import (
     RepresentationCfg,
     ScheduleCfg,
 )
-from instinctlab.tasks.shadowing.pgmt.supermimic.layouts import RobotLayout
+from instinctlab.tasks.shadowing.pgmt.supermimic.layouts import RobotLayout, TensorLayout
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_learner_utils import (
     CapturedUpdate,
     build_optimizers,
@@ -27,6 +27,31 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_learner_utils imp
 from instinctlab.tasks.shadowing.pgmt.supermimic.pgmt_models import PGMTDynamics, PGMTPolicy
 from instinctlab.tasks.shadowing.pgmt.supermimic.pgmt_replay_buffer import PGMTReplayBuffer as ReplayBuffer
 from instinctlab.tasks.shadowing.pgmt.supermimic.pgmt_representation import REPRESENTATIONS
+
+
+class LayoutTests(unittest.TestCase):
+    def test_first_unpack_does_not_recompile(self):
+        layout = RobotLayout(29).velocity
+        graphs = []
+
+        def backend(graph, _):
+            graphs.append(graph)
+            return graph.forward
+
+        @torch.compile(backend=backend, fullgraph=True, dynamic=False)
+        def unpack(x):
+            return layout.unpack(x)["joint_velocity"] + 1
+
+        for _ in range(3):
+            x = torch.randn(2, layout.width)
+            torch.testing.assert_close(unpack(x), x[:, -29:] + 1)
+        self.assertEqual(len(graphs), 1)
+        self.assertEqual(hash(layout), hash(TensorLayout(layout.fields)))
+
+    def test_invalid_layout_fails_at_construction(self):
+        for fields in [(("a", 0),), (("a", 1), ("a", 3))]:
+            with self.assertRaisesRegex(ValueError, "Invalid tensor field"):
+                TensorLayout(fields)
 
 
 class PrecisionTests(unittest.TestCase):

@@ -1,6 +1,6 @@
 """Named tensor layouts. Sizes are derived once, never repeated at call sites."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Mapping
 
@@ -8,16 +8,17 @@ from typing import Mapping
 @dataclass(frozen=True)
 class TensorLayout:
     fields: tuple[tuple[str, int], ...]
+    slices: Mapping[str, slice] = field(init=False, repr=False, compare=False)
 
-    @cached_property
-    def slices(self) -> Mapping[str, slice]:
+    def __post_init__(self):
+        # A lazy write on first unpack invalidates Dynamo guards on the next WM update.
         offset, result = 0, {}
         for name, width in self.fields:
             if name in result or width <= 0:
                 raise ValueError(f"Invalid tensor field {name}: {width}")
             result[name] = slice(offset, offset + width)
             offset += width
-        return result
+        object.__setattr__(self, "slices", result)
 
     @property
     def width(self) -> int:
