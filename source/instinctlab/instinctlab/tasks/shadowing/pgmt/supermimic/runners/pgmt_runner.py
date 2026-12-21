@@ -4,7 +4,7 @@ import copy
 import os
 import torch
 import torch.distributed as dist
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from instinct_rl.modules.normalizer import EmpiricalNormalization
@@ -43,7 +43,9 @@ from ..utils.pgmt_mdp import PGMTMDP
 from ..utils.pgmt_rewards import AnalyticRewards
 from ..utils.pgmt_terrain import BilinearTerrain
 from . import pgmt_checkpoint
+from .reset_sampling import ReturnSamplerCfg
 from .supermimic_runner import SuperMimicRunner, SuperMimicRunnerCfg, WorldModel
+from .terrain_sampling import TerrainReturnSampler
 
 
 def _tune_mesh_queries(native, *, tune_contacts=False):
@@ -83,10 +85,10 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         self.train_cfg = train_cfg
         self.options = from_dict(train_cfg["supermimic"])
         recipe = train_cfg.get("sampling_recipe", "jin")
-        if recipe not in ("jin", "gpu2"):
+        if recipe not in ("jin", "gpu2", "gpu6"):
             raise ValueError(f"Unknown sampling_recipe {recipe}")
         priority = train_cfg.get("prioritized_starts")
-        self.priority = recipe == "gpu2" if priority is None else priority
+        self.priority = recipe in ("gpu2", "gpu6") if priority is None else priority
         if self.priority:
             bins = train_cfg["priority_num_bins"]
             if bins < 2 or train_cfg["priority_candidate_multiplier"] < 1 or train_cfg["priority_start_update"] < 0:
@@ -154,6 +156,43 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         native = env.unwrapped
         if device.type == "cuda" and cfg.get("tune_newton_mesh", False):
             _tune_mesh_queries(native, tune_contacts=cfg.get("tune_newton_contacts", False))
+        grouping = cfg.get("terrain_return_sampling") or (
+            "direction" if cfg.get("sampling_recipe") == "gpu6" else "jin"
+        )
+        if grouping not in ("jin", "family", "direction"):
+            raise ValueError(f"Unknown terrain_return_sampling {grouping}")
+        if grouping != "jin":
+            command = native.command_manager.get_term("motion")
+            manager = native.reward_manager
+            ceiling = native.step_dt * sum(
+                max(0.0, manager.get_term_cfg(name, group).weight)
+                for group, names in manager.active_terms.items()
+                for name in names
+            )
+            columns = command.terrain.column_families.tolist() if grouping == "family" else command.terrain.column_names
+            bin_frames = round(cfg["return_bin_seconds"] * 50)
+            lead_frames = [round(t * 50) for t in cfg["reset_lead_range_s"]]
+            sampler = TerrainReturnSampler(
+                command.label_lengths,
+                columns,
+                native.scene.terrain.terrain_origins.shape[0],
+                env.num_envs,
+                ceiling,
+                ReturnSamplerCfg(**cfg["return_sampler"]),
+                bin_frames=bin_frames,
+                lead_frames=lead_frames,
+            )
+            command.return_sampler = sampler
+            command.sampling_contract["terrain_return"] = dict(
+                version=1,
+                grouping=grouping,
+                bin_frames=bin_frames,
+                lead_frames=lead_frames,
+                lengths=command.label_lengths.tolist(),
+                max_step_reward=ceiling,
+                **asdict(sampler.cfg),
+            )
+            print(f"[PGMT] Terrain return sampling {grouping}, {sampler.rows} rows x {sampler.width} bins")
         scan = native.cfg.height_scan
         scan_width = 1
         for size in scan["size"]:
@@ -300,6 +339,18 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
     def _capture_transition(self, dt):
         self.terminal, terms = self.mdp.capture_transition(self.foot_rewards, self.analytic_foot, self.ids, dt)
         self.logger.episode_rewards.add(terms, self.env.unwrapped.reset_buf.bool())
+        sampler = self.command.return_sampler
+        if sampler is not None:
+            manager = self.env.unwrapped.termination_manager
+            truncated = manager.time_outs.bool()
+            clip_end = manager.get_term("motion_end").bool()
+            sampler.record(
+                self.sampling_frames,
+                self.terminal["native_reward"].sum(-1),
+                manager.terminated.bool() & ~truncated,
+                clip_end,
+                truncated & ~clip_end,
+            )
 
     def _post_step_fields(self, dones, extras):
         fields = dict(
@@ -340,6 +391,12 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         if diagnostics:
             record["previous_ref_velocity"] = ordinary(self.command.contacts.previous_ref_velocity)
             record["action_noise"] = ordinary(noise)
+        if self.command.return_sampler is not None:
+            # Credit the tile assigned at spawn, even on an out-of-bounds transition.
+            terrain = native.scene.terrain
+            self.sampling_frames = self.command.return_sampler.encode(
+                terrain.terrain_types, terrain.terrain_levels, record["motion"], record["frame"]
+            )
         action = self.policy.collect(self.observation) + noise
         if self.input_batch is not None and not self.inputs_frozen:
             self.input_batch.observe(self.observation, action)
@@ -390,6 +447,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             return
         if len(self.replay_buffer):
             self.replay_buffer.data["done"][(self.replay_buffer.pointer - 1) % self.replay_buffer.capacity].fill_(True)
+        if self.command.return_sampler is not None:
+            self.command.return_sampler.reset_window()
         self.command.finish_flat_warmup()
         self.observation, _ = self.env.reset()
         self.logger.episode_rewards.running.zero_()
@@ -470,6 +529,9 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         if self.options.collection.freeze_after:
             metrics["InputEMA/terrain_samples"] = self.terrain_input_samples
             metrics["InputEMA/frozen"] = float(self.inputs_frozen)
+        if hasattr(self.command, "spawn_counts"):
+            total, exterior = self.command.spawn_counts.unbind()
+            metrics["Terrain/spawn_off_platform_fraction"] = exterior / total.clamp_min(1)
         return metrics
 
     def _prepare_training(self):

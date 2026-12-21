@@ -285,7 +285,10 @@ def resolve_train_cfg(task: str, overrides: list[str]):
     from isaaclab_tasks.utils import resolve_task_config
 
     _reject_in_memory_meshes_with_hydra(task, overrides)
-    return resolve_task_config(task, AGENT_ENTRY_POINT, overrides=with_hydra_output_suppressed(overrides))
+    env_cfg, agent_cfg = resolve_task_config(task, AGENT_ENTRY_POINT, overrides=with_hydra_output_suppressed(overrides))
+    if hasattr(agent_cfg, "configure_sampling"):
+        agent_cfg.configure_sampling(env_cfg, overrides)
+    return env_cfg, agent_cfg
 
 
 def resolve_play_cfg(task: str, overrides: list[str], *, env_yaml: dict | None = None, agent_yaml: dict | None = None):

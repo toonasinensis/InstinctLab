@@ -13,6 +13,7 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.config import (
     RepresentationCfg,
     SuperMimicCfg,
 )
+from instinctlab.tasks.shadowing.pgmt.supermimic.runners.reset_sampling import ReturnSamplerCfg
 
 from .agents.instinct_rl_ppo_cfg import AlgorithmCfg, NormalizersCfg
 from .pgmt_scan187_cfg import G1PGMTScan187EnvCfg
@@ -124,6 +125,28 @@ class G1PGMTSuperMimicCfg:
     resume: bool = False
     load_run: str | None = ".*"
     load_checkpoint: str = "model_.*.pt"
+
+
+@configclass
+class Height187SamplingCfg(G1PGMTSuperMimicCfg):
+    """Sampling presets only for the standard Height187 SuperMimic training task."""
+
+    sampling_recipe: str = "gpu6"
+    terrain_return_sampling: str | None = None
+    return_sampler: dict = asdict(ReturnSamplerCfg())
+    return_bin_seconds: float = 1.0
+    reset_lead_range_s: tuple = (1.0, 3.0)
+
+    def configure_sampling(self, env_cfg, overrides):
+        if self.sampling_recipe not in ("jin", "gpu2", "gpu6"):
+            raise ValueError(f"Unknown sampling_recipe {self.sampling_recipe}")
+        if self.prioritized_starts is None:
+            self.prioritized_starts = self.sampling_recipe != "jin"
+        if self.terrain_return_sampling is None:
+            self.terrain_return_sampling = "direction" if self.sampling_recipe == "gpu6" else "jin"
+        key = "env.commands.motion.off_platform_spawn_probability"
+        if not any(token.lstrip("+").partition("=")[0] == key for token in overrides):
+            env_cfg.commands.motion.off_platform_spawn_probability = 0.3 if self.sampling_recipe == "gpu6" else 0.0
 
 
 @configclass

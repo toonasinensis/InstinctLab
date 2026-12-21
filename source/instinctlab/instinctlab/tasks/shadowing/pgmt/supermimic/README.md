@@ -59,6 +59,38 @@ See the repository-root `REVIEW.md`, `SM_ARCHITECTURE.md` and `SM_VALIDATION.md`
 contracts and measured validation. Only the Newton PGMT path is validated by this migration;
 original mjlab scripts and convergence equivalence require their own checks.
 
+## Height187 sampling presets
+
+For the standard SuperMimic Height187 training task, choose one preset through
+`agent.sampling_recipe`. This changes sampling only. Dataset, seed and training length
+remain independent. Use the same preset and overrides on resume. For checkpoints
+from before these presets, select `agent.sampling_recipe=jin`.
+
+| Preset | Platform exterior probability | Real reset selection | Prioritized imagined starts |
+| --- | ---: | --- | --- |
+| `gpu6` (default) | 0.30 | Direction and level, return bins with lead | yes |
+| `gpu2` | 0 | Jin | yes |
+| `jin` | 0 | Family and level, motion failure history | no |
+
+Explicit CLI overrides take precedence. For example, to share uphill and downhill
+statistics while keeping all spawns on the platform, pass
+`agent.terrain_return_sampling=family env.commands.motion.off_platform_spawn_probability=0.0`.
+Direction groups by assigned terrain name, regardless of current robot heading.
+The curriculum still assigns levels. Return sampling uses one-second bins per
+motion and reserves the last 11 frames. Half of resets explore uniformly, 40%
+focus on low returns and 10% retain historically difficult bins. Only the latter
+two use the 1–3 second lead, shortened near clip starts. Tune
+`agent.return_sampler.{gamma,horizon,memory,steepness,explore,keep}`,
+`agent.return_bin_seconds` and `agent.reset_lead_range_s` (use `[0.0,0.0]` to disable).
+
+After 100 actor updates, prioritized starts select one batch without replacement
+from four batches of candidates, using critic ranks and per-group gradient history.
+Override `agent.prioritized_starts`, `agent.priority_start_update`,
+`agent.priority_candidate_multiplier` or `agent.priority_num_bins` independently.
+Check `Sampling/priority_active` and `Terrain/spawn_off_platform_fraction` in TensorBoard.
+Ranks pool gradient and return statistics. Resume restores those tables and starts a fresh
+return window because the simulator resets.
+
 ## Height187 world-model sampling and validation
 
 Height187 uses every environment for WM normalization, training and imagined policy starts.
