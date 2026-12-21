@@ -91,6 +91,11 @@ def baseline_recipe():
 
 @configclass
 class G1PGMTSuperMimicCfg:
+    sampling_recipe: str = "jin"
+    prioritized_starts: bool | None = None
+    priority_start_update: int = 100
+    priority_candidate_multiplier: int = 4
+    priority_num_bins: int = 32
     runner_class_name: str = "instinctlab.tasks.shadowing.pgmt.supermimic.runners.pgmt_runner:PGMTSuperMimicRunner"
     seed: int = 42
     device: str = "cuda:0"

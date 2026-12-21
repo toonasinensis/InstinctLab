@@ -37,6 +37,7 @@ from ..pgmt_models import (
 from ..pgmt_replay_buffer import PGMTReplayBuffer
 from ..pgmt_representation import REPRESENTATIONS
 from ..pgmt_sim_context import PGMTSimContext, ordinary
+from ..priority_starts import choose_starts, update_bins
 from ..utils.pgmt_logger import PGMTLogger
 from ..utils.pgmt_mdp import PGMTMDP
 from ..utils.pgmt_rewards import AnalyticRewards
@@ -81,6 +82,18 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
     def __init__(self, env, train_cfg, log_dir=None, device="cpu"):
         self.train_cfg = train_cfg
         self.options = from_dict(train_cfg["supermimic"])
+        recipe = train_cfg.get("sampling_recipe", "jin")
+        if recipe not in ("jin", "gpu2"):
+            raise ValueError(f"Unknown sampling_recipe {recipe}")
+        priority = train_cfg.get("prioritized_starts")
+        self.priority = recipe == "gpu2" if priority is None else priority
+        if self.priority:
+            bins = train_cfg["priority_num_bins"]
+            if bins < 2 or train_cfg["priority_candidate_multiplier"] < 1 or train_cfg["priority_start_update"] < 0:
+                raise ValueError("Invalid prioritized start settings")
+            if self.options.policy.window_clip == "none":
+                raise ValueError("Prioritized starts require window gradient measurements")
+            self.start_ema = torch.zeros(bins, device=device)
         self.world_size = world_size()
         self.rank = dist.get_rank() if self.world_size > 1 else 0
         if any(getattr(self.options.execution, name) for name in DISTRIBUTED_CUDA_GRAPH_FLAGS):
@@ -270,7 +283,13 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         dynamics.predict_delta = compile_function(dynamics.predict_delta, True)
 
     def checkpoint_extra_contract(self):
-        return {}
+        if not self.priority:
+            return {}
+        return dict(
+            priority_start_update=self.train_cfg["priority_start_update"],
+            priority_candidate_multiplier=self.train_cfg["priority_candidate_multiplier"],
+            priority_num_bins=len(self.start_ema),
+        )
 
     def _build_logger(self, **kwargs):
         return PGMTLogger(self.env, self.mdp, self.foot_rewards, self.analytic_foot, self.log_root, **kwargs)
@@ -403,11 +422,33 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         return self.world_model_learner.training_batches(self.replay_buffer, self.ids, self.generators["replay"])
 
     def _update_policy(self, train_actor):
-        data = self.wm_env.sample_initial_states(initial_frame_only=not self.options.policy.window_clip_keep_failures)
+        active = (
+            self.priority
+            and train_actor
+            and self.policy_learner.actor_updates >= self.train_cfg["priority_start_update"]
+        )
+        data = self.wm_env.sample_initial_states(
+            initial_frame_only=not self.options.policy.window_clip_keep_failures,
+            multiplier=self.train_cfg["priority_candidate_multiplier"] if active else 1,
+        )
+        if active:
+            data, group, weight, diagnostics = choose_starts(self, data)
         inputs = self.wm_env.prepare(
             data, self.generators["observation"], defer_contexts=train_actor and self._capture_actor
         )
-        return self.policy_learner.update(inputs, train_actor=train_actor)
+        if self.priority:
+            # Keep the captured input schema stable across activation.
+            inputs["importance"] = weight if active else torch.ones(len(data["env_id"]), device=self.device)
+        metrics = self.policy_learner.update(inputs, train_actor=train_actor)
+        if self.priority:
+            metrics["Sampling/priority_active"] = float(active)
+            norm = metrics.pop("start_gradient", None)
+            if active:
+                raw = norm / weight
+                update_bins(self.start_ema, group, raw, torch.isfinite(raw))
+                metrics.update(diagnostics)
+                metrics["Sampling/gradient_groups"] = (self.start_ema > 0).float().sum()
+        return metrics
 
     def _combine_metrics(self, metrics, wm, policy):
         metrics.update(self.logger.metrics(self.replay_buffer, self.last_steps, policy.pop("reward_means")))

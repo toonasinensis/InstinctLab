@@ -13,6 +13,7 @@ SCHEMA = "pgmt-supermimic-upstream-v2"
 def environment_state(runner):
     c, terrain = runner.command, runner.env.unwrapped.scene.terrain
     return dict(
+        **(dict(start_ema=runner.start_ema) if hasattr(runner, "start_ema") else {}),
         failures=c.stratum_failure,
         visits=c.stratum_visits,
         levels=terrain.terrain_levels,
@@ -43,6 +44,8 @@ def restore_terrain_assignment(c, terrain, state):
 
 def restore_environment(runner, state):
     restore_terrain_assignment(runner.command, runner.env.unwrapped.scene.terrain, state)
+    if hasattr(runner, "start_ema"):
+        runner.start_ema.copy_(state["start_ema"])
     runner.env.unwrapped.termination_manager.terminated.zero_()
     runner.observation, _ = runner.env.reset()
     runner.logger.episode_rewards.running.zero_()

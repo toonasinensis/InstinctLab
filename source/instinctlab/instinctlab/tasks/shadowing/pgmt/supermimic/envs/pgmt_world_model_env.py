@@ -335,8 +335,9 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         combined = torch.cat(terms, -1)
         return combined, combined.detach().mean(0)
 
-    def sample_initial_states(self, *, initial_frame_only=False):
+    def sample_initial_states(self, *, initial_frame_only=False, multiplier=1):
         cfg, wm_cfg = self.options.policy, self.options.world_model
+        count = cfg.batch_size * multiplier
         generator = self.sample_generator
         command = self.mdp.command
         ids_all = torch.arange(len(self.xi), device=self.device)
@@ -347,7 +348,7 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             ids = eligible[
                 torch.randint(
                     len(eligible),
-                    (self.options.collection.sampling_oversample * cfg.batch_size,),
+                    (self.options.collection.sampling_oversample * count,),
                     device=self.device,
                     generator=generator,
                 )
@@ -358,10 +359,10 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             rows = self.replay_buffer.rows(ages)
             frame, motion = (self.replay_buffer.data[key][rows, ids] for key in ("frame", "motion"))
             valid = frame + horizon + self.mdp.reference_frames < command.label_lengths[motion]
-            selected = valid.nonzero().flatten()[: cfg.batch_size - total]
+            selected = valid.nonzero().flatten()[: count - total]
             pieces.append((ids[selected], ages[selected]))
             total += len(selected)
-            if total == cfg.batch_size:
+            if total == count:
                 # The actor imagines its own successors. Eligibility still uses the full window.
                 return self.replay_buffer.sequences(
                     torch.cat([part[0] for part in pieces]),

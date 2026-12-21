@@ -221,7 +221,11 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             imagination_survival=result["survival"],
             reward_means=result["reward_means"],
             **{key: value for key, value in critic.items() if key.startswith("ValueGradient/")},
-            **{key: value for key, value in result.items() if key == "velocity_loss" or key.startswith(("Encoder/", "WindowClip/"))}
+            **{
+                key: value
+                for key, value in result.items()
+                if key in ("velocity_loss", "start_gradient") or key.startswith(("Encoder/", "WindowClip/"))
+            },
         )
 
     def imagine(self, inputs):
@@ -276,6 +280,7 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             terminal_value = scale * terminal_value + (1.0 - scale) * terminal_value.detach()
         with torch.no_grad():
             values = self.value_forward(features.detach())
+        importance = inputs.get("importance", None)
         if clip and (self.cfg.window_clip_dynamic or self.cfg.window_clip_split_survival):
             risk = 1 - trajectory["survival"].detach().prod(1)
             self._window_clip["midrisk"] = (risk >= 0.1) & (risk <= 0.9)
@@ -284,12 +289,19 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
                 survival = trajectory["survival"]
                 selected = survival.detach()[rows]
                 self._window_clip.update(
-                    rows=rows, survival=selected, rewards=trajectory["rewards"].detach()[rows],
+                    rows=rows,
+                    survival=selected,
+                    rewards=trajectory["rewards"].detach()[rows],
                     terminal=terminal_value.detach()[rows],
                 )
+                if importance is not None:
+                    self._window_clip["rewards"] *= importance[rows, None]
+                    self._window_clip["terminal"] *= importance[rows]
                 # Keep the forward return intact. Only these survival derivatives move to replay.
                 trajectory["survival"] = survival.index_copy(0, rows, selected)
-        loss, targets = self.objective_forward(trajectory["rewards"], trajectory["survival"], terminal_value, values)
+        loss, targets = self.objective_forward(
+            trajectory["rewards"], trajectory["survival"], terminal_value, values, importance
+        )
         # This auxiliary loss belongs to the primary path only, never to survival replay.
         diagnostics = {}
         if hasattr(self.policy.network, "estimate_velocity"):
@@ -297,6 +309,8 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             target = quat_apply_inverse(state[:, 3:7], state[:, 7:10]).detach()
             prediction = self.policy.network.estimate_velocity(self.policy.normalizer(initial_obs))
             velocity_loss = (prediction - target).square().mean()
+            if importance is not None:
+                velocity_loss = ((prediction - target).square().mean(-1) * importance).mean()
             diagnostics["velocity_loss"] = velocity_loss.detach()
             loss = loss + velocity_loss
             if clip and self.cfg.window_clip == "exact":
@@ -349,7 +363,7 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         before = torch.cat((discount.new_ones(len(discount), 1), discount[:, :-1]), 1)
         return before, discount[:, -1]
 
-    def objective(self, rewards, survival, terminal_value, values):
+    def objective(self, rewards, survival, terminal_value, values, importance=None):
         before, end = self._discount_products(survival)
         objective = (before * rewards).sum(1) + end * terminal_value
         with torch.no_grad():
@@ -363,6 +377,8 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             ).T
         if self.cfg.value_upper_bound is not None:
             targets = targets.clamp(max=self.cfg.value_upper_bound)
+        if importance is not None:
+            objective = objective * importance
         return -objective.mean(), targets
 
     def _train_batch(self, inputs):
@@ -407,6 +423,8 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             if not exact:
                 norm = clip["energy"].sqrt()
                 weight = self._window_weight(norm, clip["threshold"], self.cfg.window_clip_soft)
+            if "importance" in inputs.keys():
+                result["start_gradient"] = norm.detach()
             result.update(
                 self._update_window_clip(
                     norm,
