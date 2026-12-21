@@ -9,7 +9,26 @@ import numpy as np
 
 import isaaclab.terrains as terrain_gen
 from isaaclab.terrains.height_field import hf_terrains
+from isaaclab.terrains.terrain_generator import TerrainGenerator
 from isaaclab.terrains.trimesh import mesh_terrains
+
+
+class PGMTTerrainGenerator(TerrainGenerator):
+    """Close float32 tile seams before the shared mesh is imported into the scene."""
+
+    def __init__(self, cfg, device="cpu"):
+        super().__init__(cfg, device=device)
+        # Height-field vertices round the local tile width to float32 before
+        # placement. Snap both sides to the same centered world coordinate.
+        vertices = self.terrain_mesh.vertices.copy()
+        for axis, count in enumerate((cfg.num_rows, cfg.num_cols)):
+            width = cfg.size[axis]
+            coord = vertices[:, axis]
+            index = np.rint(coord / width + count / 2).clip(0, count)
+            edge = (index - count / 2) * width
+            near = np.abs(coord - edge) <= np.spacing(np.float32(width))
+            coord[near] = edge[near]
+        self.terrain_mesh.vertices = vertices
 
 
 def level_fraction(difficulty: float) -> float:
@@ -84,6 +103,7 @@ def with_stepping_stones(generator, proportion: float = 0.1):
 def make_pgmt_terrain_cfg(seed: int = 42):
     """100 tiles: 10 levels x 10 columns, each of five families has 20%."""
     return terrain_gen.TerrainGeneratorCfg(
+        class_type=PGMTTerrainGenerator,
         seed=seed,
         curriculum=True,
         size=(8.0, 8.0),

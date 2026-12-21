@@ -1,5 +1,6 @@
 """One terrain query convention for PGMT resets, targets, contacts and metrics."""
 
+import math
 import torch
 
 import warp as wp
@@ -103,6 +104,35 @@ class TerrainContext:
         )
         return heights.reshape(shape), normals.reshape(*shape, 3), valid.reshape(shape)
 
+    def _ray_error(self, points, valid, reset_ids):
+        # Only synchronize diagnostic data after a failed batch.
+        terrain = self.env.scene.terrain
+        generator = terrain.cfg.terrain_generator
+        failed = (~valid).nonzero()
+        details = []
+        for env_id, probe in failed[:4].tolist():
+            column = int(terrain.terrain_types[env_id])
+            level = int(terrain.terrain_levels[env_id])
+            point = points[env_id, probe]
+            coords = point.tolist()
+            distances = []
+            for coord, width, count in zip(coords, generator.size, (generator.num_rows, generator.num_cols)):
+                if math.isfinite(coord):
+                    edge = min(count, max(0, round(coord / width + count / 2)))
+                    distances.append(abs(coord - (edge - count / 2) * width))
+            part = ("left_foot", "right_foot", "root")[probe]
+            resetting = reset_ids is not None and bool((reset_ids == env_id).any())
+            details.append(
+                f"env={env_id} probe={part} xy={coords} root_xy={points[env_id, 2].tolist()} "
+                f"terrain={self.column_names[column]} level={level} root_outside={bool(self.outside[env_id])} "
+                f"resetting={resetting} "
+                f"finite_xy={bool(torch.isfinite(points[env_id]).all())} "
+                f"edge_distance_m={min(distances, default=math.nan):.9g}"
+            )
+        return FloatingPointError(
+            f"PGMT terrain ray missed: refuse invalid height targets (invalid={len(failed)}): " + "; ".join(details)
+        )
+
     def update(self, reset_ids=None):
         c, env = self.command, self.env
         xy = c.robot_anchor_pos_w[:, :2]
@@ -130,9 +160,10 @@ class TerrainContext:
             # until the next forward pass. The placed reset pose is already known.
             feet = feet.clone()
             feet[reset_ids] = c.body_pos_w[reset_ids][:, c.foot_indices]
-        heights, normals, valid = self.query(torch.cat((feet[..., :2], xy[:, None]), 1))
+        points = torch.cat((feet[..., :2], xy[:, None]), 1)
+        heights, normals, valid = self.query(points)
         if not valid.all():
-            raise FloatingPointError("PGMT terrain ray missed: refuse invalid height targets")
+            raise self._ray_error(points, valid, reset_ids)
         height, root_h = heights[:, :-1], heights[:, -1]
         self.foot_height, self.foot_normal, self.foot_valid = height, normals[:, :-1], valid[:, :-1]
         # Reference contact selects support; flight uses terrain under root (keeps reference flight clearance).

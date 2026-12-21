@@ -486,7 +486,18 @@ class TerrainMotion(CommandTerm):
                 body_bottom = self.label_bottom[self.frame_ids[ids]].nan_to_num(nan=0)
                 spawn_lift = (0.075 + heights.amax(-1) - support[:, None] - body_bottom).amax(-1).clamp_min(0)
             if not (root_valid.all() & foot_valid.all() & valid.all()):
-                raise FloatingPointError("Random platform spawn produced an invalid terrain height query")
+                geometry_valid = valid.reshape(len(ids), -1).all(dim=1)
+                bad = ~(root_valid & foot_valid.all(dim=1) & geometry_valid)
+                row = int(bad.nonzero()[0, 0])
+                env_id = int(ids[row])
+                column = int(t.terrain_types[env_id])
+                raise FloatingPointError(
+                    "Random platform spawn produced an invalid terrain height query: "
+                    f"invalid_envs={int(bad.sum())} env={env_id} terrain={self.terrain.column_names[column]} "
+                    f"level={int(t.terrain_levels[env_id])} root_xy={root_xy[row].tolist()} "
+                    f"feet_xy={body_xy[row, self.foot_indices].tolist()} root_valid={bool(root_valid[row])} "
+                    f"left_right_valid={foot_valid[row].tolist()} geometry_valid={bool(geometry_valid[row])}"
+                )
             self.spawn_lift[ids] = spawn_lift
         else:
             state_pos = self.anchor_pos_w[ids]
