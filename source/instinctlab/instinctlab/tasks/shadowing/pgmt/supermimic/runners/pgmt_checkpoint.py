@@ -12,7 +12,11 @@ SCHEMA = "pgmt-supermimic-upstream-v2"
 
 def environment_state(runner):
     c, terrain = runner.command, runner.env.unwrapped.scene.terrain
+    sampler = getattr(c, "return_sampler", None)
     return dict(
+        **(sampler.state_dict() if sampler is not None else {}),
+        **(dict(error_ema=c.error_reset.ema, error_counts=c.error_reset.counts) if hasattr(c, "error_reset") else {}),
+        **(dict(start_ema=runner.start_ema) if hasattr(runner, "start_ema") else {}),
         failures=c.stratum_failure,
         visits=c.stratum_visits,
         levels=terrain.terrain_levels,
@@ -43,6 +47,16 @@ def restore_terrain_assignment(c, terrain, state):
 
 def restore_environment(runner, state):
     restore_terrain_assignment(runner.command, runner.env.unwrapped.scene.terrain, state)
+    sampler = getattr(runner.command, "return_sampler", None)
+    if sampler is not None:
+        sampler.load_state_dict(state)
+    if hasattr(runner.command, "error_reset"):
+        sampler = runner.command.error_reset
+        sampler.ema.copy_(state["error_ema"])
+        sampler.counts.copy_(state["error_counts"])
+        sampler.refresh()
+    if hasattr(runner, "start_ema"):
+        runner.start_ema.copy_(state["start_ema"])
     runner.env.unwrapped.termination_manager.terminated.zero_()
     runner.observation, _ = runner.env.reset()
     runner.logger.episode_rewards.running.zero_()

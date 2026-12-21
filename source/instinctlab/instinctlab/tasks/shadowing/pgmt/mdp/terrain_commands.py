@@ -125,6 +125,7 @@ class TerrainMotion(CommandTerm):
         )
         self.stratum_failure = torch.zeros(family_count, 10, self.num_motions, device=self.device)
         self.stratum_visits = torch.zeros_like(self.stratum_failure)
+        self.return_sampler = None
         self.contacts = TerrainContacts(self)
         if cfg.randomize_platform_spawn:
             if env.scene.terrain.cfg.terrain_type != "generator" or cfg.spawn_platform_margin <= 0:
@@ -184,6 +185,7 @@ class TerrainMotion(CommandTerm):
             )
             self.metrics["spawn_off_platform"] = torch.zeros(self.num_envs, device=self.device)
             self.spawn_off_platform = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+            self.spawn_counts = torch.zeros(2, device=self.device, dtype=torch.long)
         print(f"[PGMT] Sampling contract: {self.sampling_contract}")
         for name in ("error_body_pos", "error_joint_pos", "terrain_level", "terrain_gate"):
             self.metrics[name] = torch.zeros(self.num_envs, device=self.device)
@@ -407,7 +409,9 @@ class TerrainMotion(CommandTerm):
             family = level = torch.zeros_like(ids)
         # 当前地形下失败较多的动作获得更高采样权重，同时保留 20% 均匀采样。
         forced = self.forced_starts
-        if forced is None:
+        if forced is None and self.return_sampler is not None:
+            selected, start = self.return_sampler.sample(t.terrain_types[ids], level)
+        elif forced is None:
             weights = 1 + self.stratum_failure[family, level]
             uniform = self.cfg.motion_uniform_fraction
             weights = (1 - uniform) * weights / weights.sum(-1, keepdim=True) + uniform / self.num_motions
@@ -416,7 +420,9 @@ class TerrainMotion(CommandTerm):
             selected = forced["motion"][ids]
         self.motion._assigned_env_motion_selection[ids] = selected
         # 均匀采样源动作起始帧，预留完整的 11 帧未来窗口；50 Hz 帧索引换算为秒。
-        if forced is None:
+        if forced is None and self.return_sampler is not None:
+            self.motion._motion_buffer_start_time_s[ids] = start / 50
+        elif forced is None:
             available = self.label_lengths[selected] - 11
             self.motion._motion_buffer_start_time_s[ids] = (
                 torch.rand(len(ids), device=self.device) * available
@@ -458,6 +464,11 @@ class TerrainMotion(CommandTerm):
                     extents, self.cfg.off_platform_spawn_half_width, self.cfg.spawn_platform_margin
                 )
                 self.spawn_off_platform[ids] = outside
+                exterior = (delta.abs() > self.spawn_half_extents[t.terrain_types[ids]]).any(-1)
+                self.spawn_counts[0] += len(ids)
+                self.spawn_counts[1] += exterior.sum()
+                if len(ids) == self.num_envs:
+                    print(f"[PGMT] Full reset outside: {int(exterior.sum())}/{len(ids)}, mismatches={int((exterior != outside).sum())}")
             self.spawn_offsets[ids] = delta
             self.offset[ids, :2] += delta
             body_xy = self.body_pos_w[ids, :, :2]

@@ -4,7 +4,8 @@ import copy
 import os
 import torch
 import torch.distributed as dist
-from dataclasses import replace
+from dataclasses import asdict, replace
+from .terrain_sampling import TerrainReturnSampler
 from pathlib import Path
 
 from instinct_rl.modules.normalizer import EmpiricalNormalization
@@ -34,6 +35,7 @@ from ..pgmt_models import (
     Value,
     initialize_shared_dynamics,
 )
+from ..yu_sampling import ErrorReset, choose_starts, update_bins
 from ..pgmt_replay_buffer import PGMTReplayBuffer
 from ..pgmt_representation import REPRESENTATIONS
 from ..pgmt_sim_context import PGMTSimContext, ordinary
@@ -115,6 +117,16 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             history_length=self.options.collection.history_length,
         )
         super().__init__(env, cfg, task_id="PGMT", device=self.device)
+        self.sampling_mode = train_cfg.get("yu_sampling", "none")
+        self.sampling_metrics = {}
+        if self.sampling_mode == "error":
+            self.command.error_reset = ErrorReset(self.command.label_lengths)
+            self.world_model_learner.error_reset = self.command.error_reset
+            self.world_model_learner.training_fields += ("motion", "frame")
+        elif self.sampling_mode == "priority":
+            self.start_ema = torch.zeros(32, device=self.device)
+        elif self.sampling_mode != "none":
+            raise ValueError(self.sampling_mode)
         self.replay_buffer.store_diagnostics = train_cfg.get("store_replay_diagnostics", True)
         self.ids = torch.arange(env.num_envs, device=self.device)
         self.delayed = (
@@ -141,6 +153,37 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         native = env.unwrapped
         if device.type == "cuda" and cfg.get("tune_newton_mesh", False):
             _tune_mesh_queries(native, tune_contacts=cfg.get("tune_newton_contacts", False))
+        command = native.command_manager.get_term("motion")
+        grouping = cfg.get("terrain_return_sampling", "jin")
+        if grouping not in ("jin", "family", "direction", "robust"):
+            raise ValueError("terrain_return_sampling must be jin, family, direction or robust")
+        if grouping != "jin":
+            manager = native.reward_manager
+            ceiling = native.step_dt * sum(
+                max(0.0, manager.get_term_cfg(name, group).weight)
+                for group, names in manager.active_terms.items()
+                for name in names
+            )
+            families = command.terrain.column_families.tolist()
+            sampler = TerrainReturnSampler(
+                command.label_lengths,
+                families if grouping == "family" else command.terrain.column_names,
+                native.scene.terrain.terrain_origins.shape[0],
+                env.num_envs,
+                ceiling,
+                families=families if grouping == "robust" else None,
+            )
+            command.return_sampler = sampler
+            command.sampling_contract["terrain_return"] = dict(
+                version=1,
+                grouping=grouping,
+                bin_frames=50,
+                lead_frames=[50, 150],
+                lengths=command.label_lengths.tolist(),
+                max_step_reward=ceiling,
+                **asdict(sampler.cfg),
+            )
+            print(f"[PGMT] Terrain return sampling: {sampler.rows} rows x {sampler.width} bins, ceiling={ceiling}")
         scan = native.cfg.height_scan
         scan_width = 1
         for size in scan["size"]:
@@ -270,7 +313,9 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         dynamics.predict_delta = compile_function(dynamics.predict_delta, True)
 
     def checkpoint_extra_contract(self):
-        return {}
+        if self.sampling_mode == "none":
+            return {}
+        return dict(yu_sampling=self.sampling_mode, priority_start_update=self.train_cfg["priority_start_update"])
 
     def _build_logger(self, **kwargs):
         return PGMTLogger(self.env, self.mdp, self.foot_rewards, self.analytic_foot, self.log_root, **kwargs)
@@ -281,6 +326,18 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
     def _capture_transition(self, dt):
         self.terminal, terms = self.mdp.capture_transition(self.foot_rewards, self.analytic_foot, self.ids, dt)
         self.logger.episode_rewards.add(terms, self.env.unwrapped.reset_buf.bool())
+        sampler = self.command.return_sampler
+        if sampler is not None:
+            manager = self.env.unwrapped.termination_manager
+            truncated = manager.time_outs.bool()
+            clip_end = manager.get_term("motion_end").bool()
+            sampler.record(
+                self.sampling_frames,
+                self.terminal["native_reward"].sum(-1),
+                manager.terminated.bool() & ~truncated,
+                clip_end,
+                truncated & ~clip_end,
+            )
 
     def _post_step_fields(self, dones, extras):
         fields = dict(
@@ -321,6 +378,12 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         if diagnostics:
             record["previous_ref_velocity"] = ordinary(self.command.contacts.previous_ref_velocity)
             record["action_noise"] = ordinary(noise)
+        if self.command.return_sampler is not None:
+            # Credit the tile assigned at spawn, even on an out-of-bounds transition.
+            terrain = native.scene.terrain
+            self.sampling_frames = self.command.return_sampler.encode(
+                terrain.terrain_types, terrain.terrain_levels, record["motion"], record["frame"]
+            )
         action = self.policy.collect(self.observation) + noise
         if self.input_batch is not None and not self.inputs_frozen:
             self.input_batch.observe(self.observation, action)
@@ -371,6 +434,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             return
         if len(self.replay_buffer):
             self.replay_buffer.data["done"][(self.replay_buffer.pointer - 1) % self.replay_buffer.capacity].fill_(True)
+        if self.command.return_sampler is not None:
+            self.command.return_sampler.reset_window()
         self.command.finish_flat_warmup()
         self.observation, _ = self.env.reset()
         self.logger.episode_rewards.running.zero_()
@@ -403,11 +468,33 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         return self.world_model_learner.training_batches(self.replay_buffer, self.ids, self.generators["replay"])
 
     def _update_policy(self, train_actor):
-        data = self.wm_env.sample_initial_states(initial_frame_only=not self.options.policy.window_clip_keep_failures)
+        priority = self.sampling_mode == "priority"
+        active = priority and train_actor and self.policy_learner.actor_updates >= self.train_cfg["priority_start_update"]
+        data = self.wm_env.sample_initial_states(
+            initial_frame_only=not self.options.policy.window_clip_keep_failures, multiplier=4 if active else 1
+        )
+        if active:
+            data, group, weight = choose_starts(self, data)
         inputs = self.wm_env.prepare(
             data, self.generators["observation"], defer_contexts=train_actor and self._capture_actor
         )
-        return self.policy_learner.update(inputs, train_actor=train_actor)
+        if priority:
+            inputs["importance"] = weight if active else torch.ones(len(data["env_id"]), device=self.device)
+        metrics = self.policy_learner.update(inputs, train_actor=train_actor)
+        if priority:
+            metrics["Sampling/priority_active"] = float(active)
+            norm = metrics.pop("start_gradient", None)
+            if active:
+                raw = norm / weight
+                update_bins(self.start_ema, group, raw, torch.isfinite(raw))
+                metrics.update(self.sampling_metrics)
+                metrics["Sampling/gradient_groups"] = (self.start_ema > 0).float().sum()
+        if self.sampling_mode == "error":
+            sampler = self.command.error_reset
+            metrics["Sampling/error_reset_fraction"] = sampler.counts[1] / sampler.counts[0].clamp_min(1)
+            metrics["Sampling/error_bin_coverage"] = (sampler.ema > 0).float().mean()
+            metrics["Sampling/error_bin_mean"] = sampler.ema.sum() / (sampler.ema > 0).sum().clamp_min(1)
+        return metrics
 
     def _combine_metrics(self, metrics, wm, policy):
         metrics.update(self.logger.metrics(self.replay_buffer, self.last_steps, policy.pop("reward_means")))
@@ -429,6 +516,9 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         if self.options.collection.freeze_after:
             metrics["InputEMA/terrain_samples"] = self.terrain_input_samples
             metrics["InputEMA/frozen"] = float(self.inputs_frozen)
+        if hasattr(self.command, "spawn_counts"):
+            total, exterior = self.command.spawn_counts.unbind()
+            metrics["Terrain/spawn_off_platform_fraction"] = exterior / total.clamp_min(1)
         return metrics
 
     def _prepare_training(self):

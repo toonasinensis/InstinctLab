@@ -91,6 +91,9 @@ def baseline_recipe():
 
 @configclass
 class G1PGMTSuperMimicCfg:
+    terrain_return_sampling: str = "jin"
+    yu_sampling: str = "none"
+    priority_start_update: int = 100
     runner_class_name: str = "instinctlab.tasks.shadowing.pgmt.supermimic.runners.pgmt_runner:PGMTSuperMimicRunner"
     seed: int = 42
     device: str = "cuda:0"

@@ -91,6 +91,7 @@ class PGMTRollout:
 
 
 class PGMTWorldModelLearner(SuperMimicWorldModelLearner, PGMTRollout):
+    error_reset = None
     training_fields = ("state", "action", "previous_action", "next_state", "next_contact")
 
     def __init__(self, dynamics, context, cfg, optimizer_cfg, execution):
@@ -135,14 +136,17 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner, PGMTRollout):
 
     def _batch_loss(self, td):
         loss, contact = self.loss_forward(td.to_dict())
-        return loss, contact.reshape(1)
+        return loss, contact.reshape(-1)
 
     def _optimize(self, loss):
         return optimize(self.optimizer, loss, self._all_params, self.optimizer_cfg)
 
     def _summarize(self, stats, norms):
         # Preserve PGMT last-minibatch loss and maximum gradient norm.
-        return dict(loss=stats[-1][0], contact_bce=stats[-1][1], grad_norm=torch.stack(norms).amax())
+        metrics = dict(loss=stats[-1][0], contact_bce=stats[-1][1], grad_norm=torch.stack(norms).amax())
+        if self.error_reset is not None:
+            metrics["bin_error"] = torch.stack([s[2:] for s in stats])
+        return metrics
 
     @property
     def capture_status(self):
@@ -153,12 +157,24 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner, PGMTRollout):
 
     def update(self, batches):
         result = super().update(batches)
+        if self.error_reset is not None:
+            result = dict(result)
+            self.error_reset.update(batches["motion"][..., 0], batches["frame"][..., 0], result.pop("bin_error"))
         self.updates += len(batches)
         return result
 
     def loss(self, data):
         result = self.predict(data, self.cfg.horizon)
-        return self.prediction_loss(result, data)
+        loss, metric = self.prediction_loss(result, data)
+        if self.error_reset is not None:
+            with torch.no_grad():
+                scale = self.dynamics.representation.nominal_error
+                e = (result["errors"] / scale).square().mean(-1)
+                mask = result["mask"]
+                length = mask.sum(1)
+                e = (e * mask).sum(1) / length.clamp_min(1)
+                metric = torch.cat((metric.reshape(1), torch.where(length > 0, e, -1.)))
+        return loss, metric
 
     def prediction_loss(self, result, data):
         p, mask = result["probabilities"], result["mask"]

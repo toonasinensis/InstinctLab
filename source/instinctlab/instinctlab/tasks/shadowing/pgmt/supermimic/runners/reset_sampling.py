@@ -94,6 +94,9 @@ class ReturnSampler:
     def _dones(self) -> torch.Tensor:
         return self._terminated | self._clip_end | self._timed_out
 
+    def _clip_end_value(self):
+        return self.value.mean()
+
     def _returns(self) -> torch.Tensor:
         """Discounted return of every buffered step, computed backwards like
         gae_returns with lambda 1. Where an episode ends, and at the buffer's last step,
@@ -106,7 +109,7 @@ class ReturnSampler:
         next_value = torch.where(
             self._terminated,
             0.0,
-            torch.where(self._clip_end, self.value.mean(), self.value[self._bins(next_frames)]),
+            torch.where(self._clip_end, self._clip_end_value(), self.value[self._bins(next_frames)]),
         )
         dones = self._dones()
         returns = torch.empty_like(rewards)

@@ -257,3 +257,29 @@ agent.supermimic.policy.window_clip_phase_rate=0.02 \
 agent.supermimic.policy.window_clip_max_fraction=0.0 \
 agent.supermimic.policy.terminal_value_gradient=1.0
 ```
+
+## Height187 Off30 + Direction + PriorStarts
+
+This LAFAN40 experiment starts from scratch on the Jin recipe at `fa3ba3f`.
+From the repository root, activate the Newton training environment and set
+`PGMT_LAFAN_DATA` to the G1 LAFAN dataset and `PGMT_LOG_ROOT` to a training
+output directory. Select one free GPU via `CUDA_VISIBLE_DEVICES`.
+
+```bash
+name=R6c_Jin_fa3ba3f_Off30_Direction_Lead1to3_YuPriorStarts_S42_Scratch
+python -u scripts/instinct_rl/train.py \
+  --task Instinct-PGMT-SuperMimic-G1-Newton-v0 --viz none \
+  --num_envs 4096 --seed 42 --max_iterations 1000000000 \
+  --run_name "$name" --logroot "${PGMT_LOG_ROOT:?}" \
+  --log_dir_name "$(date +%m%d_%H%M%S)__G1_Height187_LAFAN40_4096_${name}" \
+  env.scene.motion_reference.motion_buffers.LAFAN.motion_names=null \
+  env.commands.motion.off_platform_spawn_probability=0.3 \
+  agent.terrain_return_sampling=direction agent.yu_sampling=priority
+```
+
+The reset sampler separates terrain directions and levels. Focused resets start
+1–3 seconds before the selected frame when the clip has enough history. The
+imagined-start sampler activates after 100 actor updates and selects from four
+times the batch size. Check `Terrain/spawn_off_platform_fraction` and
+`Sampling/priority_active` to verify both settings. The default recipe keeps
+both experimental samplers disabled.
