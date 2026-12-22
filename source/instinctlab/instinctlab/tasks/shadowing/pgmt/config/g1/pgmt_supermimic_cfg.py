@@ -129,9 +129,10 @@ class G1PGMTSuperMimicCfg:
 
 @configclass
 class Height187SamplingCfg(G1PGMTSuperMimicCfg):
-    """Sampling presets only for the standard Height187 SuperMimic training task."""
+    """Sampling and actor scan settings for standard Height187 training."""
 
-    sampling_recipe: str = "gpu6"
+    sampling_recipe: str = "gpu2"
+    actor_scan_dr: dict = dict(enabled=True, period_steps=5, offset_m=0.05, noise_m=0.03)
     terrain_return_sampling: str | None = None
     return_sampler: dict = asdict(ReturnSamplerCfg())
     return_bin_seconds: float = 1.0

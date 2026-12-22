@@ -41,8 +41,15 @@ class SurvivalReplay:
         energy = torch.zeros_like(rows, dtype=torch.float32)
         threshold = clip["threshold"][rows]
         states, supports = [], []
+        scan = wm.actor_scan
+        if scan is not None:
+            scan_inputs, held = inputs["scan"][rows], None
         for i in range(learner.cfg.horizon):
-            action = learner.policy(obs)
+            actor_obs = obs
+            if scan is not None:
+                held = scan.rollout(scan_inputs, state, i, held)
+                actor_obs = scan.observation(obs, held)
+            action = learner.policy(actor_obs)
             action.register_hook(learner._suffix_hook(threshold, energy))
             state, history, support, obs, previous = self.step(
                 state,

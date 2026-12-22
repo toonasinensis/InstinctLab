@@ -219,6 +219,7 @@ class PGMTMuJoCo:
         mujoco.mj_resetData(self.model, self.data)
         self.frame = self.start_frame
         self.steps = 0
+        self.actor_scan = None
         self.distance_xy = 0.0
         self.off_platform_steps = 0
         self.support_z = 0.0
@@ -345,9 +346,10 @@ class PGMTMuJoCo:
                 corrected.reshape(-1),
             ]
         )
-        terrain, self.scan_points = self.scanner.scan(self.data, self.root_pos, self.root_quat)
+        if self.actor_scan is None or self.steps % self.cfg.get("actor_scan_period", 1) == 0:
+            self.actor_scan, self.scan_points = self.scanner.scan(self.data, self.root_pos, self.root_quat)
         self.flat_height = float(self.scanner.heights(self.data, self.root_pos[None, :2])[0] - self.root_pos[2])
-        return dict(prop=prop, rbt_cmd_mf=reference[None].astype(np.float32), terrain=terrain)
+        return dict(prop=prop, rbt_cmd_mf=reference[None].astype(np.float32), terrain=self.actor_scan)
 
     def step(self, action):
         action = np.asarray(action).reshape(29)
@@ -449,7 +451,8 @@ class PGMTMuJoCo:
             torque_limits=self.limits.tolist(),
             sim_dt=self.model.opt.timestep,
             control_dt=self.dt,
-            observation_dims=dict(prop=930, rbt_cmd_mf=748, terrain=441),
+            observation_dims=dict(prop=930, rbt_cmd_mf=748, terrain=len(self.scanner.xy)),
+            actor_scan_period=self.cfg.get("actor_scan_period", 1),
             obs_noise=False,
             domain_randomization=False,
             recovery=False,

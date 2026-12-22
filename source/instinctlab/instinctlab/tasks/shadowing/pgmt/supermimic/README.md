@@ -59,17 +59,39 @@ See the repository-root `REVIEW.md`, `SM_ARCHITECTURE.md` and `SM_VALIDATION.md`
 contracts and measured validation. Only the Newton PGMT path is validated by this migration;
 original mjlab scripts and convergence equivalence require their own checks.
 
+## Height187 training defaults
+
+`Instinct-PGMT-SuperMimic-G1-Newton-v0` uses Jin resets, prioritized imagined starts
+and two independent randomizations. The sampling preset does not change DR.
+
+- The actor holds each scan for five control steps (10 Hz), refreshing on reset.
+  Each episode shifts local X, Y and Z independently by up to ±5 cm. Each new scan
+  adds uniform ±3 cm noise per cell. The critic, dynamics and rewards keep the clean
+  terrain. MuJoCo uses the checkpoint's scan period without noise.
+- Each joint's Kp and Kd scale independently by 0.85–1.15 at startup. The world model
+  and critic receive the 58 ratios. Action scales and actor input width stay fixed.
+
+Disable either component independently. To resume a pre-PriorStarts Jin checkpoint,
+use all three overrides together:
+
+```text
+agent.sampling_recipe=jin agent.actor_scan_dr.enabled=false env.events.randomize_actuator_gains=null
+```
+
+For older GPU2 or GPU6 runs without DR, use the corresponding sampling preset with
+both DR overrides. Changing the gain setting changes the privileged input width.
+
 ## Height187 sampling presets
 
 For the standard SuperMimic Height187 training task, choose one preset through
 `agent.sampling_recipe`. This changes sampling only. Dataset, seed and training length
-remain independent. Use the same preset and overrides on resume. For checkpoints
-from before these presets, select `agent.sampling_recipe=jin`.
+remain independent. Use the same preset and overrides on resume. For older checkpoints,
+also match the DR settings above.
 
 | Preset | Platform exterior probability | Real reset selection | Prioritized imagined starts |
 | --- | ---: | --- | --- |
-| `gpu6` (default) | 0.30 | Direction and level, return bins with lead | yes |
-| `gpu2` | 0 | Jin | yes |
+| `gpu6` | 0.30 | Direction and level, return bins with lead | yes |
+| `gpu2` (default) | 0 | Jin | yes |
 | `jin` | 0 | Family and level, motion failure history | no |
 
 Explicit CLI overrides take precedence. For example, to share uphill and downhill

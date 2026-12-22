@@ -47,10 +47,13 @@ for suffix in ("NoForce", "NoContactForce"):
     )
 
 
-for suffix, agent_class in (("", "Height187SamplingCfg"), ("Baseline", "G1PGMTSuperMimicBaselineCfg")):
+for suffix, env_class, agent_class in (
+    ("", "G1PGMTSuperMimicDREnvCfg", "Height187SamplingCfg"),
+    ("Baseline", "G1PGMTSuperMimicEnvCfg", "G1PGMTSuperMimicBaselineCfg"),
+):
     register_backend_tasks(
         f"Instinct-PGMT-SuperMimic{suffix}-G1",
-        env_cfg_entry_point=f"{task_entry}.pgmt_scan187_cfg:G1PGMTSuperMimicEnvCfg",
+        env_cfg_entry_point=f"{task_entry}.pgmt_scan187_cfg:{env_class}",
         play_env_cfg_entry_point=f"{task_entry}.pgmt_scan187_cfg:G1PGMTSuperMimicEnvCfg",
         entry_point="instinctlab.tasks.shadowing.pgmt.terrain_env:PGMTTerrainEnv",
         instinct_rl_cfg_entry_point=f"{task_entry}.pgmt_supermimic_cfg:{agent_class}",

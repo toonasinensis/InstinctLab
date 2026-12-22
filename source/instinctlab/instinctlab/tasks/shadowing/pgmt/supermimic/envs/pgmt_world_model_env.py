@@ -18,6 +18,8 @@ def match_rollout(original, replay):
 
 
 class PGMTWorldModelEnv(MotionTrackingEnv):
+    actor_scan = None
+
     def __init__(self, dynamics, mdp, context, replay, foot_rewards, analytic_foot, options):
         self.dynamics, self.mdp, self.xi, self.replay_buffer = dynamics, mdp, context, replay
         self.representation = dynamics.representation
@@ -57,6 +59,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             ),
             batch_size=[],
         )
+        if self.actor_scan is not None:
+            inputs["scan"] = self.actor_scan.prepare(data, self.horizon)
         if not defer_contexts:
             inputs["contexts"] = self.rollout_contexts(data)
         return inputs
@@ -160,13 +164,19 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         self.current_features, self.states = features, [self.state]
         self.actions, self.previous_actions, self.supports, self.logits = [], [], [], []
         self._rollout_step = 0
+        if self.actor_scan is not None:
+            self.scan_inputs = inputs["scan"]
+            self.held_scan = self.actor_scan.rollout(self.scan_inputs, self.state, 0, None)
 
     def _unpack_initial_states(self, inputs):
         state = inputs["data", "state"][:, 0].contiguous()
         return self.representation.extract_aux_state(state), self.representation.represent(state)
 
     def get_observations(self):
-        return TensorDict(dict(actor=self.observation, critic=self.current_features), batch_size=[len(self.ids)])
+        actor = self.observation
+        if self.actor_scan is not None:
+            actor = self.actor_scan.observation(actor, self.held_scan)
+        return TensorDict(dict(actor=actor, critic=self.current_features), batch_size=[len(self.ids)])
 
     def _advance_history(self):
         # Native noised history is advanced once inside transition().
@@ -174,6 +184,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
 
     def _compute_commands(self):
         self._rollout_step += 1
+        if self.actor_scan is not None:
+            self.held_scan = self.actor_scan.rollout(self.scan_inputs, self.state, self._rollout_step, self.held_scan)
 
     def _step_extras(self):
         return {"deferred_rewards": True}

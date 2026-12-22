@@ -17,6 +17,7 @@ from instinctlab.tasks.shadowing.pgmt.foot_rewards import FootContactRewards
 from instinctlab.tasks.shadowing.pgmt.heightfield import HeightField
 
 from ...models.restored_cnn import CnnActor
+from ..actor_scan import ActorScan
 from ..config import DISTRIBUTED_CUDA_GRAPH_FLAGS, from_dict
 from ..distributed import world_size
 from ..envs.pgmt_world_model_env import PGMTWorldModelEnv
@@ -303,6 +304,12 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             dynamics, mdp, context, self.replay_buffer, foot_rewards, analytic_foot, options
         )
         self.wm_env.sample_generator = self.generators["actor"]
+        scan_cfg = cfg.get("actor_scan_dr", {}).copy()
+        if scan_cfg.pop("enabled", False):
+            self.generators["scan"] = torch.Generator(device=device).manual_seed(cfg["seed"] + self.rank + 1_000_000)
+            self.wm_env.actor_scan = ActorScan(
+                mdp, self.generators["scan"], compile_sample=options.execution.compile == "chain", **scan_cfg
+            )
         self.policy_learner = self.policy_learner_type(
             policy,
             value,
@@ -322,13 +329,19 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         dynamics.predict_delta = compile_function(dynamics.predict_delta, True)
 
     def checkpoint_extra_contract(self):
-        if not self.priority:
-            return {}
-        return dict(
-            priority_start_update=self.train_cfg["priority_start_update"],
-            priority_candidate_multiplier=self.train_cfg["priority_candidate_multiplier"],
-            priority_num_bins=len(self.start_ema),
-        )
+        contract = {}
+        if self.priority:
+            contract.update(
+                priority_start_update=self.train_cfg["priority_start_update"],
+                priority_candidate_multiplier=self.train_cfg["priority_candidate_multiplier"],
+                priority_num_bins=len(self.start_ema),
+            )
+        if self.wm_env.actor_scan is not None:
+            contract["actor_scan_dr"] = self.train_cfg["actor_scan_dr"]
+        gains = self.env.unwrapped.cfg.events.randomize_actuator_gains
+        if gains is not None:
+            contract["gain_dr"] = {k: v for k, v in gains.params.items() if k != "asset_cfg"}
+        return contract
 
     def _build_logger(self, **kwargs):
         return PGMTLogger(self.env, self.mdp, self.foot_rewards, self.analytic_foot, self.log_root, **kwargs)
@@ -397,10 +410,15 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             self.sampling_frames = self.command.return_sampler.encode(
                 terrain.terrain_types, terrain.terrain_levels, record["motion"], record["frame"]
             )
-        action = self.policy.collect(self.observation) + noise
+        state = ordinary(self.rewards.state())
+        actor_obs = self.observation
+        scan = self.wm_env.actor_scan
+        if scan is not None:
+            actor_obs = scan.observation(actor_obs, scan.collect(state, record))
+        action = self.policy.collect(actor_obs) + noise
         if self.input_batch is not None and not self.inputs_frozen:
             self.input_batch.observe(self.observation, action)
-        self.observation, _, _, info = self._step_and_store(action, ordinary(self.rewards.state()), extra_fields=record)
+        self.observation, _, _, info = self._step_and_store(action, state, extra_fields=record)
         self._step_metrics = {key: ordinary(value) for key, value in info["step"].items()}
         # PGMT records episode rewards before reset and obtains lengths from replay.
         # The generic console logger would copy a second, unused set to the host.

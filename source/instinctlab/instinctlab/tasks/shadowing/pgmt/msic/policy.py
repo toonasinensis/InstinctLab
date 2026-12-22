@@ -32,6 +32,7 @@ class TerrainPolicy:
             if scan is None or tuple(round(size / scan["spacing"]) + 1 for size in scan["size"]) != self.scan_shape:
                 raise ValueError(f"Height scan configuration must match the checkpoint shape {self.scan_shape}")
             self.env_cfg["height_scan"] = scan
+            self.env_cfg["actor_scan_period"] = native["contract"].get("actor_scan_dr", {}).get("period_steps", 1)
             self.actor = actors[config["class_name"]](29, self.scan_shape).eval()
         else:
             self.scan_shape = (21, 21)
