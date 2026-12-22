@@ -204,3 +204,34 @@ agent.supermimic.policy.window_clip_phase_rate=0.02 \
 agent.supermimic.policy.window_clip_max_fraction=0.0 \
 agent.supermimic.policy.terminal_value_gradient=1.0
 ```
+
+## Height187 uncertainty ablation (V003)
+
+Start each variant from the same G1 Newton task and seed, with L3b enabled.
+For full LAFAN use `env.scene.motion_reference.motion_buffers.LAFAN.motion_names=null`.
+Set `agent.supermimic.dynamics.ensemble_size=5` for the three ensemble variants.
+Leave both policy coefficients at zero for the ensemble control. For the V003 penalty
+experiment add `agent.supermimic.policy.uncertainty_penalty=0.01`. For gradient
+weighting alone add `agent.supermimic.policy.uncertainty_decay=0.025`.
+
+These deterministic heads share the trunk. Each minibatch resamples full sequences
+with replacement independently per head. Each head receives integrated state and
+contact supervision. The ensemble rolls forward the mean predicted increment and
+averages foot contact probabilities. It does not learn a noise variance.
+
+The raw disagreement u is the sum of the mean population variance across
+normalized increment channels and the mean population variance across contact
+probabilities. Relative risk is 2u / (u + max(stop_gradient(mean(u)), 1e-8)),
+using one reference mean over the batch and horizon. This is a relative score,
+not an absolute probability. The penalty subtracts coefficient times risk from
+imagined returns per step, including the GAE reward. Reward components logged
+under ImaginedReward retain their original units and exclude this penalty.
+The decay variant multiplies gradients of each discounted reward contribution
+and the terminal bootstrap by exp(-decay * cumulative detached risk), preserving
+the forward return and GAE. L3b still clips action gradients.
+
+At H8/H16/H32, uncertainty_error_pearson compares mean disagreement along each
+valid held-out rollout with its normalized endpoint state RMSE. Undefined
+correlations are omitted. Compare at matched actor updates and terrain stages.
+The current replay comes from each run's own policy, so use a shared evaluation
+set before attributing a difference in prediction error solely to the model.

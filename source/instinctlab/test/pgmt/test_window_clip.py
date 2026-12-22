@@ -384,7 +384,37 @@ class WindowClipTests(unittest.TestCase):
             self.assertEqual(cc.cache_key_tag, "control-pgmt-r6-retained-v1")
             self.assertFalse(fc.donated_buffer)
 
+    def test_uncertainty_preserves_gae_and_forward_scales_discounted_gradients(self):
+        learner = make_learner("suffix")
+        rewards = torch.randn(B, H, requires_grad=True)
+        survival = torch.rand(B, H, requires_grad=True)
+        terminal = torch.randn(B, requires_grad=True)
+        values = torch.randn(B, H + 1)
+        weights = torch.linspace(1.0, 0.2, H).expand(B, H)
+        original, targets = learner.objective(rewards, survival, terminal, values)
+        loss, actual = learner.objective(rewards, survival, terminal, values, weights)
+        torch.testing.assert_close(actual, targets)
+        torch.testing.assert_close(loss, original)
+        discount = (learner.cfg.gamma * survival).cumprod(1)
+        before = torch.cat((torch.ones(B, 1), discount[:, :-1]), 1)
+        expected = -((before * rewards * weights).sum(1) + discount[:, -1] * terminal * weights[:, -1]).mean()
+        inputs = (rewards, survival, terminal)
+        torch.testing.assert_close(torch.autograd.grad(loss, inputs), torch.autograd.grad(expected, inputs))
+
+    def test_uncertainty_penalty_is_differentiable(self):
+        learner = make_learner("none", uncertainty_penalty=0.01)
+        inputs = make_inputs()
+        original = learner.imagine(inputs)
+        evaluate = learner.wm_env.evaluate_trajectory
+        u = torch.ones(B, H, requires_grad=True)
+        learner.wm_env.evaluate_trajectory = lambda: dict(evaluate(), disagreement=u)
+        penalized = learner.imagine(inputs)
+        self.assertGreater(float(penalized["loss"].detach()), float(original["loss"].detach()))
+        self.assertTrue((torch.autograd.grad(penalized["loss"], u)[0] > 0).all())
+
     def test_config_validation(self):
+        with self.assertRaises(ValueError):
+            SuperMimicCfg(policy=PolicyLearnerCfg(uncertainty_decay=0.025)).validate()
         with self.assertRaises(ValueError):
             SuperMimicCfg(policy=PolicyLearnerCfg(window_clip="bogus")).validate()
         with self.assertRaises(ValueError):
@@ -414,14 +444,20 @@ class RiskEnv(PGMTWorldModelEnv):
         identity = nn.Identity()
         self.representation = SimpleNamespace(extract_aux_state=identity, represent=identity, joint_state=identity)
         self.execution = SimpleNamespace(wm_recompute=False)
+        self.options = SuperMimicCfg()
         self.xi = torch.zeros(n, 1)
         self.dynamics = self.mdp = self.rewards = self
         self.observation_layout = {"terrain": slice(0, 1)}
         self.step_forward, self.features_forward = self.transition, self.features
         self.bodies_forward = lambda state, ids: (state,)
 
-    def predict_transition(self, state, action, previous, terrain, xi, recompute):
-        return state + torch.cat((action - 0.2 * previous, terrain), 1).tanh(), None
+    def predict_transition(
+        self, state, action, previous, terrain, xi, recompute, members=False, split_disagreement=False
+    ):
+        next_state = state + torch.cat((action - 0.2 * previous, terrain), 1).tanh()
+        if members:
+            return next_state, None, (action.square().mean(1), previous.square().mean(1))
+        return next_state, None
 
     def support_from_state(self, state, support, context, ids):
         return support * 0.5 + state[:, 0], context["reference_valid"]
@@ -578,6 +614,34 @@ class SparseClippingTests(unittest.TestCase):
             result = split._train_batch(batch)
         self.assertEqual(result["WindowClip/split_fraction"], 1.0)
         torch.testing.assert_close(grads(split), grads(joint), rtol=1e-5, atol=1e-6)
+
+    def test_ensemble_survival_replay_uses_penalized_return(self):
+        from unittest.mock import patch
+
+        from instinctlab.tasks.shadowing.pgmt.supermimic.learners import pgmt_policy_learner
+
+        batch = risk_batch(64)
+        for decay in (0.0, 0.02):
+            joint, split = risk_learner(64, False, False), risk_learner(64, True, True)
+            for learner in (joint, split):
+                learner.cfg = replace(learner.cfg, uncertainty_penalty=0.01, uncertainty_decay=decay)
+                env = learner.wm_env
+                env.options = replace(env.options, dynamics=replace(env.options.dynamics, ensemble_size=5))
+                evaluate = env.evaluate_trajectory
+
+                def penalized(evaluate=evaluate, env=env):
+                    result = evaluate()
+                    result["disagreement"] = torch.stack([v + c for v, c in env.disagreements], 1)
+                    return result
+
+                env.evaluate_trajectory = penalized
+            expected = joint._train_batch(batch)
+            with patch.object(pgmt_policy_learner, "survival_rows", return_value=torch.arange(64)):
+                actual = split._train_batch(batch)
+            self.assertGreater(actual["Uncertainty/penalty"].item(), 0)
+            self.assertEqual(actual["WindowClip/replay_survival_max_error"], 0)
+            torch.testing.assert_close(actual["targets"], expected["targets"])
+            torch.testing.assert_close(grads(split), grads(joint), rtol=1e-5, atol=1e-6)
 
     def test_selection_and_stair_bounds(self):
         risk = torch.linspace(0, 1, 4096)

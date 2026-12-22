@@ -50,6 +50,7 @@ class RepresentationCfg:
 
 @dataclass(frozen=True)
 class DynamicsCfg:
+    ensemble_size: int = 1
     match_delta_initialization: bool = True
     hidden_width: int = 2048
     hidden_layers: int = 3
@@ -62,6 +63,8 @@ class DynamicsCfg:
 
 @dataclass(frozen=True)
 class PolicyLearnerCfg:
+    uncertainty_penalty: float = 0.0
+    uncertainty_decay: float = 0.0
     horizon: int = 32
     batch_size: int = 4096
     gamma: float = 0.99
@@ -163,6 +166,13 @@ class SuperMimicCfg:
     critic_optimizer: OptimizerCfg = field(default_factory=lambda: OptimizerCfg(kind="muon"))
 
     def validate(self):
+        penalty, decay = self.policy.uncertainty_penalty, self.policy.uncertainty_decay
+        if self.dynamics.ensemble_size < 1 or min(penalty, decay) < 0:
+            raise ValueError("Invalid ensemble size or uncertainty coefficient")
+        if self.dynamics.ensemble_size > 1 and not self.dynamics.predict_contact:
+            raise ValueError("Height187 ensemble requires contact prediction")
+        if (penalty or decay) and self.dynamics.ensemble_size == 1:
+            raise ValueError("Uncertainty weighting requires multiple dynamics heads")
         if self.execution.compile not in ("none", "selective", "chain"):
             raise ValueError("Unknown compilation mode")
         if self.representation.kind not in ("delta", "velocity", "structured"):

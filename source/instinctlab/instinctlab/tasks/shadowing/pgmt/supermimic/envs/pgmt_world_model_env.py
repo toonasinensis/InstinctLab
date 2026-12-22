@@ -86,23 +86,49 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         if replay is not None:
             rows, actions, states, supports = replay
             action = match_rollout(actions[rows], action)
-        successor, logits = self.dynamics.predict_transition(
+        ensemble = self.options.dynamics.ensemble_size > 1
+        prediction = self.dynamics.predict_transition(
             state,
             action,
             previous_action,
             observation[:, self.mdp.observation_layout["terrain"]],
             self.xi[ids],
             recompute=replay is None and self.execution.wm_recompute,
+            members=ensemble,
+            split_disagreement=ensemble,
         )
+        successor, logits = prediction[:2]
         if replay is not None:
             successor = match_rollout(states[rows], successor)
-        return self.finish_transition(
-            successor, logits, history, support, action, context, ids, proprio_noise, observation_noise,
+        result = self.finish_transition(
+            successor,
+            logits,
+            history,
+            support,
+            action,
+            context,
+            ids,
+            proprio_noise,
+            observation_noise,
             replay_support=None if replay is None else supports[rows],
         )
+        if replay is not None:
+            # Survival replay needs only transition derivatives. Penalized returns
+            # are already recorded on the main rollout, including ensemble risk.
+            return result
+        return (*result, prediction[2]) if ensemble else result
 
     def finish_transition(
-        self, successor, logits, history, support, action, context, ids, proprio_noise, observation_noise,
+        self,
+        successor,
+        logits,
+        history,
+        support,
+        action,
+        context,
+        ids,
+        proprio_noise,
+        observation_noise,
         replay_support=None,
     ):
         next_support, support_valid = self.rewards.support_from_state(successor, support, context, ids)
@@ -137,6 +163,7 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         )
         self.feature_rows, self.states = [features], [self.state]
         self.actions, self.previous_actions, self.supports, self.logits = [], [], [], []
+        self.disagreements = []
         self._rollout_step = 0
 
     def _unpack_initial_states(self, inputs):
@@ -158,7 +185,7 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
 
     def _wm_step(self, rep_state, aux_state, action, last_action, sim_ctx):
         step = self._rollout_step
-        successor, history, support, action, features, observation, valid, logits = self.step_forward(
+        result = self.step_forward(
             self.state,
             self.history,
             self.support,
@@ -170,7 +197,10 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             self.proprio_noise[step],
             self.observation_noise[step + 1],
         )
-        return self.record_transition((successor, history, support, action, features, observation, valid, logits))
+        if self.options.dynamics.ensemble_size > 1:
+            self.disagreements.append(result[-1])
+            result = result[:-1]
+        return self.record_transition(result)
 
     def record_transition(self, result):
         successor, history, support, action, features, observation, valid, logits = result
@@ -230,6 +260,13 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             torch.stack(self.logits, 1).flatten(0, 1) if self.logits else None,
         )
         result = dict(features=features, rewards=reward, survival=survival, valid=self.valid, reward_means=means)
+        if self.disagreements:
+            velocity, contact = (torch.stack(values, 1) for values in zip(*self.disagreements))
+            result.update(
+                disagreement=velocity + contact,
+                velocity_variance=velocity.detach().mean(),
+                contact_variance=contact.detach().mean(),
+            )
         return self.augment_trajectory(result, all_states, bodies)
 
     def augment_trajectory(self, result, states, bodies):

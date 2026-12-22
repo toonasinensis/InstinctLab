@@ -218,7 +218,11 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             imagination_survival=result["survival"],
             reward_means=result["reward_means"],
             **{key: value for key, value in critic.items() if key.startswith("ValueGradient/")},
-            **{key: value for key, value in result.items() if key.startswith(("Encoder/", "WindowClip/"))}
+            **{
+                key: value
+                for key, value in result.items()
+                if key.startswith(("Encoder/", "WindowClip/", "Uncertainty/"))
+            },
         )
 
     def imagine(self, inputs):
@@ -272,6 +276,25 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             terminal_value = scale * terminal_value + (1.0 - scale) * terminal_value.detach()
         with torch.no_grad():
             values = self.value_forward(features.detach())
+        rewards = trajectory["rewards"]
+        diagnostics = {}
+        confidence = None
+        if "disagreement" in trajectory:
+            u = trajectory["disagreement"]
+            # Detached reference scale across the entire rollout. Bounded relative risk in [0, 2].
+            risk = 2 * u / (u.detach().mean().clamp_min(1e-8) + u)
+            diagnostics["Uncertainty/variance"] = u.detach().mean()
+            diagnostics["Uncertainty/relative_risk"] = risk.detach().mean()
+            for key in ("velocity_variance", "contact_variance"):
+                if key in trajectory:
+                    diagnostics["Uncertainty/" + key] = trajectory[key]
+            if self.cfg.uncertainty_penalty:
+                penalty = self.cfg.uncertainty_penalty * risk
+                rewards = rewards - penalty
+                diagnostics["Uncertainty/penalty"] = penalty.detach().mean()
+            if self.cfg.uncertainty_decay:
+                confidence = torch.exp(-self.cfg.uncertainty_decay * risk.detach().cumsum(1))
+                diagnostics["Uncertainty/terminal_weight"] = confidence[:, -1].mean()
         if clip and (self.cfg.window_clip_dynamic or self.cfg.window_clip_split_survival):
             risk = 1 - trajectory["survival"].detach().prod(1)
             self._window_clip["midrisk"] = (risk >= 0.1) & (risk <= 0.9)
@@ -279,13 +302,16 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
                 rows = survival_rows(risk)
                 survival = trajectory["survival"]
                 selected = survival.detach()[rows]
-                self._window_clip.update(
-                    rows=rows, survival=selected, rewards=trajectory["rewards"].detach()[rows],
-                    terminal=terminal_value.detach()[rows],
-                )
+                # Differentiate survival with the same penalized return as the main path.
+                replay_rewards = rewards.detach()[rows]
+                replay_terminal = terminal_value.detach()[rows]
+                if confidence is not None:
+                    replay_rewards = replay_rewards * confidence[rows]
+                    replay_terminal = replay_terminal * confidence[rows, -1]
+                self._window_clip.update(rows=rows, survival=selected, rewards=replay_rewards, terminal=replay_terminal)
                 # Keep the forward return intact. Only these survival derivatives move to replay.
                 trajectory["survival"] = survival.index_copy(0, rows, selected)
-        loss, targets = self.objective_forward(trajectory["rewards"], trajectory["survival"], terminal_value, values)
+        loss, targets = self.objective_forward(rewards, trajectory["survival"], terminal_value, values, confidence)
         return dict(
             loss=loss,
             features=features[:, :-1].detach(),
@@ -293,6 +319,7 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             survival=trajectory["survival"].prod(1).detach().mean(),
             valid=trajectory["valid"],
             reward_means=trajectory["reward_means"].detach(),
+            **diagnostics,
         )
 
     def _sparse_objective(self, inputs):
@@ -333,9 +360,16 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         before = torch.cat((discount.new_ones(len(discount), 1), discount[:, :-1]), 1)
         return before, discount[:, -1]
 
-    def objective(self, rewards, survival, terminal_value, values):
+    def objective(self, rewards, survival, terminal_value, values, confidence=None):
         before, end = self._discount_products(survival)
-        objective = (before * rewards).sum(1) + end * terminal_value
+        terms = before * rewards
+        terminal = end * terminal_value
+        if confidence is not None:
+            # Scale the derivative of each discounted contribution, including survival.
+            # Leave forward returns and GAE targets unchanged.
+            terms = terms.detach() + confidence * (terms - terms.detach())
+            terminal = terminal.detach() + confidence[:, -1] * (terminal - terminal.detach())
+        objective = terms.sum(1) + terminal
         with torch.no_grad():
             targets = gae_returns(
                 values[:, :-1].T,

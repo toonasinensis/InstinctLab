@@ -140,6 +140,17 @@ def save(runner, path, **extra_state):
     temporary.replace(path)
 
 
+def _restore_option_defaults(options):
+    """Upgrade older settings without inventing sections absent from a runner's contract."""
+    if "dynamics" in options:
+        # Before ensemble support, checkpoints always had one dynamics head.
+        options["dynamics"].setdefault("ensemble_size", 1)
+    if "policy" in options:
+        for key, default in asdict(PolicyLearnerCfg()).items():
+            if key.startswith(("window_clip", "uncertainty_")) or key == "terminal_value_gradient":
+                options["policy"].setdefault(key, default)
+
+
 def load(runner, path):
     saved = torch.load(path, map_location=runner.device, weights_only=True)
     payload = saved["supermimic"]
@@ -152,9 +163,7 @@ def load(runner, path):
     # Earlier R6 checkpoints stored the sparse algorithm marker in the policy config.
     if saved_policy.pop("window_clip_fast", False):
         saved_contract["window_clip_fast"] = True
-    for key, default in asdict(PolicyLearnerCfg()).items():
-        if key.startswith("window_clip") or key == "terminal_value_gradient":
-            saved_policy.setdefault(key, default)
+    _restore_option_defaults(saved_contract["options"])
     expected_contract = contract(runner)
     # Retaining actor activations changes their lifetime, with the same model and optimizer state.
     for settings in (saved_contract, expected_contract):

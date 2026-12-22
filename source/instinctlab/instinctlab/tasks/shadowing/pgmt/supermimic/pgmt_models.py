@@ -131,8 +131,8 @@ class PGMTDynamics(SuperMimicDynamics):
             layers.extend((nn.Linear(width, cfg.hidden_width), nn.LayerNorm(cfg.hidden_width), nn.SiLU()))
             width = cfg.hidden_width
         self.trunk = nn.Sequential(*layers)
-        self.delta_head = nn.Linear(width, representation.prediction_dim)
-        self.contact_head = nn.Linear(width, len(contact_ids)) if cfg.predict_contact else None
+        self.delta_head = nn.Linear(width, cfg.ensemble_size * representation.prediction_dim)
+        self.contact_head = nn.Linear(width, cfg.ensemble_size * len(contact_ids)) if cfg.predict_contact else None
         nn.init.zeros_(self.delta_head.weight)
         nn.init.zeros_(self.delta_head.bias)
 
@@ -156,7 +156,18 @@ class PGMTDynamics(SuperMimicDynamics):
             self.contact_head(hidden).float() if self.contact_head is not None else None
         )
 
-    def predict_transition(self, state, action, previous_action, heights, context, *, recompute=False):
+    def predict_transition(
+        self,
+        state,
+        action,
+        previous_action,
+        heights,
+        context,
+        *,
+        recompute=False,
+        members=False,
+        split_disagreement=False,
+    ):
         normalized = self.input_norm(self.inputs(state, action, previous_action, heights, context))
         if recompute and torch.is_grad_enabled():
             delta, logits = checkpoint(
@@ -164,6 +175,21 @@ class PGMTDynamics(SuperMimicDynamics):
             )
         else:
             delta, logits = self.predict_delta(normalized, heights)
+        if self.cfg.ensemble_size > 1:
+            k = self.cfg.ensemble_size
+            deltas = delta.unflatten(-1, (k, -1))
+            contacts = logits.unflatten(-1, (k, -1))
+            probabilities = contacts.sigmoid()
+            delta = deltas.mean(1)
+            logits = torch.logit(probabilities.mean(1), eps=self.cfg.probability_epsilon)
+            if members:
+                # Dimensionless variance of normalized increments and foot probabilities.
+                velocity_var = deltas.var(1, correction=0).mean(-1)
+                contact_var = probabilities.var(1, correction=0).mean(-1)
+                disagreement = (velocity_var, contact_var) if split_disagreement else velocity_var + contact_var
+                predictions = deltas * self.delta_norm.std() + self.delta_norm.mean
+                successor = self.representation.integrate(state, predictions.mean(1))
+                return successor, logits, disagreement, predictions, contacts
         prediction = delta * self.delta_norm.std() + self.delta_norm.mean
         return self.representation.integrate(state, prediction), logits
 

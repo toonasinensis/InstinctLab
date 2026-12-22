@@ -381,7 +381,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             self.logger.diagnostics(self.latest_metrics, self.current_learning_iteration)
             for key, value in self.latest_metrics.items():
                 if key.startswith("current/") and (
-                    key.startswith(f"current/h{self.options.world_model.horizon}/") or key.endswith("/root_m")
+                    key.startswith(f"current/h{self.options.world_model.horizon}/")
+                    or key.endswith(("/root_m", "/uncertainty_error_pearson"))
                 ):
                     metrics["WorldModel/" + key] = value
 

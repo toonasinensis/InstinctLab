@@ -24,6 +24,7 @@ from .pgmt_learner_utils import build_optimizers, hidden_matrices, optimize
 
 
 class Prediction(TypedDict):
+    disagreement: torch.Tensor | None
     auxiliary_states: torch.Tensor | None
     loss: torch.Tensor
     states: torch.Tensor
@@ -107,6 +108,34 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
         )
         return state, logits, carry
 
+    def ensemble_step(self, state, data, step, heights, scale):
+        model = self.dynamics
+        successor, logits, disagreement, predictions, contacts = model.predict_transition(
+            state,
+            data["action"][:, step],
+            data["previous_action"][:, step],
+            heights,
+            self.context[data["env_id"]],
+            members=True,
+        )
+        if "bootstrap" not in data:
+            return successor, logits, disagreement, None
+        # Each head trains on a resampled set of whole sequences. Roll the mean forward
+        # just as the actor does, but supervise each member before averaging.
+        k = model.cfg.ensemble_size
+
+        def repeat(x):
+            return x[:, None].expand(-1, k, -1).flatten(0, 1)
+
+        rep = model.representation
+        states = rep.integrate(repeat(state), predictions.flatten(0, 1))
+        errors = rep.state_error(states, repeat(data["next_state"][:, step]))
+        losses = (errors / scale).square().mean(-1).reshape(-1, k)
+        target = data["next_contact"][:, step].index_select(-1, self.contact_ids)
+        bce = F.binary_cross_entropy_with_logits(contacts, target[:, None].expand_as(contacts), reduction="none")
+        losses = losses + model.cfg.contact_bce_weight * bce.mean(-1)
+        return successor, logits, disagreement, (losses * data["bootstrap"]).mean(-1)
+
     def predict(self, data, horizon: int) -> Prediction:
         model = self.dynamics
         rep = model.representation
@@ -114,12 +143,18 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
         norm = model.delta_norm if model.error_norm is None else model.error_norm
         scale = rep.nominal_error if rep.cfg.loss_scale == "bryson" else torch.maximum(norm.std(), rep.error_floor)
         states, probabilities, losses, errors, masks, auxiliary = [], [], [], [], [], []
+        disagreements = []
         valid_prefix = state.new_ones(len(state))
         for step in range(horizon):
             heights, valid = model.terrain.local(
                 state[:, rep.layout.state["position"]], yaw_angle(state[:, rep.layout.state["rotation"]])
             )
-            state, logits, carry = self.prediction_step(state, carry, data, step, heights)
+            member_loss = None
+            if model.cfg.ensemble_size > 1:
+                state, logits, u, member_loss = self.ensemble_step(state, data, step, heights, scale)
+                disagreements.append(u)
+            else:
+                state, logits, carry = self.prediction_step(state, carry, data, step, heights)
             if carry is not None:
                 auxiliary.append(carry)
             error = rep.state_error(state, data["next_state"][:, step])
@@ -133,12 +168,13 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
             valid_prefix = valid_prefix * valid
             masks.append(data["mask"][:, step] * valid_prefix)
             states.append(state)
-            losses.append(loss)
+            losses.append(loss if member_loss is None else member_loss)
             errors.append(error)
         mask = torch.stack(masks, 1)
         loss = (torch.stack(losses, 1) * mask).sum() / mask.sum().clamp_min(1)
         result: Prediction = dict(
             loss=loss,
+            disagreement=torch.stack(disagreements, 1) if disagreements else None,
             auxiliary_states=torch.stack(auxiliary, 1) if auxiliary else None,
             states=torch.stack(states, 1),
             errors=torch.stack(errors, 1),
@@ -191,7 +227,13 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
         eligible = env_ids[selected if validation else ~selected]
         count = self.cfg.validation_batch if validation else self.cfg.batch_size
         ids = eligible[torch.randint(len(eligible), (count,), device=eligible.device, generator=generator)]
-        return replay.sequences(ids, horizon or self.cfg.horizon, generator, history=False, fields=fields)
+        batch = replay.sequences(ids, horizon or self.cfg.horizon, generator, history=False, fields=fields)
+        k = self.dynamics.cfg.ensemble_size
+        if not validation and k > 1:
+            draws = torch.randint(count, (count, k), device=ids.device, generator=generator)
+            counts = torch.zeros_like(draws, dtype=torch.float32)
+            batch["bootstrap"] = counts.scatter_add_(0, draws, torch.ones_like(counts))
+        return batch
 
     @torch.no_grad()
     def validate(self, replay, env_ids, generator):
@@ -207,6 +249,18 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner):
                 weight = result["mask"][:, length - 1]
                 mean = lambda value: (value * weight).sum() / weight.sum().clamp_min(1)
                 prefix = f"{name}/h{length}/"
+                if result["disagreement"] is not None:
+                    # Compare cumulative disagreement to normalized endpoint error on held-out Newton data.
+                    kept = weight.bool()
+                    u = result["disagreement"][:, :length].mean(1)[kept]
+                    err = result["errors"][:, length - 1][kept] / self.dynamics.representation.nominal_error
+                    if u.numel() >= 2:
+                        x = u - u.mean()
+                        y = err.square().mean(-1).sqrt()
+                        y = y - y.mean()
+                        denom = x.norm() * y.norm()
+                        if denom > 0:
+                            metrics[prefix + "uncertainty_error_pearson"] = float(x.dot(y) / denom)
                 for field, tag in (
                     ("position", "root_m"),
                     ("rotation", "rotation_rad"),
