@@ -20,13 +20,14 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.learners.policy_learner import 
     ActorCriticPolicyLearner as SuperMimicPolicyLearner,
 )
 
+from ...selection import CLIP_DIRECTIONS
 from ...tensor_math import quat_apply_inverse
 from .learner_utils import _capture_stream_and_pool
 from .pgmt_learner_utils import build_optimizers, hidden_matrices, optimize
 from .pgmt_survival import SurvivalReplay, survival_rows
 from .policy_learner import gae_returns
 
-WINDOW_CLIP_FAMILIES = 8
+WINDOW_CLIP_FAMILIES = len(CLIP_DIRECTIONS)
 WINDOW_CLIP_EPSILON = 1e-12
 # Context-relative thresholds: (family, level) cells and (motion, phase bin) cells.
 # Indices beyond the table are clamped into the last row/column.
@@ -34,7 +35,8 @@ WINDOW_CLIP_LEVELS = 10
 WINDOW_CLIP_MOTIONS = 256
 WINDOW_CLIP_PHASES = 1024
 WINDOW_CLIP_FRAME_HZ = 50  # replay ``frame`` advances one reference frame per 0.02 s control step
-WINDOW_CLIP_STAIRS = 2
+WINDOW_CLIP_STAIRS = CLIP_DIRECTIONS.index("stairs_up")  # also the pooled family ID
+WINDOW_CLIP_STAIRS_DOWN = CLIP_DIRECTIONS.index("stairs_down")
 WINDOW_CLIP_PHASE_PRIOR = 16.0  # pseudo-count that shrinks rarely seen (motion, phase) cells to b = 0
 
 
@@ -72,7 +74,10 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         self.window_clip_floor = torch.full((WINDOW_CLIP_FAMILIES, WINDOW_CLIP_LEVELS), float("-inf"), device=device)
         self.window_clip_phase_frames = max(1, round(cfg.window_clip_phase_seconds * WINDOW_CLIP_FRAME_HZ))
         if cfg.window_clip_dynamic:
-            self.window_clip_p85 = torch.zeros(WINDOW_CLIP_LEVELS - 5, device=device)
+            shape = (WINDOW_CLIP_LEVELS - 5,)
+            if cfg.window_clip_grouping == "direction":
+                shape = (2, *shape)
+            self.window_clip_p85 = torch.zeros(shape, device=device)
         self._window_clip = None
         super().__init__(policy.network, value, wm_env, cfg, device=str(next(value.parameters()).device))
         self.actor_optimizer, self.value_optimizer = self.actor_optimizers[0], self.critic_optimizers[0]
@@ -235,7 +240,8 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         initial_obs = observation["actor"]
         if clip:
             data = inputs["data"]
-            family = data["family"][:, 0].long().clamp(0, WINDOW_CLIP_FAMILIES - 1)
+            key = "clip_direction" if self.cfg.window_clip_grouping == "direction" else "family"
+            family = data[key][:, 0].long().clamp(0, WINDOW_CLIP_FAMILIES - 1)
             level = data["level"][:, 0].long().clamp(0, WINDOW_CLIP_LEVELS - 1)
             motion = data["motion"][:, 0].long().clamp(0, WINDOW_CLIP_MOTIONS - 1)
             phase = (data["frame"][:, 0].long() // self.window_clip_phase_frames).clamp(0, WINDOW_CLIP_PHASES - 1)
@@ -558,17 +564,32 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         return torch.where(median > 0, torch.maximum(mult * median, floor), torch.full_like(median, float("inf")))
 
     @staticmethod
-    def _stair_p85(sizes, cells):
+    def _stair_p85(sizes, cells, direction=None):
+        """Use the same level's pooled estimate when a direction has fewer than 96 global windows."""
         ids = torch.arange(5, WINDOW_CLIP_LEVELS, device=sizes.device)[:, None]
         matches = cells[None] == ids
-        values = torch.where(matches, sizes[None], torch.full_like(sizes[None], float("nan")))
-        p85 = values.nanquantile(0.85, dim=1)
-        return torch.where(matches.sum(1) >= 96, p85, 0.0)
+        if direction is not None:
+            matches = torch.stack(
+                (matches, matches & (direction == WINDOW_CLIP_STAIRS), matches & (direction == WINDOW_CLIP_STAIRS_DOWN))
+            )
+        p85 = torch.where(matches, sizes, float("nan")).nanquantile(0.85, dim=-1)
+        enough = matches.sum(-1) >= 96
+        if direction is None:
+            return torch.where(enough, p85, 0.0)
+        pooled = torch.where(enough[0], p85[0], 0.0)
+        return torch.where(enough[1:], p85[1:], pooled)
 
     @staticmethod
     def _raise_stair_threshold(threshold, family, level, p85):
-        group = torch.where(family == WINDOW_CLIP_STAIRS, level, -1)
-        floor = torch.where(group >= 5, p85[(group - 5).clamp_min(0)], 0.0)
+        stairs = family == WINDOW_CLIP_STAIRS
+        index = (level - 5).clamp_min(0)
+        if p85.ndim == 2:
+            down = family == WINDOW_CLIP_STAIRS_DOWN
+            stairs = stairs | down
+            estimate = p85[down.long(), index]
+        else:
+            estimate = p85[index]
+        floor = torch.where(stairs & (level >= 5), estimate, 0.0)
         return torch.maximum(threshold, torch.minimum(floor, 2 * threshold))
 
     def _window_clip_surrogate(self, actor_inputs, weighted_gradient):
@@ -639,17 +660,22 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             "WindowClip/clipped_fraction": clipped.float().mean(),
             "WindowClip/removed_energy": 1 - (weight.square() * energy).sum() / energy.sum().clamp_min(WINDOW_CLIP_EPSILON),
         }
-        for index in range(5):
-            stats[f"WindowClip/median_family{index}"] = previous[index].clone()
+        directional = self.cfg.window_clip_grouping == "direction"
+        names = CLIP_DIRECTIONS if directional else [f"family{i}" for i in range(5)]
+        for index, name in enumerate(names):
+            stats[f"WindowClip/median_{name}"] = previous[index].clone()
         if level is not None:
             stairs = family == WINDOW_CLIP_STAIRS
+            if directional:
+                stairs = stairs | (family == WINDOW_CLIP_STAIRS_DOWN)
             for name, mask in (("stairs_L0_4", stairs & (level < 5)), ("stairs_L5_9", stairs & (level >= 5))):
                 stats[f"WindowClip/clipped_fraction_{name}"] = (clipped & mask).float().sum() / mask.float().sum().clamp_min(1)
         if diagnostics is not None:
             hard = stairs & (level >= 5)
             midrisk = hard & batch["midrisk"].bool()
             if self.cfg.window_clip_dynamic:
-                self.window_clip_p85.copy_(self._stair_p85(norm, torch.where(stairs, level, -1)))
+                cells = torch.where(stairs, level, -1)
+                self.window_clip_p85.copy_(self._stair_p85(norm, cells, family if directional else None))
                 raised = batch["raised"]
                 stats["WindowClip/raised_fraction"] = raised.mean()
                 stats["WindowClip/raised_fraction_stairs_L5_9"] = raised.sum() / hard.sum().clamp_min(1)

@@ -17,6 +17,7 @@ from instinctlab.tasks.shadowing.pgmt.foot_rewards import FootContactRewards
 from instinctlab.tasks.shadowing.pgmt.heightfield import HeightField
 
 from ...models.restored_cnn import CnnActor
+from ...selection import CLIP_DIRECTIONS
 from ..actor_scan import ActorScan
 from ..config import DISTRIBUTED_CUDA_GRAPH_FLAGS, from_dict
 from ..distributed import world_size
@@ -247,6 +248,10 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             ).to(device)
         self.actor, self.normalizers, self.terrain, self.rewards = actor, normalizers, terrain, rewards
         self.context, self.command = context, command
+        self.clip_columns = None
+        if options.policy.window_clip_grouping == "direction":
+            rows = [CLIP_DIRECTIONS.index(name) for name in command.terrain.column_names]
+            self.clip_columns = torch.tensor(rows or [0], device=device, dtype=torch.uint8)
         object.__setattr__(representation, "terrain", terrain)
         initialize_shared_dynamics(dynamics, cfg["seed"] + options.seeds.world_model, native.cfg.decimation)
         if options.dynamics.foot_patch:
@@ -394,6 +399,10 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             episode_step=ordinary(native.episode_length_buf),
             **{key: ordinary(value) for key, value in self.mdp.placement().items()},
         )
+        if self.clip_columns is not None:
+            # Snapshot the actual tile before simulation/reset. The critic still consumes the original family.
+            column = self.command.terrain.actual_tile[:, 1].clamp(0, len(self.clip_columns) - 1)
+            record["clip_direction"] = ordinary(self.clip_columns[column])
         noise = (
             torch.randn(
                 self.env.num_envs, self.env.num_actions, device=self.device, generator=self.generators["collection"]

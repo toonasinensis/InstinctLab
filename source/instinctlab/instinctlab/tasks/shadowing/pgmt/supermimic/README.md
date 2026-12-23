@@ -61,7 +61,7 @@ original mjlab scripts and convergence equivalence require their own checks.
 
 ## Height187 training defaults
 
-`Instinct-PGMT-SuperMimic-G1-Newton-v0` uses Jin resets, prioritized imagined starts
+`Instinct-PGMT-SuperMimic-G1-Newton-v0` uses GPU6 resets, prioritized imagined starts
 and two independent randomizations. The sampling preset does not change DR.
 
 - The actor holds each scan for five control steps (10 Hz), refreshing on reset.
@@ -72,10 +72,10 @@ and two independent randomizations. The sampling preset does not change DR.
   and critic receive the 58 ratios. Action scales and actor input width stay fixed.
 
 Disable either component independently. To resume a pre-PriorStarts Jin checkpoint,
-use all three overrides together:
+use these overrides together:
 
 ```text
-agent.sampling_recipe=jin agent.actor_scan_dr.enabled=false env.events.randomize_actuator_gains=null
+agent.sampling_recipe=jin agent.supermimic.policy.window_clip_grouping=family agent.actor_scan_dr.enabled=false env.events.randomize_actuator_gains=null
 ```
 
 For older GPU2 or GPU6 runs without DR, use the corresponding sampling preset with
@@ -86,12 +86,12 @@ both DR overrides. Changing the gain setting changes the privileged input width.
 For the standard SuperMimic Height187 training task, choose one preset through
 `agent.sampling_recipe`. This changes sampling only. Dataset, seed and training length
 remain independent. Use the same preset and overrides on resume. For older checkpoints,
-also match the DR settings above.
+also match the DR settings above and set `agent.supermimic.policy.window_clip_grouping=family`.
 
 | Preset | Platform exterior probability | Real reset selection | Prioritized imagined starts |
 | --- | ---: | --- | --- |
-| `gpu6` | 0.30 | Direction and level, return bins with lead | yes |
-| `gpu2` (default) | 0 | Jin | yes |
+| `gpu6` (default) | 0.30 | Direction and level, return bins with lead | yes |
+| `gpu2` | 0 | Jin | yes |
 | `jin` | 0 | Family and level, motion failure history | no |
 
 Explicit CLI overrides take precedence. For example, to share uphill and downhill
@@ -302,8 +302,12 @@ comparing results across evaluator versions; the new default no longer selects t
 
 ## Height187 policy defaults
 
-Height187 SuperMimic uses L3b by default. Suffix clipping uses terrain family and level,
-with motion phase updates disabled. The previous batch's 75th percentile sets a floor,
+Standard Height187 suffix clipping groups by the actual terrain name and level
+at the replay start, independently of reset sampling. Uphill and downhill slopes and
+stairs have separate statistics. The critic keeps the original terrain families.
+For L5–L9 stairs, a direction with fewer than 96 windows across ranks uses the
+same level's pooled P85. Below 96 pooled windows there is no dynamic increase.
+Motion phase updates stay disabled. The previous batch's 75th percentile sets a floor,
 so a sudden jump can still clip more than 25% of a batch. The factor 0.5 scales only the
 actor gradient through the terminal value. The forward value and critic targets stay unchanged.
 

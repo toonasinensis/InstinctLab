@@ -33,7 +33,7 @@ class TerrainSamplingTests(unittest.TestCase):
         from instinctlab.utils.instinct_rl_cli import resolve_train_cfg
 
         for overrides, expected in [
-            ([], (True, "jin", 0.0)),
+            ([], (True, "direction", 0.3)),
             (["agent.sampling_recipe=gpu6"], (True, "direction", 0.3)),
             (["agent.sampling_recipe=jin"], (False, "jin", 0.0)),
             (["agent.sampling_recipe=gpu2"], (True, "jin", 0.0)),
@@ -61,19 +61,34 @@ class TerrainSamplingTests(unittest.TestCase):
 
         task = "Instinct-PGMT-SuperMimic-G1-Newton-v0"
         env, agent = resolve_train_cfg(task, [])
+        self.assertEqual(agent.sampling_recipe, "gpu6")
+        self.assertEqual(agent.supermimic["policy"]["window_clip_grouping"], "direction")
         self.assertEqual(agent.actor_scan_dr, dict(enabled=True, period_steps=5, offset_m=0.05, noise_m=0.03))
         self.assertEqual(env.events.randomize_actuator_gains.mode, "startup")
         env, agent = resolve_train_cfg(
             task,
             [
                 "agent.sampling_recipe=jin",
+                "agent.supermimic.policy.window_clip_grouping=family",
                 "agent.actor_scan_dr.enabled=false",
                 "env.events.randomize_actuator_gains=null",
             ],
         )
+        self.assertEqual(agent.supermimic["policy"]["window_clip_grouping"], "family")
         self.assertFalse(agent.prioritized_starts)
         self.assertFalse(agent.actor_scan_dr["enabled"])
         self.assertIsNone(env.events.randomize_actuator_gains)
+
+    def test_reset_and_clip_groupings_are_independent(self):
+        from instinctlab.utils.instinct_rl_cli import resolve_train_cfg
+
+        task = "Instinct-PGMT-SuperMimic-G1-Newton-v0"
+        _, agent = resolve_train_cfg(task, ["agent.supermimic.policy.window_clip_grouping=family"])
+        self.assertEqual(agent.terrain_return_sampling, "direction")
+        self.assertEqual(agent.supermimic["policy"]["window_clip_grouping"], "family")
+        _, agent = resolve_train_cfg(task, ["agent.terrain_return_sampling=family"])
+        self.assertEqual(agent.terrain_return_sampling, "family")
+        self.assertEqual(agent.supermimic["policy"]["window_clip_grouping"], "direction")
 
     def test_grouping_and_checkpoint(self):
         from instinctlab.tasks.shadowing.pgmt.supermimic.runners.terrain_sampling import (

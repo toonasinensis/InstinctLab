@@ -11,6 +11,7 @@ from tensordict import TensorDict
 from types import SimpleNamespace
 from torch import nn
 
+from instinctlab.tasks.shadowing.pgmt.selection import CLIP_DIRECTIONS
 from instinctlab.tasks.shadowing.pgmt.supermimic.config import PolicyLearnerCfg, SuperMimicCfg
 from instinctlab.tasks.shadowing.pgmt.supermimic.distributed import distributed_objective
 from instinctlab.tasks.shadowing.pgmt.supermimic.envs.pgmt_world_model_env import PGMTWorldModelEnv
@@ -558,6 +559,18 @@ def sparse_worker(rank, directory):
         norms = [torch.empty_like(norm) for _ in range(2)]
         dist.all_gather(norms, norm)
         torch.testing.assert_close(learner.window_clip_p85[3], torch.cat(norms).quantile(0.85))
+
+        # Both ranks have fewer than 96 windows per direction. Pool only after the global gather.
+        learner.cfg = replace(learner.cfg, window_clip_grouping="direction")
+        # Reset the EMA and dynamic floor to reproduce the dense reference's 0.002 threshold.
+        learner.window_clip_level.fill_(torch.tensor(0.0005).log())
+        learner.window_clip_p85 = torch.ones(2, 5)
+        batch = risk_batch(64, seed=42 + rank)
+        row = CLIP_DIRECTIONS.index(("stairs_up", "stairs_down")[rank])
+        batch["data", "clip_direction"] = torch.full((64, 1), row)
+        learner._train_batch(batch)
+        torch.testing.assert_close(grads(learner), expected / 2, rtol=1e-5, atol=1e-7)
+        torch.testing.assert_close(learner.window_clip_p85[:, 3], torch.cat(norms).quantile(0.85).expand(2))
     finally:
         dist.destroy_process_group()
 
@@ -611,6 +624,36 @@ class SparseClippingTests(unittest.TestCase):
         new = PolicyLearner._raise_stair_threshold(torch.ones(4), torch.tensor([2, 2, 2, 1]), levels, 3 * p85)
         torch.testing.assert_close(new, torch.tensor([1.0, 2.0, 1.0, 1.0]))
 
+    def test_directional_clipping_keeps_original_family(self):
+        learner = risk_learner(384, True, False)
+        learner.cfg = replace(learner.cfg, window_clip_grouping="direction", window_clip_max_fraction=0.25)
+        learner.window_clip_p85 = torch.zeros(2, 5)
+        batch = risk_batch(384)
+        names = ("stairs_up", "stairs_down", "slope_up", "slope_down")
+        rows = [CLIP_DIRECTIONS.index(name) for name in names]
+        batch["data", "clip_direction"] = torch.tensor(rows, dtype=torch.uint8).repeat_interleave(96)[:, None]
+        batch["data", "family"][192:] = 1
+        original = batch["data", "family"].clone()
+        stats = learner._train_batch(batch)
+        torch.testing.assert_close(batch["data", "family"], original)
+        self.assertEqual(int(learner.window_clip_level_seen.count_nonzero()), 4)
+        self.assertTrue(learner.window_clip_floor[rows, 8].isfinite().all())
+        for name in names:
+            self.assertIn(f"WindowClip/median_{name}", stats)
+        self.assertTrue((learner.window_clip_p85[:, 3] > 0).all())
+
+    def test_directional_stairs_use_same_level_fallback_only(self):
+        up, down = (CLIP_DIRECTIONS.index(name) for name in ("stairs_up", "stairs_down"))
+        cells = torch.tensor([5] * 192 + [6] * 128 + [7] * 95)
+        groups = torch.tensor([up] * 96 + [down] * 96 + [up] * 96 + [down] * 32 + [up] * 95)
+        sizes = torch.where(groups == up, 1.25, 3.0)
+        p85 = PolicyLearner._stair_p85(sizes, cells, groups)
+        torch.testing.assert_close(p85, torch.tensor([[1.25, 1.25, 0, 0, 0], [3.0, 3.0, 0, 0, 0]]))
+        raised = PolicyLearner._raise_stair_threshold(
+            torch.ones(4), torch.tensor([up, down, down, 1]), torch.tensor([5, 5, 4, 5]), p85
+        )
+        torch.testing.assert_close(raised, torch.tensor([1.25, 2.0, 1.0, 1.0]))
+
     def test_unclipped_split_matches_joint_gradient_and_targets(self):
         batch = risk_batch(128)
         joint = risk_learner(128, False, False)
@@ -647,7 +690,12 @@ class SparseClippingTests(unittest.TestCase):
 
     def test_invalid_options(self):
         policy = risk_learner(128, False, True).cfg
-        for changes in (dict(batch_size=33), dict(window_clip="exact"), dict(window_clip_soft=True)):
+        for changes in (
+            dict(batch_size=33),
+            dict(window_clip="exact"),
+            dict(window_clip_soft=True),
+            dict(window_clip_grouping="bad"),
+        ):
             with self.assertRaises(ValueError):
                 SuperMimicCfg(policy=replace(policy, **changes)).validate()
 

@@ -15,6 +15,10 @@ TERRAIN_FAMILIES = {
 }
 
 
+# Stable clip-table rows. Keep family IDs for unsplit groups and separate the downhill variants.
+CLIP_DIRECTIONS = ("flat", "slope_up", "stairs_up", "boxes", "rough", "stepping_stones", "slope_down", "stairs_down")
+
+
 def select_motion_files(files, names):
     """Select exact motion names in manifest order; None preserves the full manifest."""
     if names is None:

@@ -91,6 +91,7 @@ class PolicyLearnerCfg:
     # of window_clip_phase_seconds), moved at most window_clip_phase_rate (log units) per update; only outliers
     # within their own context are clipped.
     window_clip_threshold: str = "family"
+    window_clip_grouping: str = "family"  # terrain family or terrain name at the imagined start
     window_clip_phase_seconds: float = 1.0
     window_clip_phase_rate: float = 0.02
     # Smooth weight 1/sqrt(1 + (|g|/threshold)^2) instead of min(1, threshold/|g|).
@@ -236,6 +237,8 @@ class SuperMimicCfg:
             raise ValueError("Window gradient clipping does not support value-gradient updates")
         if self.policy.window_clip_mult <= 0 or not 0 <= self.policy.window_clip_decay < 1:
             raise ValueError("window_clip_mult must be positive and window_clip_decay in [0, 1)")
+        if self.policy.window_clip_grouping not in ("family", "direction"):
+            raise ValueError("policy.window_clip_grouping must be family or direction")
         if self.policy.window_clip_threshold not in ("family", "context"):
             raise ValueError("policy.window_clip_threshold must be family or context")
         if not 0 <= self.policy.window_clip_max_fraction < 1:

@@ -55,12 +55,13 @@ def full_recipe(*, l3b=True):
     )
 
 
-def height187_recipe():
+def height187_recipe(*, window_clip_grouping="family"):
     cfg = full_recipe()
     # NCCL graph capture requires this launch setting before process group creation.
     capture = int(os.getenv("WORLD_SIZE", "1")) > 1 and os.getenv("TORCH_NCCL_ASYNC_ERROR_HANDLING") == "0"
     return replace(
         cfg,
+        policy=replace(cfg.policy, window_clip_grouping=window_clip_grouping),
         dynamics=replace(cfg.dynamics, foot_patch=True),
         world_model=replace(
             cfg.world_model, wm_holdout=False, delayed_validation=True, validation_interval=500, validation_batch=1024
@@ -131,7 +132,8 @@ class G1PGMTSuperMimicCfg:
 class Height187SamplingCfg(G1PGMTSuperMimicCfg):
     """Sampling and actor scan settings for standard Height187 training."""
 
-    sampling_recipe: str = "gpu2"
+    sampling_recipe: str = "gpu6"
+    supermimic: dict = asdict(height187_recipe(window_clip_grouping="direction"))
     actor_scan_dr: dict = dict(enabled=True, period_steps=5, offset_m=0.05, noise_m=0.03)
     terrain_return_sampling: str | None = None
     return_sampler: dict = asdict(ReturnSamplerCfg())
