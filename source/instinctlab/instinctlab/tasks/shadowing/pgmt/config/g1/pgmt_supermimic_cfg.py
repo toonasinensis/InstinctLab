@@ -133,6 +133,8 @@ class G1PGMTSuperMimicCfg:
 class Height187SamplingCfg(G1PGMTSuperMimicCfg):
     """Sampling and actor scan settings for standard Height187 training."""
 
+    compact_foot_field: bool = False
+    single_stream_survival: bool = False
     sampling_recipe: str = "gpu6"
     supermimic: dict = asdict(height187_recipe(window_clip_grouping="direction"))
     actor_scan_dr: dict = dict(enabled=True, period_steps=5, offset_m=0.05, noise_m=0.03)
@@ -182,16 +184,9 @@ class D0B10Cfg(D0Cfg):
     depth: dict = asdict(D0Config("B10"))
 
 
-def _render_recipe():
-    recipe = height187_recipe(window_clip_grouping="direction")
-    execution = replace(recipe.execution, cuda_graph=False, distributed_actor_cuda_graph=False)
-    return replace(recipe, execution=execution)
-
-
 @configclass
 class D0C10Cfg(D0Cfg):
     depth: dict = asdict(D0Config("C10"))
-    supermimic: dict = asdict(_render_recipe())
 
 
 @configclass

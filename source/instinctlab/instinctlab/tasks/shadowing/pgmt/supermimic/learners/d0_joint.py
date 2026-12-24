@@ -98,6 +98,12 @@ def latent_mask(data, physical_mask):
     return physical_mask * observed * data["fresh"]
 
 
+def recent_targets(start_versions, successor_versions, current, limit):
+    # A starts from the cached first z. Only real successors supervise its open-loop predictions.
+    cutoff = current - limit
+    return (start_versions[..., :1] >= cutoff) & (successor_versions >= cutoff)
+
+
 class JointLearner(JointSteps, PGMTWorldModelLearner):
     training_fields = PGMTWorldModelLearner.training_fields + (
         "z",
@@ -106,7 +112,20 @@ class JointLearner(JointSteps, PGMTWorldModelLearner):
         "fresh",
         "image_valid",
         "next_image_valid",
+        "z_version",
+        "next_z_version",
     )
+    encoder_version = 0
+
+    def training_batches(self, replay, env_ids, generator):
+        batches = super().training_batches(replay, env_ids, generator)
+        batches["recent"] = recent_targets(
+            batches.pop("z_version"),
+            batches.pop("next_z_version"),
+            self.encoder_version,
+            self.dynamics.depth_cfg.max_latent_age,
+        )
+        return batches
 
     @torch.no_grad()
     def update_normalization(self, replay, env_ids, **kwargs):
@@ -125,14 +144,20 @@ class JointLearner(JointSteps, PGMTWorldModelLearner):
         result = self.predict(data, self.cfg.horizon)
         physical, bce = self.prediction_loss(result, data)
         weights = latent_mask(data, result["mask"])
+        stale = (weights * ~data["recent"]).sum() / weights.sum().clamp_min(1)
+        weights = weights * data["recent"]
         error = (result["auxiliary_states"] - data["next_z"].detach().float()).square().mean(-1)
         mse = (weights * error).sum() / weights.sum().clamp_min(1)
         normalized = mse / self.dynamics.z_norm.std().square().mean().clamp_min(1e-6)
         loss = physical + self.dynamics.depth_cfg.latent_weight * normalized
-        return loss, torch.stack((bce, mse.detach(), weights.sum()))
+        return loss, torch.stack((bce, mse.detach(), weights.sum(), stale))
 
     def _batch_loss(self, td):
         return self.loss_forward(td.to_dict())
 
     def _summarize(self, stats, norms):
-        return super()._summarize(stats, norms) | {"Depth/joint_mse": stats[-1][2], "Depth/fresh_targets": stats[-1][3]}
+        return super()._summarize(stats, norms) | {
+            "Depth/joint_mse": stats[-1][2],
+            "Depth/fresh_targets": stats[-1][3],
+            "Depth/stale_fraction": stats[-1][4],
+        }

@@ -1,5 +1,6 @@
 """One optical model for collection and C10. The caller supplies the actual or imagined G1 state."""
 
+import math
 import numpy as np
 import torch
 import xml.etree.ElementTree as ET
@@ -44,9 +45,15 @@ def _rays(
     out: wp.array3d(dtype=wp.int16),
     self_mask: wp.array3d(dtype=wp.bool),
     include_robot: bool,
+    fx: float,
+    fy: float,
 ):
     i, row, col = wp.tid()
-    ray = wp.normalize(wp.vec3((float(col) - 31.5) / 32.0, (23.5 - float(row)) / 41.56921938, -1.0))
+    ray = wp.normalize(
+        wp.vec3(
+            (float(col) - 0.5 * float(out.shape[2] - 1)) / fx, (0.5 * float(out.shape[1] - 1) - float(row)) / fy, -1.0
+        )
+    )
     cam = cameras[i]
     direction = wp.transform_vector(cam, ray)
     near = float(0.1)
@@ -96,7 +103,11 @@ def visuals(urdf):
 
 
 class DepthRenderer:
-    def __init__(self, urdf, joint_names, ground, device):
+    def __init__(self, urdf, joint_names, ground, device, *, legacy=False):
+        # Only trace retained pixel centres. Cropping leaves the original focal lengths unchanged.
+        self.shape = (48, 64) if legacy else (32, 48)
+        self.fx = 32.0 if legacy else 32 / math.tan(math.radians(87 / 2))
+        self.fy = 41.56921938 if legacy else 18 / math.tan(math.radians(58 / 2))
         self.ground = ground
         self.device = device = str(device)
         mount = head_camera_mount(urdf)
@@ -128,40 +139,49 @@ class DepthRenderer:
     @torch.no_grad()
     def __call__(self, state, *, include_robot=True, with_mask=False):
         n, m = len(state), len(self.meshes)
-        raw = torch.empty(n, 48, 64, device=state.device, dtype=torch.int16)
+        raw = torch.empty(n, *self.shape, device=state.device, dtype=torch.int16)
         mask = torch.empty_like(raw, dtype=torch.bool)
         if n:
-            with wp.ScopedStream(wp.stream_from_torch(torch.cuda.current_stream(state.device))):
-                poses = wp.empty((n, len(self.tree[0])), dtype=wp.transform, device=self.device)
-                cameras = wp.empty(n, dtype=wp.transform, device=self.device)
-                local = wp.empty((n, m), dtype=wp.transform, device=self.device)
-                relative = wp.empty((n, m), dtype=wp.vec3, device=self.device)
-                roots = [
-                    wp.from_torch(state[:, :3], dtype=wp.vec3),
-                    wp.from_torch(state[:, 3:7], dtype=wp.quat),
-                    wp.from_torch(state[:, 13:42]),
-                ]
-                wp.launch(_link_poses, dim=n, inputs=[*roots, *self.tree, poses], device=self.device)
-                wp.launch(
-                    _camera,
-                    dim=(n, m),
-                    inputs=[poses, self.torso, self.mount, cameras, self.links, self.centers, local, relative],
-                    device=self.device,
+            # Torch owns the workspaces, including in the graph's private pool.
+            stream = wp.stream_from_torch(torch.cuda.current_stream(state.device))
+
+            def storage(*shape, dtype=wp.transform):
+                return wp.from_torch(
+                    state.new_empty((*shape, 3 if dtype == wp.vec3 else 7), dtype=torch.float32), dtype=dtype
                 )
-                wp.launch(
-                    _rays,
-                    dim=raw.shape,
-                    inputs=[
-                        self.ground.id,
-                        self.ids,
-                        self.radii2,
-                        cameras,
-                        local,
-                        relative,
-                        wp.from_torch(raw),
-                        wp.from_torch(mask),
-                        include_robot,
-                    ],
-                    device=self.device,
-                )
+
+            poses = storage(n, len(self.tree[0]))
+            cameras = storage(n)
+            local = storage(n, m)
+            relative = storage(n, m, dtype=wp.vec3)
+            roots = [
+                wp.from_torch(state[:, :3], dtype=wp.vec3),
+                wp.from_torch(state[:, 3:7], dtype=wp.quat),
+                wp.from_torch(state[:, 13:42]),
+            ]
+            wp.launch(_link_poses, dim=n, inputs=[*roots, *self.tree, poses], stream=stream)
+            wp.launch(
+                _camera,
+                dim=(n, m),
+                inputs=[poses, self.torso, self.mount, cameras, self.links, self.centers, local, relative],
+                stream=stream,
+            )
+            wp.launch(
+                _rays,
+                dim=raw.shape,
+                inputs=[
+                    self.ground.id,
+                    self.ids,
+                    self.radii2,
+                    cameras,
+                    local,
+                    relative,
+                    wp.from_torch(raw),
+                    wp.from_torch(mask),
+                    include_robot,
+                    self.fx,
+                    self.fy,
+                ],
+                stream=stream,
+            )
         return (raw, mask) if with_mask else raw

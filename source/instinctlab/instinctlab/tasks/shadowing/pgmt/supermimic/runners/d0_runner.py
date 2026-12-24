@@ -28,17 +28,18 @@ class D0Runner(PGMTSuperMimicRunner):
         torch.backends.cudnn.benchmark = False
         if abs(env.unwrapped.step_dt - 0.02) > 1e-6:
             raise ValueError("D0 requires 50 Hz control")
-        if self.depth.mode == "C" and self._capture_actor:
-            raise ValueError("C10 uses dynamic batches and requires eager actor scheduling")
         urdf = self.command.reference.cfg.robot_model_path
         self.mount = head_camera_mount(urdf)
         self.renderer = DepthRenderer(urdf, self.command.robot.joint_names, self.command.terrain.mesh, self.device)
         with torch.random.fork_rng(devices=[self.device]):
             torch.manual_seed(train_cfg["seed"] + 71527)
-            self.visual = VisualLearner(self.depth, self.device)
+            self.visual = VisualLearner(
+                self.depth, self.device, capture=self._capture_actor and self.device.type == "cuda"
+            )
         self.wm_env.renderer, self.wm_env.visual = self.renderer, self.visual
         self.generators["depth"] = torch.Generator(device=self.device).manual_seed(train_cfg["seed"] + self.rank + 8137)
         n = len(self.ids)
+        self.z_sums = torch.zeros(129, device=self.device)
         self.frames = FrameReplay(n, self.depth, self.device)
         self.held = torch.zeros(n, 64, dtype=torch.half, device=self.device)
         self.valid = torch.zeros(n, dtype=torch.bool, device=self.device)
@@ -80,6 +81,10 @@ class D0Runner(PGMTSuperMimicRunner):
             )
             self.held[group] = self.visual.encode(image).half()
             self.valid[group] = (image > 0).any((1, 2))
+            z = torch.where(self.valid[group, None], self.held[group].float(), 0.0)
+            self.z_sums[:64].add_(z.sum(0))
+            self.z_sums[64:128].add_(z.square().sum(0))
+            self.z_sums[-1].add_(self.valid[group].sum())
             self.version[group] = self.visual.version
 
     def collection_actor_input(self, state, record):
@@ -102,20 +107,36 @@ class D0Runner(PGMTSuperMimicRunner):
                 fresh=ordinary(self.due),
             )
 
+    def _finish_collection(self):
+        super()._finish_collection()
+        self.policy.network.height_encoder.update(self.z_sums)
+
     def _sample_wm_batches(self):
         eligible = self.options.world_model.training_ids(self.ids)
         self.depth_metrics = self.visual.update(self.frames, eligible, self.generators["depth"])
+        self.depth_metrics["Depth/actor_z_std"] = self.policy.network.height_encoder.std.mean()
+        if self.depth.mode == "A":
+            self.world_model_learner.encoder_version = self.visual.version
         if self.learner_round % 100 == 0:
             self.depth_metrics.update(self.probes.measure(self))
         return super()._sample_wm_batches()
 
     def _combine_metrics(self, metrics, wm, policy):
+        if self.depth.mode == "C" and hasattr(self.wm_env, "graph_overflow"):
+            self.depth_metrics["Depth/phase_overflow"] = float(self.wm_env.graph_overflow)
+            self.depth_metrics["Depth/max_phase_batch"] = self.wm_env.max_phase_batch
         return super()._combine_metrics(metrics, wm, policy) | self.depth_metrics
 
     def checkpoint_extra_contract(self):
         return super().checkpoint_extra_contract() | dict(
-            depth=asdict(self.depth), camera=self.mount, depth_schema="d0-elu-mm-48x64-e0-v1"
+            depth=asdict(self.depth),
+            camera=self.mount | dict(fov_deg=(87, 58), resolution=(64, 36), crop_xy=(8, 2), far_m=2.5),
+            depth_schema="d0-elu-mm-32x48-e0-v2",
         )
+
+    def _cleanup(self):
+        self.visual.reset_graph()
+        super()._cleanup()
 
     def save(self, path):
         pgmt_checkpoint.save(self, path, depth=self.visual.state_dict())
@@ -130,6 +151,7 @@ class D0Runner(PGMTSuperMimicRunner):
         self.frames.count.zero_()
         self.frames.episode.zero_()
         self.probes.steps = 0
+        self.z_sums.zero_()
         self.held.zero_()
         self.valid.zero_()
         self.version.zero_()
@@ -143,7 +165,7 @@ class DriftProbes:
     def __init__(self, capacity, width, device):
         self.steps, self.capacity = 0, capacity
         self.ids = torch.arange(width, device=device)
-        self.raw = torch.empty(capacity, width, 48, 64, device=device, dtype=torch.int16)
+        self.raw = torch.empty(capacity, width, 32, 48, device=device, dtype=torch.int16)
         self.versions = torch.empty(capacity, width, device=device, dtype=torch.int32)
         self.z = torch.empty(capacity, width, 64, device=device, dtype=torch.float16)
         self.obs = torch.empty(capacity, width, 1678, device=device)

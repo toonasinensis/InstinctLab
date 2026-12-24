@@ -168,6 +168,41 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             self.scan_inputs = inputs["scan"]
             self.held_scan = self.actor_scan.rollout(self.scan_inputs, self.state, 0, None)
 
+    def release_rollout(self):
+        """Drop per-iteration references before allocating a CUDA Graph private pool."""
+        for name in (
+            "data",
+            "contexts",
+            "proprio_noise",
+            "observation_noise",
+            "critic_features",
+            "current_features",
+            "actions",
+            "previous_actions",
+            "states",
+            "supports",
+            "logits",
+            "observation",
+            "history",
+            "state",
+            "support",
+            "previous_action",
+            "aux_state",
+            "rep_state",
+            "joint_state",
+            "last_actions",
+            "scan_inputs",
+            "held_scan",
+            "visual_path",
+            "latent",
+            "sim_ctx",
+            "valid",
+            "ids",
+            "phase",
+            "groups",
+        ):
+            self.__dict__.pop(name, None)
+
     def _unpack_initial_states(self, inputs):
         state = inputs["data", "state"][:, 0].contiguous()
         return self.representation.extract_aux_state(state), self.representation.represent(state)

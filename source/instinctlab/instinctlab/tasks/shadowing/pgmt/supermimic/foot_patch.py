@@ -2,7 +2,78 @@
 
 import torch
 
+import warp as wp
+
 from isaaclab.utils.math import matrix_from_quat
+
+
+@wp.func
+def _tap(heights: wp.array2d(dtype=wp.int16), x: int, y: int):
+    if 0 <= x and x < heights.shape[1] and 0 <= y and y < heights.shape[0]:
+        return float(heights[y, x])
+    return 0.0
+
+
+@wp.kernel
+def _sample_short(heights: wp.array2d(dtype=wp.int16), grid: wp.array(dtype=wp.vec2), out: wp.array(dtype=float)):
+    i = wp.tid()
+    u = ((grid[i][0] + 1.0) * 0.5) * float(heights.shape[1] - 1)
+    v = ((grid[i][1] + 1.0) * 0.5) * float(heights.shape[0] - 1)
+    x, y = int(wp.floor(u)), int(wp.floor(v))
+    a = wp.lerp(_tap(heights, x, y), _tap(heights, x + 1, y), u - float(x))
+    b = wp.lerp(_tap(heights, x, y + 1), _tap(heights, x + 1, y + 1), u - float(x))
+    out[i] = wp.lerp(a, b, v - float(y))
+
+
+@torch.library.custom_op("instinctlab::pgmt_short_foot", mutates_args=(), device_types="cuda")
+def _sample_cuda(heights: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+    # Keep the grid materialized at FP32 like the cuDNN reference. No XY gradient by design.
+    result = grid.new_empty(grid.shape[:-1])
+    wp.launch(
+        _sample_short,
+        dim=result.numel(),
+        inputs=[
+            wp.from_torch(heights[0, 0]),
+            wp.from_torch(grid.reshape(-1, 2).contiguous(), dtype=wp.vec2),
+            wp.from_torch(result.flatten()),
+        ],
+        stream=wp.stream_from_torch(torch.cuda.current_stream(grid.device)),
+    )
+    return result
+
+
+@_sample_cuda.register_fake
+def _fake_sample(heights, grid):
+    return grid.new_empty(grid.shape[:-1])
+
+
+class CompactFootField:
+    """Quarter-mm storage, only for the detached XY queries used by FootPatch."""
+
+    resolution = 0.01
+    units = 4000.0
+
+    def __init__(self, source):
+        if source.resolution != self.resolution or source.smooth_heights is not None:
+            raise ValueError("Compact storage is only for the unfiltered 1 cm foot raster")
+        self.origin, self.extent = source.origin, source.extent
+        # Never saturate a modified terrain silently. Bound workspace while packing.
+        lo, hi = torch.aminmax(source.heights)
+        if not bool((lo >= -32768 / self.units) & (hi <= 32767 / self.units)):
+            raise ValueError("Terrain exceeds signed 16-bit range, disable compact_foot_field")
+        self.heights = torch.empty_like(source.heights, dtype=torch.int16)
+        for src, dst in zip(source.heights.flatten().split(2**22), self.heights.flatten().split(2**22), strict=True):
+            dst.copy_((src * self.units).round())
+
+    def query(self, xy):
+        # Match grid_sample(align_corners=True, padding_mode="zeros") including border taps.
+        grid = 2 * (xy - self.origin) / self.extent - 1
+        if grid.is_cuda:
+            value = _sample_cuda(self.heights, grid)
+        else:
+            value = torch.nn.functional.grid_sample(self.heights.float(), grid.reshape(1, 1, -1, 2), align_corners=True)
+            value = value.reshape(xy.shape[:-1])
+        return value / self.units, (grid.abs() <= 1).all(-1)
 
 
 class FootPatch:

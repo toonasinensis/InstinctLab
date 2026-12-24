@@ -4,14 +4,16 @@ import copy
 import torch
 import torch.distributed as dist
 from dataclasses import dataclass
+from tensordict import TensorDict
 from torch import nn
 from torch.nn import functional as F
 
 from ...models.restored_cnn import CnnActor
 from ...tensor_math import yaw_angle
 from ..config import OptimizerCfg
-from ..distributed import distributed_objective
-from ..learners.pgmt_learner_utils import build_optimizers, hidden_matrices, optimize
+from ..distributed import DDP_CAPTURE_WARMUP, distributed_objective, world_size
+from ..learners.learner_utils import _capture_stream_and_pool, graph_state
+from ..learners.pgmt_learner_utils import CapturedUpdate, build_optimizers, hidden_matrices, optimize
 from .depth_latent import mlp
 from .pgmt_perception import PGMTDepthEncoder
 
@@ -19,7 +21,8 @@ from .pgmt_perception import PGMTDepthEncoder
 @dataclass(frozen=True)
 class D0Config:
     variant: str
-    frames: int = 48
+    frames: int = 32
+    max_latent_age: int = 100
     batch: int = 512
     updates: int = 10
     ema: float = 0.99
@@ -31,7 +34,11 @@ class D0Config:
     def __post_init__(self):
         if self.variant not in ("A50", "A10", "B50", "B10", "C10"):
             raise ValueError(self.variant)
-        if min(self.frames, self.batch, self.updates, self.chunk, self.lr) <= 0 or not 0 <= self.ema < 1:
+        if (
+            self.max_latent_age < 0
+            or min(self.frames, self.batch, self.updates, self.chunk, self.lr) <= 0
+            or not 0 <= self.ema < 1
+        ):
             raise ValueError("Invalid D0 training configuration")
 
     @property
@@ -46,14 +53,18 @@ class D0Config:
 class DepthInput(nn.Module):
     """Z16 with device scale in metres. Replay stores the bounded mm range in signed shorts."""
 
-    def __init__(self):
+    def __init__(self, legacy=False):
         super().__init__()
+        self.legacy = legacy
         taps = torch.arange(-1, 2).float().square().mul(-0.5).softmax(0)
         self.register_buffer("kernel", torch.outer(taps, taps)[None, None])
 
     def forward(self, raw, scale=0.001):
-        if raw.ndim != 3 or raw.shape[1:] != (48, 64):
-            raise ValueError("Expected [N,48,64] optical depth")
+        if not self.legacy and raw.ndim == 3 and raw.shape[1:] == (36, 64):
+            raw = raw[:, 2:-2, 8:-8]
+        shape = (48, 64) if self.legacy else (32, 48)
+        if raw.ndim != 3 or raw.shape[1:] != shape:
+            raise ValueError(f"Expected [N,{shape[0]},{shape[1]}] optical depth")
         d = raw.float()[:, None] * scale
         d = torch.where((d > 0) & torch.isfinite(d), d.clamp_max(2.5), 2.5)
         blurred = F.conv2d(F.pad(d, (1,) * 4, mode="reflect"), self.kernel)
@@ -61,16 +72,37 @@ class DepthInput(nn.Module):
 
 
 class _DetachedLatent(nn.Module):
+    def __init__(self, legacy=False):
+        super().__init__()
+        self.register_buffer("mean", torch.zeros(64), persistent=not legacy)
+        self.register_buffer("std", torch.ones(64), persistent=not legacy)
+        self.register_buffer("initialized", torch.tensor(False), persistent=not legacy)
+
+    @torch.no_grad()
+    def update(self, sums):
+        # Reduce the count too. A rank with no valid observations must participate.
+        if dist.is_initialized():
+            dist.all_reduce(sums)
+        count = sums[-1]
+        mean = sums[:64] / count.clamp_min(1)
+        var = (sums[64:128] / count.clamp_min(1) - mean.square()).clamp_min(0)
+        rate = torch.where(self.initialized, 0.01, 1.0) * (count > 0)
+        var = torch.lerp(self.std.square(), var, rate) + rate * (1 - rate) * (mean - self.mean).square()
+        self.mean.lerp_(mean, rate)
+        self.std.copy_(var.clamp_min(1e-4).sqrt())
+        self.initialized.logical_or_(count > 0)
+        sums.zero_()
+
     def forward(self, z):
         if z.shape[-1] != 64:
             raise ValueError("D0 actor only accepts z64")
-        return z.detach()
+        return (z.detach() - self.mean) / self.std
 
 
 class D0Actor(CnnActor):
-    def __init__(self, num_actions=29, **kwargs):
+    def __init__(self, num_actions=29, legacy=False, **kwargs):
         super().__init__(num_actions, **kwargs)
-        self.height_encoder = _DetachedLatent()
+        self.height_encoder = _DetachedLatent(legacy)
 
     def inputs(self, observation):
         if observation.shape[-1] != self.observation_width:
@@ -102,7 +134,7 @@ class FrameReplay:
         def storage(width, dtype):
             return torch.empty((cfg.frames, n, *width), dtype=dtype, device=device)
 
-        self.image = storage((48, 64), torch.int16)
+        self.image = storage((32, 48), torch.int16)
         self.height = storage((187,), torch.float16)
         self.mask = storage((187,), torch.bool)
         self.pose = storage((219,), torch.float16) if cfg.mode == "B" else None
@@ -163,21 +195,42 @@ class Representation(nn.Module):
 class VisualLearner:
     """Disjoint optimizer, DDP reducer and clipping for E0 and direct B. No policy gradients."""
 
-    def __init__(self, cfg, device):
+    def __init__(self, cfg, device, *, capture=False):
         self.cfg = cfg
+        stream = _capture_stream_and_pool(torch.device(device))[0] if capture else None
         self.pre = DepthInput().to(device)
         self.online = Representation().to(device)
         self.opt = OptimizerCfg(kind="muon", lr=cfg.lr)
         matrices = [self.online.encoder.projection[0].weight, *hidden_matrices(self.online.decoder)]
         self.optimizer = build_optimizers(self.online, matrices, self.opt)
-        self.reconstruct = distributed_objective(self.online, self._reconstruct)
+        self.reconstruct = distributed_objective(self.online, self._reconstruct, capture_stream=stream)
         self.target = copy.deepcopy(self.online.encoder).eval().requires_grad_(False)
         self.version = 0
         self.predictor = None
         if cfg.mode == "B":
             self.predictor = mlp(219, (512, 256), 64).to(device)
-            self.direct = distributed_objective(self.predictor, self._direct)
+            self.direct = distributed_objective(self.predictor, self._direct, capture_stream=stream)
             self.direct_optimizer = build_optimizers(self.predictor, hidden_matrices(self.predictor), self.opt)
+
+        self.captured_step = None
+        if capture:
+            self.captured_step = CapturedUpdate(
+                self._step, self._graph_state, DDP_CAPTURE_WARMUP if world_size() > 1 else 3
+            )
+            # This graph can run 0..N times before WM. It cannot share its pool with the ordered WM/actor/critic graphs.
+            self.captured_step.private_pool = True
+
+    def _graph_state(self):
+        modules = [self.online, self.target, self.pre]
+        optimizers = list(self.optimizer.optimizers)
+        if self.predictor is not None:
+            modules.append(self.predictor)
+            optimizers.extend(self.direct_optimizer.optimizers)
+        return graph_state(modules, optimizers)
+
+    def reset_graph(self):
+        if self.captured_step is not None:
+            self.captured_step.reset()
 
     def amp(self, x):
         return torch.autocast("cuda", dtype=torch.bfloat16, enabled=x.is_cuda and self.cfg.bf16)
@@ -198,6 +251,18 @@ class VisualLearner:
             prediction = self.predictor(pose)
         return torch.where(valid[:, None], prediction.float() - target, 0).square().mean(-1).sum()
 
+    def _step(self, data):
+        x, valid, count = self.pre(data["image"]), data["valid"], data["count"]
+        loss = self.reconstruct(x, data["height"], valid) / count[0]
+        norm = optimize(self.optimizer, loss, list(self.online.parameters()), self.opt)
+        b_loss = loss.new_zeros(())
+        if self.predictor is not None and "pose" in data:
+            with torch.no_grad(), self.amp(x):
+                z = self.target(x).float()
+            b_loss = self.direct(data["pose"], z, valid.all(1)) / count[1]
+            optimize(self.direct_optimizer, b_loss, list(self.predictor.parameters()), self.opt)
+        return {"stats": torch.stack((loss.detach(), norm, b_loss.detach()))}
+
     def update(self, replay, eligible, generator):
         cfg = self.cfg
         ids = eligible[
@@ -213,16 +278,13 @@ class VisualLearner:
         for (image, height, valid, pose), count, (has_height, has_pose) in zip(batches, counts, active, strict=True):
             if not has_height:
                 continue
-            x = self.pre(image)
-            loss = self.reconstruct(x, height, valid) / count[0]
-            norm = optimize(self.optimizer, loss, list(self.online.parameters()), self.opt)
-            b_loss = loss.new_zeros(())
+            data = dict(image=image, height=height, valid=valid, count=count)
             if self.predictor is not None and has_pose:
-                with torch.no_grad(), self.amp(x):
-                    z = self.target(x).float()
-                b_loss = self.direct(pose, z, valid.all(1)) / count[1]
-                optimize(self.direct_optimizer, b_loss, list(self.predictor.parameters()), self.opt)
-            stats.append(torch.stack((loss.detach(), norm, b_loss.detach())))
+                data["pose"] = pose
+            if self.captured_step is None or (self.predictor is not None and not has_pose):
+                stats.append(self._step(data)["stats"])
+            else:
+                stats.append(self.captured_step(TensorDict(data, batch_size=[]))["stats"].clone())
         if not stats:
             return {"Depth/updates": 0.0}
         with torch.no_grad():
@@ -232,6 +294,7 @@ class VisualLearner:
         mse, norm, direct = torch.stack(stats).mean(0)
         return {
             "Depth/updates": float(len(stats)),
+            "Depth/visual_graph": float(self.captured_step is not None and self.captured_step.captured),
             "Depth/height_mse": mse,
             "Depth/grad": norm,
             "Depth/direct_mse": direct,
@@ -250,6 +313,7 @@ class VisualLearner:
         return data
 
     def load_state_dict(self, data):
+        self.reset_graph()
         for name in ("online", "target", "optimizer", "predictor", "direct_optimizer"):
             module = getattr(self, name, None)
             if module is not None:

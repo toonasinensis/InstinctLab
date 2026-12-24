@@ -23,8 +23,64 @@ def memory(tag):
         tag,
         "MiB used, reserved, other",
         *[int(x / 2**20) for x in (total - free, reserved, total - free - reserved)],
-        flush=True
+        flush=True,
     )
+
+
+def check_foot_field(runner):
+    """Compare both representations on the actual generated terrain, before any model update."""
+    from instinctlab.tasks.shadowing.pgmt.supermimic.foot_patch import CompactFootField, FootPatch
+
+    patch = runner._dynamics.foot_patch
+    source = patch.field
+    field = CompactFootField(source)
+    compact = FootPatch(runner.rewards.support_kinematics, field)
+    device = source.heights.device
+    errors = []
+    for a, b in zip(source.heights.flatten().split(2**22), field.heights.flatten().split(2**22), strict=True):
+        delta = a - b.float() / field.units
+        errors.append(torch.stack((delta.abs().amax(), delta.square().sum())))
+    peak, sq = torch.stack(errors).unbind(1)
+    print(
+        "nodes",
+        source.heights.shape,
+        "min/max (m)",
+        torch.aminmax(source.heights),
+        "max/rms mm",
+        peak.max().item() * 1000,
+        (sq.sum() / source.heights.numel()).sqrt().item() * 1000,
+    )
+    assert peak.max().item() < 0.000126
+    state = runner.rewards.state().detach()
+    state = state.repeat(4096 // len(state), 1).requires_grad_(True)
+    noise = torch.randn(len(state), 70, device=device)
+
+    def compare(name, a, b):
+        err = (a - b).detach().abs().flatten() * 1000
+        print(
+            name,
+            "max/p99/rms mm",
+            err.max().item(),
+            torch.quantile(err, 0.99).item(),
+            err.square().mean().sqrt().item(),
+        )
+        assert err.max() < 0.13
+
+    xy = source.origin + source.extent * torch.rand(16384, 70, 2, device=device)
+    for compiled in (False, True):
+
+        def call(fn):
+            return torch.compile(fn, fullgraph=True, dynamic=False) if compiled else fn
+
+        a, valid = call(source.query)(xy)
+        b, valid2 = call(field.query)(xy)
+        assert torch.equal(valid, valid2)
+        compare(f"query compiled={compiled}", a, b)
+        a, b = call(patch)(state), call(compact)(state)
+        compare(f"patch compiled={compiled}", a, b)
+        g1, g2 = (torch.autograd.grad((x * noise).sum(), state)[0] for x in (a, b))
+        print("state gradient max abs", (g1 - g2).abs().max().item())
+        torch.testing.assert_close(g1, g2, atol=1e-5, rtol=1e-5)
 
 
 def probe_camera(runner):
@@ -77,6 +133,9 @@ def main():
             )
             runner._before_iteration(False)
             memory("runner")
+            if os.environ.get("PGMT_CHECK_FOOT_FIELD"):
+                check_foot_field(runner)
+                return
             if hasattr(runner, "visual"):
                 probe_camera(runner)
             for steps in (5, 15, 15):

@@ -103,6 +103,7 @@ class CapturedUpdate:
         self._graph: torch.cuda.CUDAGraph | None = None
         self._identity: list[int] = []
         self._outputs: dict[str, torch.Tensor] = {}
+        self.private_pool = False
 
     def __call__(self, inputs: TensorDict) -> dict[str, torch.Tensor]:
         state = self._state()
@@ -123,7 +124,7 @@ class CapturedUpdate:
                 return outputs
             if self._graph is None:
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, pool=pool, stream=stream):
+                with torch.cuda.graph(graph, pool=None if self.private_pool else pool, stream=stream):
                     self._outputs = self._fn(self._inputs)
                 self._graph, self._identity = graph, _identity(self._state())
             elif _identity(state) != self._identity:

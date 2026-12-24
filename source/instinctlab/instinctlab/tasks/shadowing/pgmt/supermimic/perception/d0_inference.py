@@ -8,17 +8,18 @@ from .pgmt_perception import PGMTDepthEncoder
 
 
 class D0Inference(nn.Module):
-    def __init__(self, policy, encoder, cfg, native=None, renderer=None):
+    def __init__(self, policy, encoder, cfg, native=None, renderer=None, *, legacy=False):
         super().__init__()
         self.policy, self.encoder, self.cfg = policy, encoder, cfg
-        self.pre = DepthInput().to(next(encoder.parameters()).device)
+        self.pre = DepthInput(legacy).to(next(encoder.parameters()).device)
         self.native, self.renderer = native, renderer
         self.held = None
 
     @classmethod
     def from_checkpoint(cls, policy, saved, device, native=None):
         contract = saved["supermimic"]["contract"]
-        if contract["depth_schema"] != "d0-elu-mm-48x64-e0-v1":
+        legacy = contract["depth_schema"] == "d0-elu-mm-48x64-e0-v1"
+        if not legacy and contract["depth_schema"] != "d0-elu-mm-32x48-e0-v2":
             raise ValueError("Unsupported depth input contract")
         encoder = PGMTDepthEncoder().to(device).eval().requires_grad_(False)
         encoder.load_state_dict(saved["depth"]["target"])
@@ -28,9 +29,9 @@ class D0Inference(nn.Module):
 
             cmd = native.command_manager.get_term("motion")
             renderer = DepthRenderer(
-                cmd.reference.cfg.robot_model_path, cmd.robot.joint_names, cmd.terrain.mesh, device
+                cmd.reference.cfg.robot_model_path, cmd.robot.joint_names, cmd.terrain.mesh, device, legacy=legacy
             )
-        return cls(policy, encoder, D0Config(**contract["depth"]), native, renderer).eval()
+        return cls(policy, encoder, D0Config(**contract["depth"]), native, renderer, legacy=legacy).eval()
 
     @torch.no_grad()
     def encode(self, raw, scale=0.001):

@@ -22,7 +22,7 @@ from ..actor_scan import ActorScan
 from ..config import DISTRIBUTED_CUDA_GRAPH_FLAGS, from_dict
 from ..distributed import world_size
 from ..envs.pgmt_world_model_env import PGMTWorldModelEnv
-from ..foot_patch import FootPatch
+from ..foot_patch import CompactFootField, FootPatch
 from ..layouts import RobotLayout
 from ..learners.pgmt_delayed_validation import DelayedValidation
 from ..learners.pgmt_learner_utils import compile_function, set_learning_rate
@@ -259,6 +259,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             if scan_width != 187 or type(dynamics) is not PGMTDynamics:
                 raise ValueError("Foot patch requires the Height187 state-based world model")
             fine = HeightField.from_context(command.terrain, FootPatch.resolution).to(device)
+            if cfg.get("compact_foot_field", False):
+                fine = CompactFootField(fine)
             dynamics.enable_foot_patch(FootPatch(rewards.support_kinematics, fine), cfg["seed"])
         return WorldModel(representation, dynamics, sim_context, command.reference.cfg.num_frames, env.num_actions)
 
@@ -327,6 +329,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             self.generators["critic"],
             self.generators["gradient"],
         )
+        if cfg.get("single_stream_survival") and hasattr(self.policy_learner, "survival_replay"):
+            self.policy_learner.survival_replay.stream = None
         if options.execution.compile != "none":
             policy.network.action_from_inputs = compile_function(policy.network.action_from_inputs, True)
             self._compile_dynamics(dynamics)
@@ -342,6 +346,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
                 priority_candidate_multiplier=self.train_cfg["priority_candidate_multiplier"],
                 priority_num_bins=len(self.start_ema),
             )
+        if self.train_cfg.get("compact_foot_field", False):
+            contract["foot_field_units"] = CompactFootField.units
         if self.wm_env.actor_scan is not None:
             contract["actor_scan_dr"] = self.train_cfg["actor_scan_dr"]
         gains = self.env.unwrapped.cfg.events.randomize_actuator_gains
@@ -512,6 +518,15 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         return self.world_model_learner.training_batches(self.replay_buffer, self.ids, self.generators["replay"])
 
     def _update_policy(self, train_actor):
+        if (
+            train_actor
+            and self.train_cfg.get("compact_foot_field")
+            and self.device.type == "cuda"
+            and not getattr(self, "_actor_pool_ready", False)
+        ):
+            # Drop inactive warmup blocks once, before compiling the first full BPTT update.
+            torch.cuda.empty_cache()
+            self._actor_pool_ready = True
         active = (
             self.priority
             and train_actor
@@ -526,6 +541,22 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         inputs = self.wm_env.prepare(
             data, self.generators["observation"], defer_contexts=train_actor and self._capture_actor
         )
+        if (
+            train_actor
+            and getattr(self.wm_env, "graph_overflow", False)
+            and self.policy_learner.capture_status["actor"]
+        ):
+            # A second, eager BPTT workspace does not fit alongside the captured
+            # rollout on 24 GB devices. Retire all three users of the shared pool
+            # before the rare dynamic step. Every rank made the same decision.
+            for update in (
+                self.policy_learner._actor_update,
+                self.policy_learner._critic_update,
+                self.world_model_learner._captured_update,
+            ):
+                if hasattr(update, "reset"):
+                    update.reset()
+            torch.cuda.empty_cache()
         if self.priority:
             # Keep the captured input schema stable across activation.
             inputs["importance"] = weight if active else torch.ones(len(data["env_id"]), device=self.device)

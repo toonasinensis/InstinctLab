@@ -40,10 +40,21 @@ def _two_rank(rank, path):
         cfg = D0Config("B10", frames=1, batch=4, updates=2)
         frames = FrameReplay(2, cfg, "cpu")
         ids = torch.arange(2)
-        frames.insert(ids, torch.full((2, 48, 64), 1000 * rank, dtype=torch.int16), torch.zeros(2, 71), Flat())
+        frames.insert(ids, torch.full((2, 32, 48), 1000 * rank, dtype=torch.int16), torch.zeros(2, 71), Flat())
         learner = VisualLearner(cfg, "cpu")
         learner.update(frames, ids, torch.Generator().manual_seed(rank))
         assert learner.version == 1
+        norm = D0Actor().height_encoder
+        sums = torch.zeros(129)
+        if rank:
+            sums[:64], sums[64:128], sums[-1] = 6, 20, 2
+        norm.update(sums)
+        torch.testing.assert_close(norm.mean, torch.full((64,), 3.0))
+        torch.testing.assert_close(norm.std, torch.ones(64))
+        wm = object.__new__(D0Env)
+        wm.visual = SimpleNamespace(cfg=D0Config("C10", chunk=2))
+        groups, _ = wm.camera_groups(torch.tensor([0, 0, 0, 1]) if rank else torch.arange(4))
+        assert wm.graph_overflow and groups.shape == (5, 3)
         for module in (learner.online, learner.target, learner.predictor):
             for p in module.parameters():
                 reference = p.detach().clone()
@@ -70,21 +81,82 @@ class D0Tests(unittest.TestCase):
             for key in base.keys() - {"supermimic", "runner_class_name", "actor_scan_dr", "policy"}:
                 self.assertEqual(base[key], cfg[key], key)
             for key, value in base["supermimic"].items():
-                if variant != "C10" or key != "execution":
-                    self.assertEqual(value, cfg["supermimic"][key])
+                self.assertEqual(value, cfg["supermimic"][key])
+            self.assertEqual(cfg["depth"]["frames"], 32)
         self.assertTrue(base["actor_scan_dr"]["enabled"])
 
     def test_z16_and_invalid(self):
         p = DepthInput()
-        raw = torch.tensor([0, 1, 1000, 2500, 65535], dtype=torch.uint16)[:, None, None].expand(-1, 48, 64)
+        raw = torch.tensor([0, 1, 1000, 2500, 65535], dtype=torch.uint16)[:, None, None].expand(-1, 32, 48)
         torch.testing.assert_close(p(raw)[:, 0, 10, 10], torch.tensor([0.5, -0.4996, -0.1, 0.5, 0.5]))
-        torch.testing.assert_close(p(raw, 0.0005)[2], p(torch.full((1, 48, 64), 500))[0])
+        torch.testing.assert_close(p(raw, 0.0005)[2], p(torch.full((1, 32, 48), 500))[0])
+
+    def test_sensor_crop_and_legacy(self):
+        raw = torch.randint(0, 3000, (3, 36, 64)).to(torch.uint16)
+        pre = DepthInput()
+        torch.testing.assert_close(pre(raw), pre(raw[:, 2:-2, 8:-8]), atol=0, rtol=0)
+        with self.assertRaises(ValueError):
+            pre(torch.ones(3, 48, 64))
+        self.assertEqual(DepthInput(legacy=True)(torch.ones(3, 48, 64)).shape[-2:], (48, 64))
+        self.assertFalse(D0Actor(legacy=True).height_encoder.state_dict())
+
+    def test_normalization_round_trip(self):
+        norm = D0Actor().height_encoder
+        norm.update(torch.zeros(129))
+        self.assertFalse(norm.initialized)
+        x = torch.randn(64, 64, requires_grad=True)
+        norm.update(torch.cat((x.detach().sum(0), x.detach().square().sum(0), torch.tensor([64.0]))))
+        torch.testing.assert_close(norm(x), (x - x.mean(0)) / x.std(0, unbiased=False))
+        self.assertFalse(norm(x).requires_grad)
+        other = D0Actor().height_encoder
+        other.load_state_dict(norm.state_dict())
+        torch.testing.assert_close(other(x), norm(x), atol=0, rtol=0)
+
+    def test_padded_camera_groups(self):
+        wm = object.__new__(D0Env)
+        wm.visual = SimpleNamespace(cfg=D0Config("C10", chunk=3), encode=lambda x: x)
+        wm.renderer = lambda x: x
+        wm.horizon = 32
+        phase = torch.tensor([4, 1, 2, 4, 0, 0, 4])
+        wm.groups = wm.camera_groups(phase)
+        self.assertFalse(wm.graph_overflow)
+        wm.visual_path = [torch.zeros(len(phase), 64)]
+        for i in range(1, 11):
+            state = torch.full_like(wm.visual_path[-1], float(i))
+            z = wm.external_latent(state, i)
+            torch.testing.assert_close(z, torch.where(((phase + i) % 5 == 0)[:, None], state, wm.visual_path[-1]))
+            wm.visual_path.append(z)
+
+    def test_compact_field(self):
+        from instinctlab.tasks.shadowing.pgmt.heightfield import HeightField
+        from instinctlab.tasks.shadowing.pgmt.supermimic.foot_patch import CompactFootField
+
+        source = HeightField(torch.rand(8, 11) * 12 - 6, (0.0, 0.0), 0.01)
+        compact = CompactFootField(source)
+        xy = torch.rand(4, 70, 2) * 0.13 - 0.01
+        a, va = source.query(xy)
+        b, vb = compact.query(xy)
+        torch.testing.assert_close(va, vb)
+        torch.testing.assert_close(a, b, atol=0.000126, rtol=0)
+        source.heights.fill_(9)
+        with self.assertRaises(ValueError):
+            CompactFootField(source)
+
+    def test_exact_d0_pool(self):
+        from instinctlab.tasks.shadowing.pgmt.supermimic.perception.pgmt_perception import D0Pool
+
+        x = torch.randn(4, 32, 8, 12, requires_grad=True)
+        expected = torch.nn.functional.adaptive_avg_pool2d(x, (6, 8))
+        got = D0Pool()(x)
+        torch.testing.assert_close(got, expected)
+        upstream = torch.randn_like(got)
+        torch.testing.assert_close(*[torch.autograd.grad(out, x, upstream)[0] for out in (got, expected)])
 
     def test_bridge_and_legacy(self):
         model = PGMTDepthEncoder()
         old = PGMTDepthEncoder(legacy_linear=True)
         old.load_state_dict(model.state_dict())
-        x = torch.randn(3, 1, 48, 64)
+        x = torch.randn(3, 1, 32, 48)
         torch.testing.assert_close(old(x), model.projection(model.depth(x)))
         torch.testing.assert_close(model(x), model.projection(torch.nn.functional.elu(model.depth(x))))
         self.assertFalse(torch.equal(old(x), model(x)))
@@ -166,12 +238,46 @@ class D0Tests(unittest.TestCase):
         wm = object.__new__(D0Env)
         wm.visual = SimpleNamespace(cfg=cfg, encode=lambda x: x)
         wm.renderer = lambda x: x
-        wm.groups = (torch.tensor([0, 1, 2]), torch.tensor([3]), *[torch.empty(0, dtype=torch.long)] * 3)
+        wm.groups = wm.camera_groups(torch.tensor([0, 0, 0, 4]))
+        self.assertTrue(wm.graph_overflow)
         wm.horizon = 32
         wm.visual_path = [torch.zeros(4, 64)]
         for step in range(1, 33):
             wm.visual_path.append(wm.external_latent(torch.full((4, 64), float(step)), step))
         torch.testing.assert_close(wm.visual_path[-1][:, 0], torch.tensor([30.0, 30.0, 30.0, 31.0]))
+
+    def test_version_cutoff(self):
+        from instinctlab.tasks.shadowing.pgmt.supermimic.learners.d0_joint import recent_targets
+
+        start = torch.tensor([[[19, 20, 21], [20, 21, 22]]])
+        nxt = start + 1
+        recent = recent_targets(start, nxt, current=120, limit=100)
+        torch.testing.assert_close(recent, torch.tensor([[[False] * 3, [True] * 3]]))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_visual_graph_parity(self):
+        device = torch.device("cuda", torch.cuda.current_device())
+        cfg = D0Config("B10", frames=2, batch=64, updates=5)
+        replay = FrameReplay(64, cfg, device)
+        ids = torch.arange(64, device=device)
+        for _ in range(2):
+            replay.insert(
+                ids,
+                torch.randint(1, 2501, (64, 32, 48), device=device, dtype=torch.int16),
+                torch.rand(64, 71, device=device),
+                Flat(),
+            )
+        eager, graph = VisualLearner(cfg, device), VisualLearner(cfg, device, capture=True)
+        graph.load_state_dict(copy.deepcopy(eager.state_dict()))
+        rng = [torch.Generator(device=device).manual_seed(12) for _ in range(2)]
+        for _ in range(3):
+            a, b = (learner.update(replay, ids, g) for learner, g in zip((eager, graph), rng, strict=True))
+            self.assertEqual(b["Depth/visual_graph"], 1)
+            torch.testing.assert_close(a["Depth/height_mse"], b["Depth/height_mse"])
+        for key in ("online", "target", "predictor"):
+            torch.testing.assert_close(getattr(eager, key).state_dict(), getattr(graph, key).state_dict())
+        graph.load_state_dict(eager.state_dict())
+        self.assertFalse(graph.captured_step.captured)
 
     def test_terminal_and_invalid_supervision(self):
         data = dict(
@@ -188,7 +294,7 @@ class D0Tests(unittest.TestCase):
         rng = torch.Generator().manual_seed(42)
         state = torch.zeros(2, 71)
         state[:, 2] = 0.75
-        image = torch.full((2, 48, 64), 1000, dtype=torch.int16)
+        image = torch.full((2, 32, 48), 1000, dtype=torch.int16)
         ids = torch.arange(2)
         frames.insert(ids, image, state, Flat())
         for i in (1, 2):
@@ -220,7 +326,7 @@ class D0Tests(unittest.TestCase):
         frames = FrameReplay(2, D0Config("A10", frames=3), "cpu")
         state, ids = torch.zeros(2, 71), torch.arange(2)
         for t in (0, 5, 10, 15):
-            raw = torch.full((2, 48, 64), 1000 + t, dtype=torch.int16)
+            raw = torch.full((2, 32, 48), 1000 + t, dtype=torch.int16)
             frames.insert(ids, raw, state, Flat(), tick=t, reset=t == 0)
         frames.insert(ids[:1], raw[:1] + 1, state[:1], Flat(), tick=15, reset=True)
         image, ticks, valid = frames.window(ids, 3)

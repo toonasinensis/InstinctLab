@@ -1,8 +1,11 @@
 """Print the four-GPU command. Run only the selected experiment with --execute."""
 
 import argparse
+import csv
+import json
 import os
 import shlex
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -14,7 +17,7 @@ def command(experiment, stage, seed, output):
     suffix = "" if experiment == "H" else experiment.replace("-", "")
     task = f"Instinct-PGMT-SuperMimic{suffix}-G1-Newton-v0"
     name = f"pgmt-lafan40-{experiment.lower()}-{stage}-s{seed}"
-    iterations = 10000 if stage == "short" else 50000
+    iterations = {"preflight": 60, "short": 10000, "long": 50000}[stage]
     return [
         sys.executable,
         "-u",
@@ -41,14 +44,75 @@ def command(experiment, stage, seed, output):
         "--logroot",
         str(output / name),
         "env.scene.motion_reference.motion_buffers.LAFAN.motion_names=null",
-        "agent.save_interval=1000",
+        *(
+            ["agent.save_interval=60", "agent.flat_warmup_updates=30"]
+            if stage == "preflight"
+            else ["agent.save_interval=1000"]
+        ),
     ]
+
+
+def preflight(cmd, repo, env):
+    """Sample whole-card use, including Newton and NCCL, outside the training process."""
+    root = Path(cmd[cmd.index("--logroot") + 1])
+    root.mkdir(parents=True, exist_ok=True)
+    trace = root / "gpu.csv"
+    if trace.exists() or (root / "train").exists():
+        raise FileExistsError(f"Use a fresh preflight output directory: {root}")
+    # CUDA_VISIBLE_DEVICES can remap a subset of a larger node. Resolve devices in
+    # a short-lived process so that the monitor itself never holds a CUDA context.
+    query = (
+        "import torch; print(','.join('GPU-'+str(torch.cuda.get_device_properties(i).uuid).removeprefix('GPU-') for i"
+        " in range(4)))"
+    )
+    uuids = subprocess.check_output([cmd[0], "-c", query], env=env, text=True).strip().splitlines()[-1]
+    monitor = [
+        "nvidia-smi",
+        "-i",
+        uuids,
+        "--query-gpu=timestamp,index,uuid,memory.used,memory.total",
+        "--format=csv,nounits,noheader",
+        "-lms",
+        "100",
+    ]
+    with trace.open("x") as output:
+        proc = subprocess.Popen(monitor, stdout=output)
+        try:
+            subprocess.run(cmd, cwd=repo, env=env, check=True)
+        finally:
+            proc.terminate()
+            proc.wait()
+    minimum_free = {}
+    with trace.open() as f:
+        for row in csv.reader(f):
+            if len(row) != 5 or not row[-1].strip().isdigit():
+                continue
+            _, index, uuid, used, total = row
+            key = (index.strip(), uuid.strip())
+            minimum_free[key] = min(minimum_free.get(key, int(total)), int(total) - int(used))
+    print("Minimum free MiB per visible device", minimum_free)
+    with (root / "train" / "metrics.jsonl").open() as f:
+        rows = [json.loads(line) for line in f]
+    recent = [r["metrics"] for r in rows if r.get("actor_updates", 0) > 35]
+    if not recent or not (root / "train" / "model_60.pt").is_file():
+        raise RuntimeError("Missing post-transition updates or final checkpoint")
+    for key in ("wm", "actor", "critic"):
+        if not recent[-1].get("Performance/cuda_graph_" + key):
+            raise RuntimeError(f"Missing {key} graph")
+    depth = "SuperMimicD0" in cmd[cmd.index("--task") + 1]
+    if recent[-1]["Curriculum/flat_warmup"] or (depth and not recent[-1].get("Depth/visual_graph")):
+        raise RuntimeError("Missing terrain switch or visual graph")
+    print(
+        "Mean milliseconds, last 25 updates", 1000 * statistics.mean(r["Performance/iteration_seconds"] for r in recent)
+    )
+    if len(minimum_free) != 4 or min(minimum_free.values()) < 1024:
+        raise RuntimeError("Check assigned physical GPU UUIDs and 1 GiB headroom in gpu.csv")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("experiment", choices=EXPERIMENTS)
-    parser.add_argument("--stage", choices=("short", "long"), default="short")
+    parser.add_argument("--stage", choices=("preflight", "short", "long"), default="preflight")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--logroot", type=Path, required=True)
     parser.add_argument("--execute", action="store_true")
@@ -58,6 +122,13 @@ def main():
         default=True,
         help="Recompute imagined WM activations for all six groups by default on 24 GiB cards",
     )
+    parser.add_argument("--fp32-foot", action="store_true", help="Use the original FP32 raster for comparison")
+    parser.add_argument(
+        "--single-stream",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Serialize sparse survival on the actor stream",
+    )
     args = parser.parse_args()
     if args.stage == "long" and args.seed is None:
         parser.error("Specify a paired seed for long runs")
@@ -65,13 +136,21 @@ def main():
     cmd = command(args.experiment, args.stage, 42 if args.seed is None else args.seed, args.logroot.absolute())
     if args.recompute:
         cmd.append("agent.supermimic.execution.wm_recompute=true")
+    if not args.fp32_foot:
+        cmd.append("agent.compact_foot_field=true")
+    if args.single_stream:
+        cmd.append("agent.single_stream_survival=true")
     env = os.environ.copy()
+    alloc = "PYTORCH_ALLOC_CONF" if "PYTORCH_ALLOC_CONF" in env else "PYTORCH_CUDA_ALLOC_CONF"
+    if "expandable_segments" not in env.get(alloc, ""):
+        env[alloc] = (env.get(alloc, "") + ",expandable_segments:True").lstrip(",")
     env["PYTHONPATH"] = str(repo / "source/instinctlab") + os.pathsep + env.get("PYTHONPATH", "")
     env.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "0")
     print(
         shlex.join(
             [
                 "env",
+                alloc + "=" + env[alloc],
                 "PYTHONPATH=" + env["PYTHONPATH"],
                 "TORCH_NCCL_ASYNC_ERROR_HANDLING=" + env["TORCH_NCCL_ASYNC_ERROR_HANDLING"],
                 *cmd,
@@ -80,7 +159,10 @@ def main():
         flush=True,
     )
     if args.execute:
-        subprocess.run(cmd, cwd=repo, env=env, check=True)
+        if args.stage == "preflight":
+            preflight(cmd, repo, env)
+        else:
+            subprocess.run(cmd, cwd=repo, env=env, check=True)
 
 
 if __name__ == "__main__":

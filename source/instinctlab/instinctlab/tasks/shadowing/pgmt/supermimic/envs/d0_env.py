@@ -1,6 +1,7 @@
 """D0 imagination retains H's privileged critic and differentiable physical path."""
 
 import torch
+import torch.distributed as dist
 from tensordict import TensorDict
 from torch.utils.checkpoint import checkpoint
 
@@ -10,6 +11,28 @@ from .pgmt_world_model_env import PGMTWorldModelEnv, match_rollout
 
 
 class D0Env(PGMTWorldModelEnv):
+    def prepare(self, data, generator, *, defer_contexts=False):
+        inputs = super().prepare(data, generator, defer_contexts=defer_contexts)
+        if self.visual.cfg.mode == "C":
+            inputs["camera_ids"], inputs["camera_valid"] = self.camera_groups(data["episode_step"][:, 0])
+        return inputs
+
+    def camera_groups(self, step):
+        cfg = self.visual.cfg
+        phase = (-step) % cfg.period
+        counts = torch.stack([(phase == i).sum() for i in range(cfg.period)])
+        peak = counts.max()
+        # Capture decisions must match across ranks, including when one rank is imbalanced.
+        if dist.is_initialized():
+            dist.all_reduce(peak, op=dist.ReduceOp.MAX)
+        self.max_phase_batch = int(peak)
+        self.graph_overflow = self.max_phase_batch > cfg.chunk
+        width = self.max_phase_batch if self.graph_overflow else min(len(step), cfg.chunk)
+        offsets = counts.cumsum(0) - counts
+        columns = torch.arange(width, device=step.device)
+        ids = phase.argsort()[(offsets[:, None] + columns) % len(step)]
+        return ids, columns < counts[:, None]
+
     def _on_reset(self, inputs):
         super()._on_reset(inputs)
         cfg = self.visual.cfg
@@ -19,10 +42,7 @@ class D0Env(PGMTWorldModelEnv):
         if cfg.mode == "A":
             self.observation = torch.cat((self.observation, z, self.phase.float()), -1)
         if cfg.mode == "C":
-            # Dynamic lengths outside compiled physical steps. One sort and one host read per rollout.
-            phase = (-self.phase.flatten()) % cfg.period
-            sizes = torch.stack([(phase == i).sum() for i in range(cfg.period)]).tolist()
-            self.groups = phase.argsort().split(sizes)
+            self.groups = (inputs["camera_ids"], inputs["camera_valid"])
 
     def get_observations(self):
         actor = actor_observation(self.observation, self.visual_path[-1])
@@ -49,11 +69,12 @@ class D0Env(PGMTWorldModelEnv):
             with self.visual.amp(state):
                 proposal = self.visual.predictor(pose_input(state, heights)).float()
             return torch.where((self.phase + step) % cfg.period == 0, proposal, previous)
-        fresh = self.groups[step % cfg.period]
+        phase = step % cfg.period
+        fresh, valid = self.groups[0][phase], self.groups[1][phase]
         z = previous.clone()
-        for ids in fresh.split(cfg.chunk):
-            if len(ids):
-                z[ids] = self.visual.encode(self.renderer(state[ids]))
+        for ids, mask in zip(fresh.split(cfg.chunk), valid.split(cfg.chunk), strict=True):
+            proposal = self.visual.encode(self.renderer(state[ids]))
+            z[ids] = torch.where(mask[:, None], proposal, previous[ids])
         return z
 
     def record_transition(self, result):
@@ -62,7 +83,7 @@ class D0Env(PGMTWorldModelEnv):
             if self.visual.cfg.mode == "A"
             else self.external_latent(result[0], len(self.visual_path))
         )
-        self.visual_path.append(next_z.detach())
+        self.visual_path.append(next_z.detach().clone() if self.visual.cfg.mode == "A" else next_z.detach())
         return super().record_transition(result)
 
     def transition(
@@ -101,10 +122,10 @@ class D0Env(PGMTWorldModelEnv):
             state,
             action,
             previous_action,
-            observation[:, self.mdp.observation_layout["terrain"]],
+            observation[:, self.mdp.observation_layout["terrain"]].contiguous(),
             self.xi[ids],
-            observation[:, -65:-1],
-            observation[:, -1:],
+            observation[:, -65:-1].contiguous(),
+            observation[:, -1:].contiguous(),
         )
         if replay is None and self.execution.wm_recompute and torch.is_grad_enabled():
             successor, logits, z, phase = checkpoint(

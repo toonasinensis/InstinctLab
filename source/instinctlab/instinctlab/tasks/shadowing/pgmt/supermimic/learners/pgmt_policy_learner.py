@@ -160,10 +160,14 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
 
     def graph_state(self):
         env = self.wm_env
-        return graph_state(
-            [self.policy.network, self.policy.normalizer, self.value, env.dynamics, env.dynamics.terrain],
-            [self.actor_optimizer],
-        ) + [env.xi, env.foot_rewards.scale] + self._window_clip_tables()
+        return (
+            graph_state(
+                [self.policy.network, self.policy.normalizer, self.value, env.dynamics, env.dynamics.terrain],
+                [self.actor_optimizer],
+            )
+            + [env.xi, env.foot_rewards.scale]
+            + self._window_clip_tables()
+        )
 
     def _window_clip_tables(self):
         if self.cfg.window_clip == "none":
@@ -189,7 +193,12 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             parameter.grad = None
         try:
             if train_actor:
-                result = super().update(inputs.unsqueeze(0))
+                if getattr(self.wm_env, "graph_overflow", False):
+                    self.actor.train()
+                    self.wm_env.representation.eval().requires_grad_(False)
+                    result = self._update_from(inputs.unsqueeze(0))
+                else:
+                    result = super().update(inputs.unsqueeze(0))
                 self.actor_updates += 1
             else:
                 with torch.no_grad():
@@ -200,6 +209,8 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         finally:
             self.wm_env.dynamics.requires_grad_(True)
             self.value.requires_grad_(True)
+        if hasattr(self.wm_env, "release_rollout"):
+            self.wm_env.release_rollout()
         # Excluding the terminal column leaves a gap between batches. Copy
         # directly into the captured critic's contiguous inputs before flattening.
         features, targets = result["features"], result["targets"].flatten()
@@ -214,7 +225,8 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         # small diagnostics before replaying the critic, never the full rollout.
         if train_actor and self.capture_status["actor"]:
             result = {k: v.detach().clone() for k, v in result.items() if k not in ("features", "targets", "valid")}
-        critic = (self._critic_update if train_actor else self._critic)(critic_input)
+        use_graph = train_actor and not getattr(self.wm_env, "graph_overflow", False)
+        critic = (self._critic_update if use_graph else self._critic)(critic_input)
         self.critic_updates += self.cfg.critic_epochs * self.cfg.critic_minibatches
         if train_actor:
             self.update_ema()
@@ -269,7 +281,9 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             action = self.policy(observation["actor"])
             if clip and self.cfg.window_clip == "suffix":
                 action.register_hook(
-                    self._suffix_hook(self._window_clip["threshold"], self._window_clip["energy"], self.cfg.window_clip_soft)
+                    self._suffix_hook(
+                        self._window_clip["threshold"], self._window_clip["energy"], self.cfg.window_clip_soft
+                    )
                 )
             elif clip:
                 self._window_clip["actor_inputs"].append(observation["actor"])
@@ -352,9 +366,7 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         clip["energy"].index_add_(0, rows, energy)
         result["WindowClip/replay_survival_max_error"] = drift
         # DDP sees one backward on the sum. Each underlying graph was consumed only once.
-        surrogate = sum(
-            ((p - p.detach()) * (g + h)).sum() for p, g, h in zip(params, primary, extra, strict=True)
-        )
+        surrogate = sum(((p - p.detach()) * (g + h)).sum() for p, g, h in zip(params, primary, extra, strict=True))
         result["loss"] = result["loss"].detach() + surrogate
         return result
 
@@ -423,7 +435,9 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             weight = self._window_weight(norm, clip["threshold"], self.cfg.window_clip_soft)
             weighted = (weight[:, None, None] * gradient).transpose(0, 1)  # (H, B, A)
             loss = self.recompute_objective(torch.stack(clip["actor_inputs"]), weighted.detach())
-        result["grad_norm"] = optimize(self.actor_optimizer, loss, list(self.policy.network.parameters()), self.actor_cfg)
+        result["grad_norm"] = optimize(
+            self.actor_optimizer, loss, list(self.policy.network.parameters()), self.actor_cfg
+        )
         if self.cfg.window_clip != "none":
             clip, self._window_clip = self._window_clip, None
             if not exact:
@@ -646,7 +660,9 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         level, motion, phase, threshold = (batch.get(k) for k in ("level", "motion", "phase", "threshold"))
         decay = self.cfg.window_clip_decay
         ids = torch.arange(WINDOW_CLIP_FAMILIES, device=norm.device)[:, None]
-        median = torch.where(family[None] == ids, norm[None], torch.full_like(norm[None], float("nan"))).nanquantile(0.5, dim=1)
+        median = torch.where(family[None] == ids, norm[None], torch.full_like(norm[None], float("nan"))).nanquantile(
+            0.5, dim=1
+        )
         previous = self.window_clip_median
         blended = torch.where(previous > 0, decay * previous + (1 - decay) * median, median)
         previous.copy_(torch.where(median.isnan(), previous, blended))
@@ -658,7 +674,9 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         clipped = (weight < 1) if threshold is None else (norm > threshold)
         stats = {
             "WindowClip/clipped_fraction": clipped.float().mean(),
-            "WindowClip/removed_energy": 1 - (weight.square() * energy).sum() / energy.sum().clamp_min(WINDOW_CLIP_EPSILON),
+            "WindowClip/removed_energy": 1 - (weight.square() * energy).sum() / energy.sum().clamp_min(
+                WINDOW_CLIP_EPSILON
+            ),
         }
         directional = self.cfg.window_clip_grouping == "direction"
         names = CLIP_DIRECTIONS if directional else [f"family{i}" for i in range(5)]
@@ -669,7 +687,9 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             if directional:
                 stairs = stairs | (family == WINDOW_CLIP_STAIRS_DOWN)
             for name, mask in (("stairs_L0_4", stairs & (level < 5)), ("stairs_L5_9", stairs & (level >= 5))):
-                stats[f"WindowClip/clipped_fraction_{name}"] = (clipped & mask).float().sum() / mask.float().sum().clamp_min(1)
+                stats[f"WindowClip/clipped_fraction_{name}"] = (
+                    clipped & mask
+                ).float().sum() / mask.float().sum().clamp_min(1)
         if diagnostics is not None:
             hard = stairs & (level >= 5)
             midrisk = hard & batch["midrisk"].bool()
@@ -699,11 +719,15 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             cell = family * WINDOW_CLIP_LEVELS + level
             values = log_norm - self.window_clip_phase[motion, phase]
             ids = torch.arange(floor.numel(), device=norm.device)[:, None]
-            quantile = torch.where(cell[None] == ids, values[None], torch.full_like(values[None], float("nan"))).nanquantile(q, dim=1)
+            quantile = torch.where(
+                cell[None] == ids, values[None], torch.full_like(values[None], float("nan"))
+            ).nanquantile(q, dim=1)
             floor.view(-1).copy_(torch.where(quantile.isnan(), floor.view(-1), quantile))
         else:
             ids = torch.arange(WINDOW_CLIP_FAMILIES, device=norm.device)[:, None]
-            quantile = torch.where(family[None] == ids, log_norm[None], torch.full_like(log_norm[None], float("nan"))).nanquantile(q, dim=1)
+            quantile = torch.where(
+                family[None] == ids, log_norm[None], torch.full_like(log_norm[None], float("nan"))
+            ).nanquantile(q, dim=1)
             floor.copy_(torch.where(quantile.isnan()[:, None], floor, quantile[:, None].expand_as(floor)))
 
     def _update_context_tables(self, norm, family, level, motion, phase):
@@ -719,9 +743,15 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         log_norm = norm.clamp_min(WINDOW_CLIP_EPSILON).log()
         level_cell = family * WINDOW_CLIP_LEVELS + level
         phase_cell = motion * WINDOW_CLIP_PHASES + phase
-        a, seen, b = self.window_clip_level.view(-1), self.window_clip_level_seen.view(-1), self.window_clip_phase.view(-1)
+        a, seen, b = (
+            self.window_clip_level.view(-1),
+            self.window_clip_level_seen.view(-1),
+            self.window_clip_phase.view(-1),
+        )
         ids = torch.arange(a.numel(), device=norm.device)[:, None]
-        median = torch.where(level_cell[None] == ids, log_norm[None], torch.full_like(log_norm[None], float("nan"))).nanquantile(0.5, dim=1)
+        median = torch.where(
+            level_cell[None] == ids, log_norm[None], torch.full_like(log_norm[None], float("nan"))
+        ).nanquantile(0.5, dim=1)
         present = ~median.isnan()
         blended = torch.where(seen > 0, decay * a + (1 - decay) * median, median)
         a.copy_(torch.where(present, blended, a))
@@ -773,7 +803,13 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         self.actor_optimizer.load_state_dict(state["actor_optimizer"])
         self.value_optimizer.load_state_dict(state["value_optimizer"])
         self.actor_updates, self.critic_updates = state["actor_updates"], state["critic_updates"]
-        names = ("window_clip_median", "window_clip_level", "window_clip_level_seen", "window_clip_phase", "window_clip_floor")
+        names = (
+            "window_clip_median",
+            "window_clip_level",
+            "window_clip_level_seen",
+            "window_clip_phase",
+            "window_clip_floor",
+        )
         for name in names:
             if name in state:
                 getattr(self, name).copy_(state[name])

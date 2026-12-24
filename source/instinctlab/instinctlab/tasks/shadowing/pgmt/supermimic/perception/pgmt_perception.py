@@ -6,9 +6,26 @@ from torch import nn
 from .depth_latent import DepthOnlyEncoder, mlp
 
 
+class D0Pool(torch.nn.Module):
+    """AdaptiveAvgPool2d((6,8)) for 8x12, without overlapping atomic adds in backward."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("rows", torch.arange(6) * 8 // 6, persistent=False)
+        self.register_buffer("cols", torch.arange(8) * 12 // 8, persistent=False)
+
+    def forward(self, x):
+        if x.shape[-2:] != (8, 12):
+            return torch.nn.functional.adaptive_avg_pool2d(x, (6, 8))
+        pooled = torch.nn.functional.avg_pool2d(x, 2, 1)
+        return pooled.index_select(-2, self.rows).index_select(-1, self.cols)
+
+
 class PGMTDepthEncoder(DepthOnlyEncoder):
     def __init__(self, *, legacy_linear=False):
         super().__init__()
+        if not legacy_linear:
+            self.depth.pool = D0Pool()
         self.bridge = nn.Identity() if legacy_linear else nn.ELU()
 
     def forward(self, depth):

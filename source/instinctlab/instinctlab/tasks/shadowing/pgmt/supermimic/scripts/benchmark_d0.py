@@ -40,7 +40,8 @@ def measure(name, fn):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--variant", default="B10")
-    parser.add_argument("--frames", type=int, default=48)
+    parser.add_argument("--frames", type=int, default=32)
+    parser.add_argument("--capture", action="store_true")
     parser.add_argument("--render", action="store_true")
     args = parser.parse_args()
     device = torch.device("cuda:0")
@@ -52,7 +53,7 @@ def main():
     ids = torch.arange(n, device=device)
     state = torch.zeros(n, 71, device=device)
     state[:, 2], state[:, 6] = 0.8, 1
-    raw = torch.randint(1, 2501, (n, 48, 64), dtype=torch.int16, device=device)
+    raw = torch.randint(1, 2501, (n, 32, 48), dtype=torch.int16, device=device)
     start = torch.cuda.memory_allocated()
     replay = FrameReplay(n, cfg, device)
     copies = 2 if cfg.mode == "A" else 1
@@ -61,7 +62,7 @@ def main():
         for width, dtype in ((64 * copies, torch.float16), (copies, torch.int32), (2 * copies - 1, torch.bool))
     ]
     print("rings MiB", (torch.cuda.memory_allocated() - start) / 2**20, len(holding))
-    learner = VisualLearner(cfg, device)
+    learner = VisualLearner(cfg, device, capture=args.capture)
     terrain = Flat()
     for _ in range(cfg.frames):
         replay.insert(ids, raw, state, terrain)
@@ -98,8 +99,20 @@ def main():
         torch.testing.assert_close(image[~robot], clean[~robot])
         assert (image[robot & (clean > 0)] <= clean[robot & (clean > 0)]).all()
         print("self pixels per image", robot[0].sum().item())
-        print("mm", image[0, 24, 32].item(), image.min().item(), image.max().item())
+        print("mm", image[0, 16, 24].item(), image.min().item(), image.max().item())
         measure("flat FK + rays 1024", lambda: renderer(state[:1024]))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = renderer(state[:1024])
+            z = learner.encode(captured)
+        for height in (0.8, 1.0):
+            state[:, 2] = height
+            graph.replay()
+            expected = renderer(state[:1024])
+            torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+            torch.testing.assert_close(z, learner.encode(expected))
+        assert not torch.equal(image, captured)
+        measure("captured FK + rays + encoder 1024", graph.replay)
 
 
 if __name__ == "__main__":

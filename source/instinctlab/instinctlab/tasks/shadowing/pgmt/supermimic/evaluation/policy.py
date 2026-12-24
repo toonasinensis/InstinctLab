@@ -14,6 +14,8 @@ def load_policy(saved, num_actions, device, weights, *, native=None):
 
     policy_cfg = copy.deepcopy(saved["supermimic"]["contract"]["policy"])
     actor_type = string_to_callable(policy_cfg.pop("class_name"))
+    if saved["supermimic"]["contract"].get("depth_schema") == "d0-elu-mm-48x64-e0-v1":
+        policy_cfg["legacy"] = True
     actor = actor_type(num_actions, **policy_cfg).to(device).eval().requires_grad_(False)
     actor.load_state_dict(
         (
