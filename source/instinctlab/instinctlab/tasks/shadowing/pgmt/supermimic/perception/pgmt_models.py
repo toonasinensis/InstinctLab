@@ -14,7 +14,8 @@ class PGMTDepthActor(nn.Module):
     def __init__(self, num_actions, perception=None):
         super().__init__()
         self.cfg = DepthCfg(**(perception or {}))
-        self.encoder = PGMTDepthEncoder()
+        # HeadDepth checkpoints predate the D0 projection ELU.
+        self.encoder = PGMTDepthEncoder(legacy_linear=True)
         width = self.cfg.history_width + self.cfg.reference_width + self.cfg.latent_width
         self.action_head = mlp((width, *self.cfg.actor_hidden, num_actions))
         self.register_buffer("terrain_gate", torch.tensor(1.0))

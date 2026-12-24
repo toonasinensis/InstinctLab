@@ -7,8 +7,12 @@ from .depth_latent import DepthOnlyEncoder, mlp
 
 
 class PGMTDepthEncoder(DepthOnlyEncoder):
+    def __init__(self, *, legacy_linear=False):
+        super().__init__()
+        self.bridge = nn.Identity() if legacy_linear else nn.ELU()
+
     def forward(self, depth):
-        return super().forward(None, depth)
+        return self.projection(self.bridge(self.depth(depth)))
 
 
 class GeometricPerception(nn.Module):

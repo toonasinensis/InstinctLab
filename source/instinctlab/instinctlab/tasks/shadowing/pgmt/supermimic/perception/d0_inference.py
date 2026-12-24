@@ -1,0 +1,72 @@
+"""D0 deployment boundary. No height input, world model, visual predictor or geometry decoder."""
+
+import torch
+from torch import nn
+
+from .d0 import D0Config, DepthInput, actor_observation
+from .pgmt_perception import PGMTDepthEncoder
+
+
+class D0Inference(nn.Module):
+    def __init__(self, policy, encoder, cfg, native=None, renderer=None):
+        super().__init__()
+        self.policy, self.encoder, self.cfg = policy, encoder, cfg
+        self.pre = DepthInput().to(next(encoder.parameters()).device)
+        self.native, self.renderer = native, renderer
+        self.held = None
+
+    @classmethod
+    def from_checkpoint(cls, policy, saved, device, native=None):
+        contract = saved["supermimic"]["contract"]
+        if contract["depth_schema"] != "d0-elu-mm-48x64-e0-v1":
+            raise ValueError("Unsupported depth input contract")
+        encoder = PGMTDepthEncoder().to(device).eval().requires_grad_(False)
+        encoder.load_state_dict(saved["depth"]["target"])
+        renderer = None
+        if native is not None:
+            from .d0_camera import DepthRenderer
+
+            cmd = native.command_manager.get_term("motion")
+            renderer = DepthRenderer(
+                cmd.reference.cfg.robot_model_path, cmd.robot.joint_names, cmd.terrain.mesh, device
+            )
+        return cls(policy, encoder, D0Config(**contract["depth"]), native, renderer).eval()
+
+    @torch.no_grad()
+    def encode(self, raw, scale=0.001):
+        x = self.pre(raw, scale)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.cfg.bf16 and x.is_cuda):
+            return self.encoder(x).half().float()
+
+    @torch.no_grad()
+    def act(self, history_reference, z):
+        if history_reference.shape[-1] != 1678 or z.shape[-1] != 64:
+            raise ValueError("Expected 930 history + 748 reference, and z64")
+        return self.policy.collect(actor_observation(history_reference, z))
+
+    @torch.no_grad()
+    def collect(self, observation):
+        if self.native is None:
+            raise ValueError("External camera users must pass encode(raw, depth_scale) to act(history_reference, z)")
+        cmd = self.native.command_manager.get_term("motion")
+        if self.held is None:
+            self.held = observation.new_empty(len(observation), 64)
+            ids = torch.arange(len(observation), device=observation.device)
+        else:
+            ids = (self.native.episode_length_buf % self.cfg.period == 0).nonzero().flatten()
+        for group in ids.split(self.cfg.chunk):
+            if len(group):
+                pose = torch.cat(
+                    (
+                        cmd.robot_anchor_pos_w[group],
+                        cmd.robot_anchor_quat_w[group],
+                        observation.new_zeros(len(group), 6),
+                        cmd.robot_joint_pos[group],
+                    ),
+                    -1,
+                )
+                self.held[group] = self.encode(self.renderer(pose))
+        return self.act(observation[:, :1678], self.held)
+
+    def forward(self, observation):
+        return self.collect(observation)
