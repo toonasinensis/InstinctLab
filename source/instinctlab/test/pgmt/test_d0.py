@@ -279,6 +279,31 @@ class D0Tests(unittest.TestCase):
         graph.load_state_dict(eager.state_dict())
         self.assertFalse(graph.captured_step.captured)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_repeated_graph_retirement(self):
+        from tensordict import TensorDict
+
+        from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_learner_utils import CapturedUpdate
+        from instinctlab.tasks.shadowing.pgmt.supermimic.runners.pgmt_runner import PGMTSuperMimicRunner
+
+        state = torch.ones(16, device="cuda")
+        inputs = TensorDict({"x": state.clone()}, batch_size=[])
+        steps = [CapturedUpdate(lambda d: {"y": d["x"] + state}, lambda: [state], warmup=1) for _ in range(3)]
+        runner = SimpleNamespace(
+            policy_learner=SimpleNamespace(_actor_update=steps[1], _critic_update=steps[2]),
+            world_model_learner=SimpleNamespace(_captured_update=steps[0]),
+        )
+        for cycle in range(3):
+            for i in range(3):
+                inputs["x"].fill_(i + cycle)
+                for step in steps:
+                    y = step(inputs)["y"]
+                    torch.testing.assert_close(y, state + i + cycle)
+            assert all(step.captured for step in steps)
+            PGMTSuperMimicRunner._reset_update_graphs(runner)
+            assert all(not step.captured for step in steps)
+            assert len({step.pool_override for step in steps}) == 1
+
     def test_terminal_and_invalid_supervision(self):
         data = dict(
             image_valid=torch.ones(2, 4, dtype=torch.bool),

@@ -517,6 +517,19 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             self.terrain_input_samples += samples
         return self.world_model_learner.training_batches(self.replay_buffer, self.ids, self.generators["replay"])
 
+    def _reset_update_graphs(self):
+        # Reusing a retired handle after its last graph was freed trips the
+        # caching allocator's use_count assertion. Keep the DDP stream intact.
+        replacement_pool = torch.cuda.graph_pool_handle()
+        for update in (
+            self.policy_learner._actor_update,
+            self.policy_learner._critic_update,
+            self.world_model_learner._captured_update,
+        ):
+            if hasattr(update, "reset"):
+                update.reset()
+                update.pool_override = replacement_pool
+
     def _update_policy(self, train_actor):
         if (
             train_actor
@@ -549,13 +562,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             # A second, eager BPTT workspace does not fit alongside the captured
             # rollout on 24 GB devices. Retire all three users of the shared pool
             # before the rare dynamic step. Every rank made the same decision.
-            for update in (
-                self.policy_learner._actor_update,
-                self.policy_learner._critic_update,
-                self.world_model_learner._captured_update,
-            ):
-                if hasattr(update, "reset"):
-                    update.reset()
+            self._reset_update_graphs()
             torch.cuda.empty_cache()
         if self.priority:
             # Keep the captured input schema stable across activation.
@@ -680,7 +687,12 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         pgmt_checkpoint.save(self, path)
 
     def load(self, path):
+        captured = any(self.policy_learner.capture_status.values()) or any(
+            self.world_model_learner.capture_status.values()
+        )
         pgmt_checkpoint.load(self, path)
+        if captured:
+            self._reset_update_graphs()
 
     def get_inference_policy(self, device=None):
         self.policy.eval()
