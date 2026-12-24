@@ -1,0 +1,175 @@
+"""Height187 training contract with online depth collection and split GPU replay."""
+
+import torch
+from dataclasses import asdict
+
+from ...config.g1.pgmt_head_camera_cfg import head_camera_mount
+from ..envs.d0_env import D0Env
+from ..learners.d0_joint import JointLearner, JointValidation, enable_joint
+from ..perception.d0 import D0Config, FrameReplay, VisualLearner, actor_observation
+from ..perception.d0_camera import DepthRenderer
+from ..pgmt_sim_context import ordinary
+from . import pgmt_checkpoint
+from .pgmt_runner import PGMTSuperMimicRunner
+
+
+class D0Runner(PGMTSuperMimicRunner):
+    imagination_type = D0Env
+
+    def __init__(self, env, train_cfg, log_dir=None, device="cpu"):
+        self.depth = D0Config(**train_cfg["depth"])
+        if train_cfg.get("initialize_checkpoint") or train_cfg.get("actor_scan_dr", {}).get("enabled"):
+            raise ValueError("D0 is single-stage and has no Height187 actor sensor")
+        if self.depth.mode == "A":
+            self.validation_type = JointValidation
+        super().__init__(env, train_cfg, log_dir, device)
+        # Isaac Lab's seeding re-enables autotuning. Per-reset and per-phase CNN batches
+        # have different sizes, so benchmarking every new shape stalls collection.
+        torch.backends.cudnn.benchmark = False
+        if abs(env.unwrapped.step_dt - 0.02) > 1e-6:
+            raise ValueError("D0 requires 50 Hz control")
+        if self.depth.mode == "C" and self._capture_actor:
+            raise ValueError("C10 uses dynamic batches and requires eager actor scheduling")
+        urdf = self.command.reference.cfg.robot_model_path
+        self.mount = head_camera_mount(urdf)
+        self.renderer = DepthRenderer(urdf, self.command.robot.joint_names, self.command.terrain.mesh, self.device)
+        with torch.random.fork_rng(devices=[self.device]):
+            torch.manual_seed(train_cfg["seed"] + 71527)
+            self.visual = VisualLearner(self.depth, self.device)
+        self.wm_env.renderer, self.wm_env.visual = self.renderer, self.visual
+        self.generators["depth"] = torch.Generator(device=self.device).manual_seed(train_cfg["seed"] + self.rank + 8137)
+        n = len(self.ids)
+        self.frames = FrameReplay(n, self.depth, self.device)
+        self.held = torch.zeros(n, 64, dtype=torch.half, device=self.device)
+        self.valid = torch.zeros(n, dtype=torch.bool, device=self.device)
+        self.version = torch.zeros(n, dtype=torch.int32, device=self.device)
+        self.probes = DriftProbes(self.options.collection.replay_steps, min(n, 4), self.device)
+
+    def _build_world_model(self):
+        wm = super()._build_world_model()
+        if self.depth.mode == "A":
+            with torch.random.fork_rng(devices=[self.device]):
+                torch.manual_seed(self.train_cfg["seed"] + 71021)
+                enable_joint(wm.dynamics, self.depth)
+        return wm
+
+    def _build_wm_learner(self):
+        if self.depth.mode == "A":
+            return JointLearner(
+                self._dynamics,
+                self.context,
+                self.options.world_model,
+                self.options.wm_optimizer,
+                self.options.execution,
+            )
+        return super()._build_wm_learner()
+
+    def _compile_dynamics(self, dynamics):
+        if self.depth.mode != "A":
+            super()._compile_dynamics(dynamics)
+        # A is compiled in the joint WM loss and D0Env.transition.
+
+    def _refresh(self, state, ids, *, reset=False):
+        for group in ids.split(self.depth.chunk):
+            if not len(group):
+                continue
+            pose = state[group]
+            image = self.renderer(pose)
+            self.frames.insert(
+                group, image, pose, self.terrain, tick=self.collection_steps + int(not reset), reset=reset
+            )
+            self.held[group] = self.visual.encode(image).half()
+            self.valid[group] = (image > 0).any((1, 2))
+            self.version[group] = self.visual.version
+
+    def collection_actor_input(self, state, record):
+        step = record["episode_step"]
+        self._refresh(state, self.ids[(step == 0) | (self.frames.count == 0)], reset=True)
+        self.due = (step + 1) % self.depth.period == 0
+        record.update(z=ordinary(self.held), image_valid=ordinary(self.valid), z_version=ordinary(self.version))
+        self.probes.record(self, self.observation)
+        return actor_observation(self.observation, self.held)
+
+    def _capture_transition(self, dt):
+        super()._capture_transition(dt)
+        # Native observer runs before reset, even for a timeout or failure.
+        self._refresh(self.terminal["next_state"], self.ids if self.depth.period == 1 else self.ids[self.due])
+        if self.depth.mode == "A":
+            self.terminal.update(
+                next_z=ordinary(self.held),
+                next_image_valid=ordinary(self.valid),
+                next_z_version=ordinary(self.version),
+                fresh=ordinary(self.due),
+            )
+
+    def _sample_wm_batches(self):
+        eligible = self.options.world_model.training_ids(self.ids)
+        self.depth_metrics = self.visual.update(self.frames, eligible, self.generators["depth"])
+        if self.learner_round % 100 == 0:
+            self.depth_metrics.update(self.probes.measure(self))
+        return super()._sample_wm_batches()
+
+    def _combine_metrics(self, metrics, wm, policy):
+        return super()._combine_metrics(metrics, wm, policy) | self.depth_metrics
+
+    def checkpoint_extra_contract(self):
+        return super().checkpoint_extra_contract() | dict(
+            depth=asdict(self.depth), camera=self.mount, depth_schema="d0-elu-mm-48x64-e0-v1"
+        )
+
+    def save(self, path):
+        pgmt_checkpoint.save(self, path, depth=self.visual.state_dict())
+
+    def get_inference_policy(self, device=None):
+        from ..perception.d0_inference import D0Inference
+
+        return D0Inference(self.policy.eval(), self.visual.target, self.depth, self.env.unwrapped, self.renderer)
+
+    def restore_depth(self, saved):
+        self.visual.load_state_dict(saved)
+        self.frames.count.zero_()
+        self.frames.episode.zero_()
+        self.probes.steps = 0
+        self.held.zero_()
+        self.valid.zero_()
+        self.version.zero_()
+        if self.delayed is not None:
+            self.delayed.pending = None
+
+
+class DriftProbes:
+    """A sparse journal of the held raw frames, paired with exactly the physical actor inputs at that time."""
+
+    def __init__(self, capacity, width, device):
+        self.steps, self.capacity = 0, capacity
+        self.ids = torch.arange(width, device=device)
+        self.raw = torch.empty(capacity, width, 48, 64, device=device, dtype=torch.int16)
+        self.versions = torch.empty(capacity, width, device=device, dtype=torch.int32)
+        self.z = torch.empty(capacity, width, 64, device=device, dtype=torch.float16)
+        self.obs = torch.empty(capacity, width, 1678, device=device)
+
+    def record(self, runner, observation):
+        row = self.steps % self.capacity
+        ids = (self.ids + 7 * self.steps) % len(runner.ids)
+        last = (runner.frames.count[ids] - 1) % runner.frames.capacity
+        self.raw[row] = runner.frames.image[last, ids]
+        self.versions[row] = runner.version[ids]
+        self.z[row] = runner.held[ids]
+        self.obs[row] = observation[ids, :1678]
+        self.steps += 1
+
+    @torch.no_grad()
+    def measure(self, runner):
+        metrics = {}
+        for name, age in (("new", 0), ("mid", self.capacity // 2), ("old", self.capacity - 1)):
+            if self.steps <= age:
+                continue
+            row = (self.steps - 1 - age) % self.capacity
+            current = runner.visual.encode(self.raw[row])
+            cached = self.z[row].float()
+            before = runner.policy.collect(actor_observation(self.obs[row], cached))
+            after = runner.policy.collect(actor_observation(self.obs[row], current))
+            metrics[f"Depth/{name}_versions"] = (runner.visual.version - self.versions[row]).float().mean()
+            metrics[f"Depth/{name}_z_rms"] = (cached - current).square().mean().sqrt()
+            metrics[f"Depth/{name}_action_rms"] = (before - after).square().mean().sqrt()
+        return metrics

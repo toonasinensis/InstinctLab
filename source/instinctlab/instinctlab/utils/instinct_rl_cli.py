@@ -273,7 +273,10 @@ def with_hydra_output_suppressed(overrides: list[str]) -> list[str]:
 
 def configure_inductor_threads(task: str) -> None:
     """Limit each Height187 rank's compiler pool before task resolution imports Inductor."""
-    if task != "Instinct-PGMT-SuperMimic-G1-Newton-v0" or not hasattr(os, "sched_getaffinity"):
+    if task not in (
+        "Instinct-PGMT-SuperMimic-G1-Newton-v0",
+        *(f"Instinct-PGMT-SuperMimicD0{x}-G1-Newton-v0" for x in ("A50", "A10", "B50", "B10", "C10")),
+    ) or not hasattr(os, "sched_getaffinity"):
         return
     local_ranks = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
     cpus_per_rank = max(1, len(os.sched_getaffinity(0)) // local_ranks)

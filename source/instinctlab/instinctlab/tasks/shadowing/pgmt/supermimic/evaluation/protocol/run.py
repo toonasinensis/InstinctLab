@@ -135,12 +135,12 @@ def training_info(checkpoint, saved):
                 run_config_sha256=config_sha)
 
 
-def load_any_policy(saved, num_actions, device):
+def load_any_policy(saved, num_actions, device, native=None):
     """SuperMimic checkpoints load through the training policy classes. Other formats need a loader here."""
     if "supermimic" in saved and "scan187" in saved:
         from ..policy import load_policy
 
-        return load_policy(saved, num_actions, device, "ema")[0]
+        return load_policy(saved, num_actions, device, "ema", native=native)[0]
     raise NotImplementedError(
         "Only SuperMimic (scan187) checkpoints have a loader. Add one returning an object with "
         "collect(observation) -> action for PPO checkpoints."
@@ -276,7 +276,7 @@ def evaluate(env, rows, checkpoints, outputs, eval_seed, run_meta, log=print):
             observation, state = reset_batch(env, ctx, rows, ids, eval_seed, spec.HORIZON_STEPS)
             k = len(real)
             initial.append(_hash(t[:k] for t in state))
-            policy = load_any_policy(saved, env.num_actions, device)
+            policy = load_any_policy(saved, env.num_actions, device, native)
             metric = EpisodeMetrics(native, record_trace=False)
             ctx["current"][0] = metric
             with torch.inference_mode():
@@ -369,7 +369,7 @@ def selfcheck(env, rows, plan, eval_seed, steps, inject, output, log=print):
         saved = torch.load(path, map_location="cpu", weights_only=True)
         observation, state = reset_batch(env, ctx, rows, ids, eval_seed, steps)
         init = _hash(state)
-        policy = load_any_policy(saved, env.num_actions, device)
+        policy = load_any_policy(saved, env.num_actions, device, native)
         with torch.inference_mode():
             for step in range(1, steps + 1):
                 action = policy.collect(observation)

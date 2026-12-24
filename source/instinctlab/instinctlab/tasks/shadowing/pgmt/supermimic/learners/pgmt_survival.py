@@ -46,6 +46,8 @@ class SurvivalReplay:
             scan_inputs, held = inputs["scan"][rows], None
         for i in range(learner.cfg.horizon):
             actor_obs = obs
+            if hasattr(wm, "survival_observation"):
+                obs, actor_obs = wm.survival_observation(obs, rows, i)
             if scan is not None:
                 held = scan.rollout(scan_inputs, state, i, held)
                 actor_obs = scan.observation(obs, held)

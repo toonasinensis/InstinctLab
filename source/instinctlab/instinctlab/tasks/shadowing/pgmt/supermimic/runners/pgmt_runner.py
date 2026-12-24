@@ -135,7 +135,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         self.replay_buffer.store_diagnostics = train_cfg.get("store_replay_diagnostics", True)
         self.ids = torch.arange(env.num_envs, device=self.device)
         self.delayed = (
-            DelayedValidation(self.world_model_learner, self.rank)
+            self.validation_type(self.world_model_learner, self.rank)
             if self.options.world_model.delayed_validation
             else None
         )
@@ -145,6 +145,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             pgmt_checkpoint.initialize_legacy_weights(self, train_cfg["initialize_checkpoint"])
 
     policy_type = PGMTPolicy
+    validation_type = DelayedValidation
     imagination_type = PGMTWorldModelEnv
     policy_learner_type = PGMTActorCriticPolicyLearner
     _policy_normalizer = staticmethod(PolicyNormalizer)
@@ -420,10 +421,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
                 terrain.terrain_types, terrain.terrain_levels, record["motion"], record["frame"]
             )
         state = ordinary(self.rewards.state())
-        actor_obs = self.observation
-        scan = self.wm_env.actor_scan
-        if scan is not None:
-            actor_obs = scan.observation(actor_obs, scan.collect(state, record))
+        actor_obs = self.collection_actor_input(state, record)
         action = self.policy.collect(actor_obs) + noise
         if self.input_batch is not None and not self.inputs_frozen:
             self.input_batch.observe(self.observation, action)
@@ -432,6 +430,12 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         # PGMT records episode rewards before reset and obtains lengths from replay.
         # The generic console logger would copy a second, unused set to the host.
         return self.env.num_envs
+
+    def collection_actor_input(self, state, record):
+        scan = self.wm_env.actor_scan
+        if scan is None:
+            return self.observation
+        return scan.observation(self.observation, scan.collect(state, record))
 
     def _finish_collection(self):
         self.policy.finish_collection()

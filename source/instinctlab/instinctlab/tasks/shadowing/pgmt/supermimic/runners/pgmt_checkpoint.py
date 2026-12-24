@@ -43,7 +43,9 @@ def restore_terrain_assignment(c, terrain, state):
     c.started.zero_()
 
 
+@torch.inference_mode()
 def restore_environment(runner, state):
+    # Collection may have replaced terrain sampler buffers inside inference_mode.
     restore_terrain_assignment(runner.command, runner.env.unwrapped.scene.terrain, state)
     if getattr(runner.command, "return_sampler", None) is not None:
         runner.command.return_sampler.load_state_dict(state)
@@ -189,6 +191,8 @@ def load(runner, path):
         raise ValueError("Resume configuration differs; use explicit weight initialization for a changed experiment")
     runner.policy_learner.load_state_dict(payload["policy"])
     runner.world_model_learner.load_state_dict(payload["world_model"])
+    if hasattr(runner, "restore_depth"):
+        runner.restore_depth(saved["depth"])
     for name, state in payload["normalizers"].items():
         runner.normalizers[name].load_state_dict(state)
     local = rank_states[runner.rank]

@@ -49,6 +49,11 @@ for suffix in ("NoForce", "NoContactForce"):
 
 for suffix, env_class, agent_class in (
     ("", "G1PGMTSuperMimicDREnvCfg", "Height187SamplingCfg"),
+    ("D0A50", "G1PGMTSuperMimicDREnvCfg", "D0A50Cfg"),
+    ("D0A10", "G1PGMTSuperMimicDREnvCfg", "D0A10Cfg"),
+    ("D0B50", "G1PGMTSuperMimicDREnvCfg", "D0B50Cfg"),
+    ("D0B10", "G1PGMTSuperMimicDREnvCfg", "D0B10Cfg"),
+    ("D0C10", "G1PGMTSuperMimicDREnvCfg", "D0C10Cfg"),
     ("Baseline", "G1PGMTSuperMimicEnvCfg", "G1PGMTSuperMimicBaselineCfg"),
 ):
     register_backend_tasks(

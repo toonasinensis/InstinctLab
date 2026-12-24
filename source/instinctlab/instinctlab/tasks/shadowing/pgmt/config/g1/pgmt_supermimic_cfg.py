@@ -13,6 +13,7 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.config import (
     RepresentationCfg,
     SuperMimicCfg,
 )
+from instinctlab.tasks.shadowing.pgmt.supermimic.perception.d0 import D0Config
 from instinctlab.tasks.shadowing.pgmt.supermimic.runners.reset_sampling import ReturnSamplerCfg
 
 from .agents.instinct_rl_ppo_cfg import AlgorithmCfg, NormalizersCfg
@@ -150,6 +151,47 @@ class Height187SamplingCfg(G1PGMTSuperMimicCfg):
         key = "env.commands.motion.off_platform_spawn_probability"
         if not any(token.lstrip("+").partition("=")[0] == key for token in overrides):
             env_cfg.commands.motion.off_platform_spawn_probability = 0.3 if self.sampling_recipe == "gpu6" else 0.0
+
+
+@configclass
+class D0Cfg(Height187SamplingCfg):
+    runner_class_name: str = "instinctlab.tasks.shadowing.pgmt.supermimic.runners.d0_runner:D0Runner"
+    actor_scan_dr: dict = dict(enabled=False)
+    policy: HeightScanActorCfg = HeightScanActorCfg(
+        class_name="instinctlab.tasks.shadowing.pgmt.supermimic.perception.d0:D0Actor"
+    )
+
+
+@configclass
+class D0A50Cfg(D0Cfg):
+    depth: dict = asdict(D0Config("A50"))
+
+
+@configclass
+class D0A10Cfg(D0Cfg):
+    depth: dict = asdict(D0Config("A10"))
+
+
+@configclass
+class D0B50Cfg(D0Cfg):
+    depth: dict = asdict(D0Config("B50"))
+
+
+@configclass
+class D0B10Cfg(D0Cfg):
+    depth: dict = asdict(D0Config("B10"))
+
+
+def _render_recipe():
+    recipe = height187_recipe(window_clip_grouping="direction")
+    execution = replace(recipe.execution, cuda_graph=False, distributed_actor_cuda_graph=False)
+    return replace(recipe, execution=execution)
+
+
+@configclass
+class D0C10Cfg(D0Cfg):
+    depth: dict = asdict(D0Config("C10"))
+    supermimic: dict = asdict(_render_recipe())
 
 
 @configclass

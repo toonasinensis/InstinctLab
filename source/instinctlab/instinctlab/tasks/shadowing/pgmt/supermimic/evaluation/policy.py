@@ -9,7 +9,7 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.perception.pgmt_models import D
 from instinctlab.tasks.shadowing.pgmt.supermimic.pgmt_models import PGMTPolicy, PolicyNormalizer
 
 
-def load_policy(saved, num_actions, device, weights):
+def load_policy(saved, num_actions, device, weights, *, native=None):
     from isaaclab.utils import string_to_callable
 
     policy_cfg = copy.deepcopy(saved["supermimic"]["contract"]["policy"])
@@ -36,4 +36,8 @@ def load_policy(saved, num_actions, device, weights):
     norm = norm.to(device).eval().requires_grad_(False)
     execution = ExecutionCfg(**saved["supermimic"]["contract"]["options"]["execution"])
     policy = policy_type(actor, norm, execution).eval()
+    if "depth" in saved["supermimic"]["contract"]:
+        from ..perception.d0_inference import D0Inference
+
+        policy = D0Inference.from_checkpoint(policy, saved, device, native)
     return policy, norm

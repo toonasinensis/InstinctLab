@@ -42,7 +42,7 @@ def run(args, cfg, saved):
         if cfg.seed is not None:
             native.seed(cfg.seed)
         observation, _ = env.reset()
-        policy, norm = load_policy(saved, env.num_actions, native.device, args.weights)
+        policy, norm = load_policy(saved, env.num_actions, native.device, args.weights, native=native)
         normalizer_before = {k: v.clone() for k, v in norm.state_dict().items()}
         metric = EpisodeMetrics(native)
         contact = ContactEvaluation(native, metric.finished) if args.contacts else None
