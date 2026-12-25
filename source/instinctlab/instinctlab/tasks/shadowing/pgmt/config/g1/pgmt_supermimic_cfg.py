@@ -195,6 +195,14 @@ class D0C10Cfg(D0Cfg):
 
 
 @configclass
+class D0D10Cfg(D0Cfg):
+    policy: HeightScanActorCfg = HeightScanActorCfg(
+        class_name="instinctlab.tasks.shadowing.pgmt.supermimic.perception.d0:D10Actor"
+    )
+    depth: dict = asdict(D0Config("D10"))
+
+
+@configclass
 class G1PGMTSuperMimicBaselineCfg(G1PGMTSuperMimicCfg):
     tune_newton_contacts: bool = False
     policy: HeightScanActorCfg = HeightScanActorCfg()

@@ -32,7 +32,7 @@ class D0Config:
     bf16: bool = True
 
     def __post_init__(self):
-        if self.variant not in ("A50", "A10", "B50", "B10", "C10"):
+        if self.variant not in ("A50", "A10", "B50", "B10", "C10", "D10"):
             raise ValueError(self.variant)
         if (
             (self.max_latent_age is not None and self.max_latent_age < 0)
@@ -111,9 +111,38 @@ class D0Actor(CnnActor):
         return history, reference, packed[..., :64]
 
 
-def actor_observation(physical, latent):
+class _PolicyLatent(_DetachedLatent):
+    def forward(self, z):
+        return (z - self.mean) / self.std
+
+
+class D10Actor(D0Actor):
+    """The actor owns the only depth CNN, including in optimizer, DDP and EMA snapshots."""
+
+    def __init__(self, num_actions=29, **kwargs):
+        super().__init__(num_actions, **kwargs)
+        self.height_encoder = _PolicyLatent()
+        self.encoder = PGMTDepthEncoder()
+
+
+class PolicyVision:
+    """Raycast has no state derivative. Only the policy loss trains the CNN."""
+
+    def __init__(self, actor, cfg, device):
+        self.cfg = cfg
+        self.pre = DepthInput().to(device)
+        self.encoder = actor.encoder
+
+    def encode(self, image):
+        x = self.pre(image.detach())
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.cfg.bf16 and x.is_cuda):
+            return self.encoder(x).float()
+
+
+def actor_observation(physical, latent, *, policy_gradient=False):
     # Reserve the original scan width for the shared physical normalizer. Erase every privileged value.
-    return torch.cat((physical[..., :1678], F.pad(latent.detach().float(), (0, 123))), -1)
+    z = latent if policy_gradient else latent.detach()
+    return torch.cat((physical[..., :1678], F.pad(z.float(), (0, 123))), -1)
 
 
 def local_geometry(terrain, state):

@@ -19,10 +19,14 @@ class D0Inference(nn.Module):
     def from_checkpoint(cls, policy, saved, device, native=None):
         contract = saved["supermimic"]["contract"]
         legacy = contract["depth_schema"] == "d0-elu-mm-48x64-e0-v1"
-        if not legacy and contract["depth_schema"] != "d0-elu-mm-32x48-e0-v2":
-            raise ValueError("Unsupported depth input contract")
-        encoder = PGMTDepthEncoder().to(device).eval().requires_grad_(False)
-        encoder.load_state_dict(saved["depth"]["target"])
+        if contract["depth_schema"] == "d0-policy-cnn-v1":
+            # Actor loading already selected a matched pair of online or EMA weights.
+            encoder = policy.network.encoder
+        else:
+            if not legacy and contract["depth_schema"] != "d0-elu-mm-32x48-e0-v2":
+                raise ValueError("Unsupported depth input contract")
+            encoder = PGMTDepthEncoder().to(device).eval().requires_grad_(False)
+            encoder.load_state_dict(saved["depth"]["target"])
         renderer = None
         if native is not None:
             from .d0_camera import DepthRenderer

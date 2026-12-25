@@ -55,6 +55,7 @@ for suffix, env_class, agent_class in (
     ("D0B50", "G1PGMTSuperMimicDREnvCfg", "D0B50Cfg"),
     ("D0B10", "G1PGMTSuperMimicDREnvCfg", "D0B10Cfg"),
     ("D0C10", "G1PGMTSuperMimicDREnvCfg", "D0C10Cfg"),
+    ("D0D10", "G1PGMTSuperMimicDREnvCfg", "D0D10Cfg"),
     ("Baseline", "G1PGMTSuperMimicEnvCfg", "G1PGMTSuperMimicBaselineCfg"),
 ):
     register_backend_tasks(
