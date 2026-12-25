@@ -85,6 +85,22 @@ class D0Tests(unittest.TestCase):
             self.assertEqual(cfg["depth"]["frames"], 32)
         self.assertTrue(base["actor_scan_dr"]["enabled"])
 
+    def test_full_only_removes_age_filter(self):
+        from instinctlab.tasks.shadowing.pgmt.supermimic.learners.d0_joint import recent_targets
+
+        old = recipes.D0A10Cfg().to_dict()["depth"]
+        full = recipes.D0A10FullCfg().to_dict()["depth"]
+        self.assertEqual(full, dict(old, max_latent_age=None))
+        start = torch.tensor([[0], [150]])
+        end = torch.tensor([[1, 2, 3], [151, 152, 153]])
+        self.assertEqual(recent_targets(start, end, 200, old["max_latent_age"]).sum().item(), 3)
+        use = recent_targets(start, end, 200, full["max_latent_age"])
+        valid = torch.tensor([[True, True, True], [True, False, True]])
+        data = dict(image_valid=torch.ones_like(valid), next_image_valid=valid, fresh=torch.tensor(
+            [[False, True, True], [True, True, True]]))
+        causal = torch.tensor([[1, 1, 0], [1, 1, 1]])
+        torch.testing.assert_close(latent_mask(data, causal) * use, torch.tensor([[0, 1, 0], [1, 0, 0]]))
+
     def test_z16_and_invalid(self):
         p = DepthInput()
         raw = torch.tensor([0, 1, 1000, 2500, 65535], dtype=torch.uint16)[:, None, None].expand(-1, 32, 48)

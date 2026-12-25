@@ -22,7 +22,7 @@ from .pgmt_perception import PGMTDepthEncoder
 class D0Config:
     variant: str
     frames: int = 32
-    max_latent_age: int = 100
+    max_latent_age: int | None = 100
     batch: int = 512
     updates: int = 10
     ema: float = 0.99
@@ -35,7 +35,7 @@ class D0Config:
         if self.variant not in ("A50", "A10", "B50", "B10", "C10"):
             raise ValueError(self.variant)
         if (
-            self.max_latent_age < 0
+            (self.max_latent_age is not None and self.max_latent_age < 0)
             or min(self.frames, self.batch, self.updates, self.chunk, self.lr) <= 0
             or not 0 <= self.ema < 1
         ):

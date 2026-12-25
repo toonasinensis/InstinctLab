@@ -100,6 +100,9 @@ def latent_mask(data, physical_mask):
 
 def recent_targets(start_versions, successor_versions, current, limit):
     # A starts from the cached first z. Only real successors supervise its open-loop predictions.
+    if limit is None:
+        # Full replay still uses the causal, valid-image and refresh masks in latent_mask.
+        return torch.ones_like(successor_versions, dtype=torch.bool)
     cutoff = current - limit
     return (start_versions[..., :1] >= cutoff) & (successor_versions >= cutoff)
 

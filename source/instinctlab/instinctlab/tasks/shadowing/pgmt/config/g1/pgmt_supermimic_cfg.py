@@ -175,6 +175,11 @@ class D0A10Cfg(D0Cfg):
 
 
 @configclass
+class D0A10FullCfg(D0Cfg):
+    depth: dict = asdict(D0Config("A10", max_latent_age=None))
+
+
+@configclass
 class D0B50Cfg(D0Cfg):
     depth: dict = asdict(D0Config("B50"))
 

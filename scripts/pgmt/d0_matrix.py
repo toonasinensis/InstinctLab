@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-EXPERIMENTS = ("H", "D0-A50", "D0-B50", "D0-A10", "D0-B10", "D0-C10")
+EXPERIMENTS = ("H", "D0-A50", "D0-B50", "D0-A10", "D0-B10", "D0-C10", "D0-A10-Full")
 
 
 def command(experiment, stage, seed, output):
@@ -102,6 +102,9 @@ def preflight(cmd, repo, env):
     depth = "SuperMimicD0" in cmd[cmd.index("--task") + 1]
     if recent[-1]["Curriculum/flat_warmup"] or (depth and not recent[-1].get("Depth/visual_graph")):
         raise RuntimeError("Missing terrain switch or visual graph")
+    if "D0A10Full" in cmd[cmd.index("--task") + 1]:
+        if any(m["Depth/stale_fraction"] != 0 or m["Depth/fresh_targets"] <= 0 for m in recent):
+            raise RuntimeError("Full replay must supervise fresh targets without age rejection")
     print(
         "Mean milliseconds, last 25 updates", 1000 * statistics.mean(r["Performance/iteration_seconds"] for r in recent)
     )
