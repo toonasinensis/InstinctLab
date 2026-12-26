@@ -10,7 +10,20 @@ import subprocess
 import sys
 from pathlib import Path
 
-EXPERIMENTS = ("H", "D0-A50", "D0-B50", "D0-A10", "D0-B10", "D0-C10", "D0-A10-Full", "D0-D10")
+EXPERIMENTS = (
+    "H",
+    "D0-A50",
+    "D0-B50",
+    "D0-A10",
+    "D0-B10",
+    "D0-C10",
+    "D0-A10-Full",
+    "D0-D10",
+    "D0-B10-LN",
+    "D0-C10-LN",
+    "D0-D10-LN",
+    "D0-J10-LN",
+)
 
 
 def command(experiment, stage, seed, output):
@@ -100,7 +113,10 @@ def preflight(cmd, repo, env):
         if not recent[-1].get("Performance/cuda_graph_" + key):
             raise RuntimeError(f"Missing {key} graph")
     depth = "SuperMimicD0" in cmd[cmd.index("--task") + 1]
-    if "D0D10" in cmd[cmd.index("--task") + 1]:
+    if "D0J10LN" in cmd[cmd.index("--task") + 1]:
+        if not all(m.get("Depth/aux_gradient_norm", 0) > 0 for m in recent):
+            raise RuntimeError("Missing J10 reconstruction gradient")
+    if any(v in cmd[cmd.index("--task") + 1] for v in ("D0D10", "D0J10LN")):
         if not all(m.get("Encoder/encoder_gradient_norm", 0) > 0 for m in recent):
             raise RuntimeError("Missing policy gradient to the D10 encoder")
         depth = False  # D10 has no separate visual optimizer or graph.
