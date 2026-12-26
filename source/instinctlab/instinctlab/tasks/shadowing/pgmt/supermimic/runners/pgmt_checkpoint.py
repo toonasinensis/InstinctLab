@@ -58,6 +58,9 @@ def restore_environment(runner, state):
 def contract(runner):
     options = asdict(runner.options)
     # Keep the previous checkpoint contract when these features are disabled.
+    for section, key in (("policy", "critic_residual"),):
+        if not options[section][key]:
+            del options[section][key]
     if not options["dynamics"]["foot_patch"]:
         del options["dynamics"]["foot_patch"]
     if not options["collection"]["freeze_after"]:

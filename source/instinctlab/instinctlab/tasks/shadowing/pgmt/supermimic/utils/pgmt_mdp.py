@@ -274,6 +274,52 @@ class PGMTMDP:
             -1,
         )
 
+    @property
+    def tracking_residual_width(self):
+        # Joint position, rate, signed limit excess, hands/feet, root pose and twist, three costs.
+        return 3 * self.layout.joints + 3 * self.rewards.ee_ids.numel() + 15 + 3
+
+    def tracking_residual(self, state, positions, support, ids, context):
+        """Zero-centred critic features. Positions are world FK, references are root-relative."""
+        x = self.state_layout.unpack(state)
+        q, qd = x["joint_position"], x["joint_velocity"]
+        lo, hi = self.rewards.limits[ids].unbind(-1)
+        excess = (q - hi).relu() - (lo - q).relu()
+        rot, ref = x["rotation"], context["ref_rotation"]
+        ee = self.rewards.ee_ids
+        current = positions.index_select(1, ee) - x["position"][:, None]
+        target = context["ref_body_position"].index_select(1, ee)
+        limb = quat_apply_inverse(rot[:, None], current) - quat_apply_inverse(ref[:, None], target)
+        offset = x["position"] - context["ref_position"]
+        offset = torch.cat((offset[:, :2], offset[:, 2:] - support[:, None]), -1)
+        orientation = matrix_from_quat(rot).transpose(-1, -2) @ matrix_from_quat(ref)
+        identity = torch.eye(3, dtype=state.dtype, device=state.device)
+        rotation_error = (orientation - identity)[:, :, :2].flatten(1)
+        spin = context["ref_body_angular"][:, self.command.motion_anchor_body_index]
+        joint_error = q - context["ref_q"]
+        errors = torch.cat(
+            (
+                joint_error,
+                0.1 * (qd - context["ref_qd"]),
+                excess,
+                limb.flatten(1),
+                quat_apply_inverse(rot, offset),
+                0.5 * quat_apply_inverse(rot, x["linear_velocity"] - context["ref_velocity"]),
+                0.25 * quat_apply_inverse(rot, x["angular_velocity"] - spin),
+            ),
+            -1,
+        )
+        # Smooth bounded costs, independent of the training reward and its weights.
+        costs = torch.stack(
+            (
+                offset.square().sum(-1) / 0.3**2,
+                limb.square().sum(-1).mean(-1) / 0.3**2,
+                joint_error.square().mean(-1) / 0.25**2,
+            ),
+            -1,
+        )
+        return torch.cat((3 * torch.tanh(errors / 3), rotation_error, 1 - torch.exp(-costs)), -1)
+
     def soft_survival(self, state, support, context, bodies):
         c = self.command
         position = bodies[0]

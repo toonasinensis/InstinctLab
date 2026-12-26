@@ -30,6 +30,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         self.device = context.device
         self._num_actions = self.representation.layout.joints
         chain = options.execution.compile == "chain"
+        if options.policy.critic_residual:
+            self.residual_forward = compile_function(mdp.tracking_residual, chain)
         self.features_forward = compile_function(self.features, chain)
         self.step_forward = compile_function(self.transition, chain)
         self.bodies_forward = compile_function(self.rewards.bodies, chain)
@@ -272,6 +274,28 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             valid=self.valid,
             reward_means=means,
         )
+        if self.options.policy.critic_residual:
+            # Reuse rollout FK, including the initial state. Backpropagate only through the bootstrap.
+            keys = (
+                "ref_position",
+                "ref_rotation",
+                "ref_body_position",
+                "ref_body_angular",
+                "ref_velocity",
+                "ref_q",
+                "ref_qd",
+            )
+            refs = {key: torch.stack([row[key] for row in self.contexts], 1).flatten(0, 1) for key in keys}
+            supports = torch.stack([self.data["support"][:, 0], *self.supports], 1)
+            residual = self.residual_forward(
+                all_states.flatten(0, 1),
+                bodies[0],
+                supports.flatten(),
+                ids[:, None].expand(-1, horizon + 1).flatten(),
+                refs,
+            ).reshape(batch, horizon + 1, -1)
+            result["features"] = torch.cat((self.critic_features, residual.detach()), -1)
+            result["terminal_features"] = torch.cat((self.current_features, residual[:, -1]), -1)
         return self.augment_trajectory(result, all_states, bodies)
 
     def augment_trajectory(self, result, states, bodies):

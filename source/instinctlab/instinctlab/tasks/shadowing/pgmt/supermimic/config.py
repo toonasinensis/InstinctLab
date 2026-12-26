@@ -69,6 +69,7 @@ class PolicyLearnerCfg:
     batch_size: int = 4096
     gamma: float = 0.99
     lam: float = 0.95
+    critic_residual: bool = False
     critic_epochs: int = 5
     critic_minibatches: int = 4
     critic_hidden: tuple[int, ...] = (512, 256, 128)
@@ -173,6 +174,8 @@ class SuperMimicCfg:
     critic_optimizer: OptimizerCfg = field(default_factory=lambda: OptimizerCfg(kind="muon"))
 
     def validate(self):
+        if self.policy.critic_residual and self.policy.value_gradient_weight:
+            raise ValueError("Batched residual critic requires value_gradient_weight=0")
         if self.execution.compile not in ("none", "selective", "chain"):
             raise ValueError("Unknown compilation mode")
         if self.representation.kind not in ("delta", "velocity", "structured"):

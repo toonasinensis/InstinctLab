@@ -291,6 +291,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             mdp.value_start = mdp.proprio_size - layout.joints
         observation_width = mdp.observation_layout.width - mdp.value_start
         width = observation_width + layout.feature_width + context.shape[-1] + mdp.critic_context_width
+        if options.policy.critic_residual:
+            width += mdp.tracking_residual_width
         with torch.random.fork_rng(devices=[device]):
             torch.manual_seed(cfg["seed"] + options.seeds.value)
             value = Value(width, options.policy.critic_hidden, bf16=options.execution.critic_bf16).to(device)
