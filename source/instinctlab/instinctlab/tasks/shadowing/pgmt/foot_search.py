@@ -53,9 +53,13 @@ def _select(
     z = tl.load(point + 2, keep, 0.0)
     pz = tl.load(position + foot * 3 + 2) + _rotate_row(rotation + foot * 9 + 6, x, y, z)
     height = tl.load(heights + foot * N + lane, keep, 0.0)
-    clearance = tl.where(keep, pz - height, float("inf"))
-    index = tl.argmin(clearance, axis=0, tie_break_left=True)
-    tl.store(indices + foot, index)
+    # Non-finite rollouts must never select padded lanes or cause invalid loads.
+    usable = keep & (tl.abs(pz - height) < float("inf"))
+    clearance = tl.where(usable, pz - height, float("inf"))
+    choice = tl.argmin(clearance, axis=0, tie_break_left=True)
+    good = (choice >= 0) & (choice < N) & (tl.sum(usable.to(tl.int32), 0) == N)
+    index = tl.where(good, choice, 0)
+    tl.store(indices + foot, tl.where(good, index, -1))
     selected = vertices + ((foot % FEET) * N + index) * 3
     vx = tl.load(selected)
     vy = tl.load(selected + 1)
@@ -96,7 +100,10 @@ def sole_search(
             r, p, vertices, heights, offsets[start:end], indices[start:end], feet, count, block, num_warps=2
         )
         del heights
-    return offsets, indices, valid
+    # Fail closed before reward backward. Do not silently train on a substituted contact.
+    ok = (indices >= 0) & (indices < count)
+    torch._assert_async(ok.all(), "Invalid sole clearance or vertex index in PGMT imagination")
+    return offsets, torch.where(ok, indices, 0), valid & ok
 
 
 @sole_search.register_fake

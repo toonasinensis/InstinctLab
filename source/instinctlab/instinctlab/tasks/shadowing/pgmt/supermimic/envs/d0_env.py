@@ -109,7 +109,9 @@ class D0Env(PGMTWorldModelEnv):
                 indices = offset + torch.arange(len(ids), device=ids.device)
                 frame_rows[ids] = torch.where(mask, indices, frame_rows[ids])
             else:
-                proposal = self.visual.encode(self.renderer(state[ids]))
+                # Warp inspects requires_grad even on views under no_grad. Keep
+                # the raycast out of autograd without detaching the dynamics.
+                proposal = self.visual.encode(self.renderer(state.detach()[ids]))
             z[ids] = torch.where(mask[:, None], proposal, previous[ids])
         if cfg.mode == "D":
             self.frame_rows.append(frame_rows)
