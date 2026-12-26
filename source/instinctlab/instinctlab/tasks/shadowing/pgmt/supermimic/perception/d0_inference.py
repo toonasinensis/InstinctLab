@@ -19,7 +19,7 @@ class D0Inference(nn.Module):
     def from_checkpoint(cls, policy, saved, device, native=None):
         contract = saved["supermimic"]["contract"]
         legacy = contract["depth_schema"] == "d0-elu-mm-48x64-e0-v1"
-        if contract["depth_schema"] == "d0-policy-cnn-v1":
+        if contract["depth_schema"] in ("d0-policy-cnn-v1", "d0-policy-ln-v1"):
             # Actor loading already selected a matched pair of online or EMA weights.
             encoder = policy.network.encoder
         else:

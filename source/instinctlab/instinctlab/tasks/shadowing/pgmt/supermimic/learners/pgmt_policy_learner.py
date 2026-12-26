@@ -22,6 +22,7 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.learners.policy_learner import 
 
 from ...selection import CLIP_DIRECTIONS
 from ...tensor_math import quat_apply_inverse
+from ..config import OptimizerCfg
 from .learner_utils import _capture_stream_and_pool
 from .pgmt_learner_utils import build_optimizers, hidden_matrices, optimize
 from .pgmt_survival import SurvivalReplay, survival_rows
@@ -121,6 +122,19 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
     def _build_optimizers(self, module):
         if module is self.value:
             return [build_optimizers(module, hidden_matrices(module.network), self.critic_cfg)]
+        if getattr(module, "split_encoder", False):
+            self.encoder_cfg = OptimizerCfg(kind="muon", lr=2e-4)
+            enc = module.encoder
+            self.encoder_params = list(enc.parameters())
+            ids = {id(p) for p in self.encoder_params}
+            self.head_params = [p for p in module.parameters() if id(p) not in ids]
+            self.encoder_optimizer = build_optimizers(enc, [enc.projection[0].weight], self.encoder_cfg)
+            self.aux_grad = [torch.zeros_like(p) for p in self.encoder_params] if module.joint_reconstruction else []
+            heads = torch.nn.ParameterList(self.head_params)
+            return [
+                build_optimizers(heads, hidden_matrices(module.action_head), self.actor_cfg),
+                self.encoder_optimizer,
+            ]
         return [build_optimizers(module, hidden_matrices(module.action_head), self.actor_cfg)]
 
     def _build_critic_optimizers(self, module):
@@ -163,8 +177,9 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         return (
             graph_state(
                 [self.policy.network, self.policy.normalizer, self.value, env.dynamics, env.dynamics.terrain],
-                [self.actor_optimizer],
+                self.actor_optimizers,
             )
+            + getattr(self, "aux_grad", [])
             + [env.xi, env.foot_rewards.scale]
             + self._window_clip_tables()
         )
@@ -399,6 +414,25 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             objective = objective * importance
         return -objective.mean(), targets
 
+    def _split_step(self, loss):
+        # Policy backward includes both actor and encoder DDP reductions. Auxiliary
+        # gradients were already globally normalized at the same encoder weights.
+        self.actor_optimizer.zero_grad()
+        self.encoder_optimizer.zero_grad()
+        loss.backward()
+        grads = [p.grad for p in self.encoder_params]
+        policy_norm = torch.stack([g.square().sum() for g in grads]).sum().sqrt()
+        if self.aux_grad:
+            torch._foreach_add_(grads, self.aux_grad)
+        actor_norm = torch.nn.utils.clip_grad_norm_(self.head_params, self.actor_cfg.max_grad_norm)
+        if self.actor_cfg.clip_grad_value > 0:
+            torch.nn.utils.clip_grad_value_(self.head_params, self.actor_cfg.clip_grad_value)
+        enc_norm = torch.nn.utils.clip_grad_norm_(self.encoder_params, self.encoder_cfg.max_grad_norm)
+        torch._assert_async(torch.isfinite(actor_norm + enc_norm), "Nonfinite split gradient")
+        self.actor_optimizer.step()
+        self.encoder_optimizer.step()
+        return actor_norm.detach(), policy_norm.detach()
+
     def _train_batch(self, inputs):
         if "observation_noise" in inputs and "contexts" not in inputs:
             # Construct the reference windows on the capture stream. Only starts
@@ -435,9 +469,12 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             weight = self._window_weight(norm, clip["threshold"], self.cfg.window_clip_soft)
             weighted = (weight[:, None, None] * gradient).transpose(0, 1)  # (H, B, A)
             loss = self.recompute_objective(torch.stack(clip["actor_inputs"]), weighted.detach())
-        result["grad_norm"] = optimize(
-            self.actor_optimizer, loss, list(self.policy.network.parameters()), self.actor_cfg
-        )
+        if hasattr(self, "encoder_optimizer"):
+            result["grad_norm"], result["Encoder/policy_gradient_norm"] = self._split_step(loss)
+        else:
+            result["grad_norm"] = optimize(
+                self.actor_optimizer, loss, list(self.policy.network.parameters()), self.actor_cfg
+            )
         if self.cfg.window_clip != "none":
             clip, self._window_clip = self._window_clip, None
             if not exact:
@@ -765,9 +802,16 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
 
     @torch.no_grad()
     def update_ema(self):
-        torch._foreach_lerp_(
-            list(self.ema.parameters()), list(self.policy.network.parameters()), 1 - self.cfg.ema_decay
-        )
+        if hasattr(self, "encoder_optimizer"):
+            # Match E0's separate encoder decay. Never apply the actor EMA a second time.
+            head = [p for n, p in self.ema.named_parameters() if not n.startswith("encoder.")]
+            torch._foreach_lerp_(head, self.head_params, 1 - self.cfg.ema_decay)
+            decay = min(0.99, self.actor_updates / (self.actor_updates + 9))
+            torch._foreach_lerp_(list(self.ema.encoder.parameters()), self.encoder_params, 1 - decay)
+        else:
+            torch._foreach_lerp_(
+                list(self.ema.parameters()), list(self.policy.network.parameters()), 1 - self.cfg.ema_decay
+            )
         for averaged, current in zip(self.ema.buffers(), self.policy.network.buffers(), strict=True):
             averaged.copy_(current)
 
@@ -777,6 +821,9 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             value=self.value.state_dict(),
             ema=self.ema.state_dict(),
             actor_optimizer=self.actor_optimizer.state_dict(),
+            **(
+                {"encoder_optimizer": self.encoder_optimizer.state_dict()} if hasattr(self, "encoder_optimizer") else {}
+            ),
             value_optimizer=self.value_optimizer.state_dict(),
             actor_updates=self.actor_updates,
             critic_updates=self.critic_updates,
@@ -801,6 +848,8 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
         self.value.load_state_dict(state["value"])
         self.ema.load_state_dict(state["ema"])
         self.actor_optimizer.load_state_dict(state["actor_optimizer"])
+        if hasattr(self, "encoder_optimizer"):
+            self.encoder_optimizer.load_state_dict(state["encoder_optimizer"])
         self.value_optimizer.load_state_dict(state["value_optimizer"])
         self.actor_updates, self.critic_updates = state["actor_updates"], state["critic_updates"]
         names = (

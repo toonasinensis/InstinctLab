@@ -6,7 +6,7 @@ from dataclasses import asdict
 from ...config.g1.pgmt_head_camera_cfg import head_camera_mount
 from ..envs.d0_env import D0Env
 from ..learners.d0_joint import JointLearner, JointValidation, enable_joint
-from ..perception.d0 import D0Config, FrameReplay, PolicyVision, VisualLearner, actor_observation
+from ..perception.d0 import D0Config, FrameReplay, JointReconstruction, PolicyVision, VisualLearner, actor_observation
 from ..perception.d0_camera import DepthRenderer
 from ..pgmt_sim_context import ordinary
 from . import pgmt_checkpoint
@@ -52,6 +52,14 @@ class D0Runner(PGMTSuperMimicRunner):
             self.frames = FrameReplay(n, self.depth, self.device)
             self.version = torch.zeros(n, dtype=torch.int32, device=self.device)
             self.probes = DriftProbes(self.options.collection.replay_steps, min(n, 4), self.device)
+        if self.depth.joint_reconstruction:
+            with torch.random.fork_rng(devices=[self.device]):
+                torch.manual_seed(train_cfg["seed"] + 71527)
+                self.aux = JointReconstruction(self.depth, self.device)
+            self.frames = FrameReplay(n, self.depth, self.device)
+            self.generators["depth"] = torch.Generator(device=self.device).manual_seed(
+                train_cfg["seed"] + self.rank + 8137
+            )
         self.wm_env.renderer, self.wm_env.visual = self.renderer, self.visual
 
     def _build_world_model(self):
@@ -88,6 +96,10 @@ class D0Runner(PGMTSuperMimicRunner):
             self.exposed[group] = True
             if self.depth.mode == "D":
                 self.camera_pose[group] = pose[:, :42]
+                if self.depth.joint_reconstruction:
+                    self.frames.insert(
+                        group, image, pose, self.terrain, tick=self.collection_steps + int(not reset), reset=reset
+                    )
             else:
                 self.frames.insert(
                     group, image, pose, self.terrain, tick=self.collection_steps + int(not reset), reset=reset
@@ -136,6 +148,14 @@ class D0Runner(PGMTSuperMimicRunner):
             self.policy.network.height_encoder.update(self.z_sums)
             self.z_std = self.policy.network.height_encoder.std.mean()
 
+    def _update_policy(self, train_actor):
+        if train_actor and self.depth.joint_reconstruction:
+            eligible = self.options.world_model.training_ids(self.ids)
+            self.depth_metrics.update(
+                self.aux.prepare(self.policy_learner, self.frames, eligible, self.generators["depth"])
+            )
+        return super()._update_policy(train_actor)
+
     def _sample_wm_batches(self):
         if self.depth.mode == "D":
             self.depth_metrics = {"Depth/actor_z_std": self.z_std}
@@ -160,7 +180,7 @@ class D0Runner(PGMTSuperMimicRunner):
             depth=asdict(self.depth),
             camera=self.mount | dict(fov_deg=(87, 58), resolution=(64, 36), crop_xy=(8, 2), far_m=2.5),
             depth_schema=(
-                "d0-e0-ln-v1"
+                ("d0-policy-ln-v1" if self.depth.mode == "D" else "d0-e0-ln-v1")
                 if self.depth.ln
                 else ("d0-policy-cnn-v1" if self.depth.mode == "D" else "d0-elu-mm-32x48-e0-v2")
             ),
@@ -172,7 +192,10 @@ class D0Runner(PGMTSuperMimicRunner):
         super()._cleanup()
 
     def save(self, path):
-        pgmt_checkpoint.save(self, path, depth={} if self.depth.mode == "D" else self.visual.state_dict())
+        depth = {} if self.depth.mode == "D" else self.visual.state_dict()
+        if self.depth.joint_reconstruction:
+            depth["aux"] = self.aux.state_dict()
+        pgmt_checkpoint.save(self, path, depth=depth)
 
     def get_inference_policy(self, device=None):
         from ..perception.d0_inference import D0Inference
@@ -184,6 +207,10 @@ class D0Runner(PGMTSuperMimicRunner):
         self.exposed.zero_()
         if self.depth.mode == "D":
             self.camera_pose.zero_()
+            if self.depth.joint_reconstruction:
+                self.aux.load_state_dict(saved["aux"])
+                self.frames.count.zero_()
+                self.frames.episode.zero_()
         else:
             self.visual.load_state_dict(saved)
             self.frames.count.zero_()

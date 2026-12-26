@@ -32,7 +32,7 @@ class D0Config:
     bf16: bool = True
 
     def __post_init__(self):
-        if self.variant not in ("A50", "A10", "B50", "B10", "C10", "D10", "B10LN", "C10LN"):
+        if self.variant not in ("A50", "A10", "B50", "B10", "C10", "D10", "B10LN", "C10LN", "D10LN", "J10LN"):
             raise ValueError(self.variant)
         if (
             (self.max_latent_age is not None and self.max_latent_age < 0)
@@ -47,7 +47,12 @@ class D0Config:
 
     @property
     def mode(self):
-        return self.variant[0]
+        # J uses exactly the same policy-gradient raycast path as D.
+        return "D" if self.joint_reconstruction else self.variant[0]
+
+    @property
+    def joint_reconstruction(self):
+        return self.variant == "J10LN"
 
     @property
     def ln(self):
@@ -140,6 +145,22 @@ class LNActor(D0Actor):
     def __init__(self, num_actions=29, **kwargs):
         super().__init__(num_actions, **kwargs)
         self.height_encoder = nn.Identity()
+
+
+class PolicyLNActor(LNActor):
+    split_encoder = True
+    joint_reconstruction = False
+
+    def __init__(self, num_actions=29, **kwargs):
+        super().__init__(num_actions, **kwargs)
+        # Match the independent E0 stream without changing reset or policy RNG.
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(torch.initial_seed() + 71527)
+            self.encoder = NormalizedEncoder()
+
+
+class JointLNActor(PolicyLNActor):
+    joint_reconstruction = True
 
 
 class PolicyVision:
@@ -367,3 +388,71 @@ class VisualLearner:
             if module is not None:
                 module.load_state_dict(data[name])
         self.version = int(data["version"])
+
+
+class JointReconstruction:
+    """Evaluate E0 on the current policy CNN without invoking its DDP hooks twice.
+
+    A stateless copy carries only this iteration's gradients. The optimizer for
+    the shared encoder is owned exclusively by the actor learner.
+    """
+
+    def __init__(self, cfg, device):
+        self.cfg = cfg
+        self.net = Representation(ln=True).to(device)
+        self.pre = DepthInput().to(device)
+        self.opt = OptimizerCfg(kind="muon", lr=cfg.lr)
+        decoder = self.net.decoder
+        self.optimizer = build_optimizers(decoder, hidden_matrices(decoder), self.opt)
+        if dist.is_initialized():
+            for p in decoder.parameters():
+                dist.broadcast(p.detach(), 0)
+
+    @torch.enable_grad()
+    def prepare(self, learner, replay, eligible, generator):
+        self.net.encoder.load_state_dict(learner.policy.network.encoder.state_dict())
+        self.net.zero_grad(set_to_none=True)
+        cfg = self.cfg
+        ids = eligible[
+            torch.randint(len(eligible), (cfg.updates, cfg.batch), device=eligible.device, generator=generator)
+        ]
+        totals = torch.zeros(2, device=eligible.device)
+        for rows in ids:
+            image, height, mask, _ = replay.sample(rows, generator)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=cfg.bf16 and image.is_cuda):
+                out = self.net.decoder(self.net.encoder(self.pre(image)))
+            loss = torch.where(mask, out.float() - height, 0).square().sum()
+            loss.backward()
+            totals[0].add_(loss.detach())
+            totals[1].add_(mask.sum())
+        grads = [p.grad for p in self.net.parameters()]
+        flat = torch.cat([v.flatten() for v in grads])
+        if dist.is_initialized():
+            dist.all_reduce(totals)
+            dist.all_reduce(flat)
+        # Sum over all valid height cells on all ranks. One combined encoder
+        # update per actor step, irrespective of the number of replay batches.
+        den = totals[1].clamp_min(1)
+        flat.div_(den)
+        torch._assert_async(torch.isfinite(flat).all(), "Invalid J10 reconstruction gradient")
+        for dst, src in zip(grads, flat.split([v.numel() for v in grads]), strict=True):
+            dst.copy_(src.view_as(dst))
+        for dst, src in zip(learner.aux_grad, self.net.encoder.parameters(), strict=True):
+            dst.copy_(src.grad)
+        norm = torch.stack([v.square().sum() for v in learner.aux_grad]).sum().sqrt()
+        if totals[1].item() > 0:
+            torch.nn.utils.clip_grad_norm_(self.net.decoder.parameters(), self.opt.max_grad_norm)
+            self.optimizer.step()
+        return {
+            "Depth/height_mse": totals[0] / den,
+            "Depth/aux_gradient_norm": norm,
+            "Depth/aux_valid_cells": totals[1],
+            "Depth/aux_batches": float(cfg.updates),
+        }
+
+    def state_dict(self):
+        return {"decoder": self.net.decoder.state_dict(), "optimizer": self.optimizer.state_dict()}
+
+    def load_state_dict(self, state):
+        self.net.decoder.load_state_dict(state["decoder"])
+        self.optimizer.load_state_dict(state["optimizer"])

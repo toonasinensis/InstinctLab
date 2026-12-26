@@ -258,3 +258,19 @@ class D0C10LNCfg(D0Cfg):
         class_name="instinctlab.tasks.shadowing.pgmt.supermimic.perception.d0:LNActor"
     )
     depth: dict = asdict(D0Config("C10LN"))
+
+
+@configclass
+class D0D10LNCfg(D0Cfg):
+    policy: HeightScanActorCfg = HeightScanActorCfg(
+        class_name="instinctlab.tasks.shadowing.pgmt.supermimic.perception.d0:PolicyLNActor"
+    )
+    depth: dict = asdict(D0Config("D10LN"))
+
+
+@configclass
+class D0J10LNCfg(D0Cfg):
+    policy: HeightScanActorCfg = HeightScanActorCfg(
+        class_name="instinctlab.tasks.shadowing.pgmt.supermimic.perception.d0:JointLNActor"
+    )
+    depth: dict = asdict(D0Config("J10LN"))
