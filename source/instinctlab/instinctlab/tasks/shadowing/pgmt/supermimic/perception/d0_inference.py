@@ -3,7 +3,7 @@
 import torch
 from torch import nn
 
-from .d0 import D0Config, DepthInput, actor_observation
+from .d0 import D0Config, DepthInput, NormalizedEncoder, actor_observation
 from .pgmt_perception import PGMTDepthEncoder
 
 
@@ -23,9 +23,10 @@ class D0Inference(nn.Module):
             # Actor loading already selected a matched pair of online or EMA weights.
             encoder = policy.network.encoder
         else:
-            if not legacy and contract["depth_schema"] != "d0-elu-mm-32x48-e0-v2":
+            if not legacy and contract["depth_schema"] not in ("d0-elu-mm-32x48-e0-v2", "d0-e0-ln-v1"):
                 raise ValueError("Unsupported depth input contract")
-            encoder = PGMTDepthEncoder().to(device).eval().requires_grad_(False)
+            encoder_type = NormalizedEncoder if contract["depth_schema"] == "d0-e0-ln-v1" else PGMTDepthEncoder
+            encoder = encoder_type().to(device).eval().requires_grad_(False)
             encoder.load_state_dict(saved["depth"]["target"])
         renderer = None
         if native is not None:

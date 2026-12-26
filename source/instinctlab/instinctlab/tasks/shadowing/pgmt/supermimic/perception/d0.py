@@ -32,7 +32,7 @@ class D0Config:
     bf16: bool = True
 
     def __post_init__(self):
-        if self.variant not in ("A50", "A10", "B50", "B10", "C10", "D10"):
+        if self.variant not in ("A50", "A10", "B50", "B10", "C10", "D10", "B10LN", "C10LN"):
             raise ValueError(self.variant)
         if (
             (self.max_latent_age is not None and self.max_latent_age < 0)
@@ -43,11 +43,15 @@ class D0Config:
 
     @property
     def period(self):
-        return 5 if self.variant.endswith("10") else 1
+        return 5 if self.variant.removesuffix("LN").endswith("10") else 1
 
     @property
     def mode(self):
         return self.variant[0]
+
+    @property
+    def ln(self):
+        return self.variant.endswith("LN")
 
 
 class DepthInput(nn.Module):
@@ -123,6 +127,19 @@ class D10Actor(D0Actor):
         super().__init__(num_actions, **kwargs)
         self.height_encoder = _PolicyLatent()
         self.encoder = PGMTDepthEncoder()
+
+
+class NormalizedEncoder(PGMTDepthEncoder):
+    def forward(self, depth):
+        return F.layer_norm(super().forward(depth).float(), (64,))
+
+
+class LNActor(D0Actor):
+    """Visual features arrive normalized. B and C do not update the encoder from policy."""
+
+    def __init__(self, num_actions=29, **kwargs):
+        super().__init__(num_actions, **kwargs)
+        self.height_encoder = nn.Identity()
 
 
 class PolicyVision:
@@ -215,9 +232,9 @@ class FrameReplay:
 
 
 class Representation(nn.Module):
-    def __init__(self):
+    def __init__(self, ln=False):
         super().__init__()
-        self.encoder = PGMTDepthEncoder()
+        self.encoder = NormalizedEncoder() if ln else PGMTDepthEncoder()
         self.decoder = mlp(64, (128, 256, 512), 187)
 
 
@@ -228,7 +245,7 @@ class VisualLearner:
         self.cfg = cfg
         stream = _capture_stream_and_pool(torch.device(device))[0] if capture else None
         self.pre = DepthInput().to(device)
-        self.online = Representation().to(device)
+        self.online = Representation(cfg.ln).to(device)
         self.opt = OptimizerCfg(kind="muon", lr=cfg.lr)
         matrices = [self.online.encoder.projection[0].weight, *hidden_matrices(self.online.decoder)]
         self.optimizer = build_optimizers(self.online, matrices, self.opt)
@@ -238,6 +255,8 @@ class VisualLearner:
         self.predictor = None
         if cfg.mode == "B":
             self.predictor = mlp(219, (512, 256), 64).to(device)
+            if cfg.ln:
+                self.predictor.append(nn.LayerNorm(64, elementwise_affine=False))
             self.direct = distributed_objective(self.predictor, self._direct, capture_stream=stream)
             self.direct_optimizer = build_optimizers(self.predictor, hidden_matrices(self.predictor), self.opt)
 

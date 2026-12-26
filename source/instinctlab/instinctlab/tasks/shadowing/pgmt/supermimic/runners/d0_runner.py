@@ -126,15 +126,23 @@ class D0Runner(PGMTSuperMimicRunner):
 
     def _finish_collection(self):
         super()._finish_collection()
-        self.policy.network.height_encoder.update(self.z_sums)
+        if self.depth.ln:
+            count = self.z_sums[-1].clamp_min(1)
+            self.z_std = (
+                ((self.z_sums[64:128] / count) - (self.z_sums[:64] / count).square()).clamp_min(0).sqrt().mean()
+            )
+            self.z_sums.zero_()
+        else:
+            self.policy.network.height_encoder.update(self.z_sums)
+            self.z_std = self.policy.network.height_encoder.std.mean()
 
     def _sample_wm_batches(self):
         if self.depth.mode == "D":
-            self.depth_metrics = {"Depth/actor_z_std": self.policy.network.height_encoder.std.mean()}
+            self.depth_metrics = {"Depth/actor_z_std": self.z_std}
             return super()._sample_wm_batches()
         eligible = self.options.world_model.training_ids(self.ids)
         self.depth_metrics = self.visual.update(self.frames, eligible, self.generators["depth"])
-        self.depth_metrics["Depth/actor_z_std"] = self.policy.network.height_encoder.std.mean()
+        self.depth_metrics["Depth/actor_z_std"] = self.z_std
         if self.depth.mode == "A":
             self.world_model_learner.encoder_version = self.visual.version
         if self.learner_round % 100 == 0:
@@ -151,7 +159,11 @@ class D0Runner(PGMTSuperMimicRunner):
         return super().checkpoint_extra_contract() | dict(
             depth=asdict(self.depth),
             camera=self.mount | dict(fov_deg=(87, 58), resolution=(64, 36), crop_xy=(8, 2), far_m=2.5),
-            depth_schema="d0-policy-cnn-v1" if self.depth.mode == "D" else "d0-elu-mm-32x48-e0-v2",
+            depth_schema=(
+                "d0-e0-ln-v1"
+                if self.depth.ln
+                else ("d0-policy-cnn-v1" if self.depth.mode == "D" else "d0-elu-mm-32x48-e0-v2")
+            ),
         )
 
     def _cleanup(self):

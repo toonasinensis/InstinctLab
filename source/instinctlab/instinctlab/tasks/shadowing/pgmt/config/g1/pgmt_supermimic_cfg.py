@@ -242,3 +242,19 @@ class G1PGMTSuperMimicTFEnvCfg(G1PGMTScan187EnvCfg):
 class G1PGMTSuperMimicTFCfg(G1PGMTSuperMimicBaselineCfg):
     policy: FourGlimpseActorCfg = FourGlimpseActorCfg()
     run_name: str = "FourGlimpseTF"
+
+
+@configclass
+class D0B10LNCfg(D0Cfg):
+    policy: HeightScanActorCfg = HeightScanActorCfg(
+        class_name="instinctlab.tasks.shadowing.pgmt.supermimic.perception.d0:LNActor"
+    )
+    depth: dict = asdict(D0Config("B10LN"))
+
+
+@configclass
+class D0C10LNCfg(D0Cfg):
+    policy: HeightScanActorCfg = HeightScanActorCfg(
+        class_name="instinctlab.tasks.shadowing.pgmt.supermimic.perception.d0:LNActor"
+    )
+    depth: dict = asdict(D0Config("C10LN"))
