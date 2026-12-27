@@ -14,6 +14,7 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.config import (
     SuperMimicCfg,
 )
 from instinctlab.tasks.shadowing.pgmt.supermimic.perception.d0 import D0Config
+from instinctlab.tasks.shadowing.pgmt.supermimic.perception.temporal_live import TemporalConfig
 from instinctlab.tasks.shadowing.pgmt.supermimic.runners.reset_sampling import ReturnSamplerCfg
 
 from .agents.instinct_rl_ppo_cfg import AlgorithmCfg, NormalizersCfg
@@ -274,3 +275,9 @@ class D0J10LNCfg(D0Cfg):
         class_name="instinctlab.tasks.shadowing.pgmt.supermimic.perception.d0:JointLNActor"
     )
     depth: dict = asdict(D0Config("J10LN"))
+
+
+@configclass
+class D0TemporalCfg(D0C10LNCfg):
+    runner_class_name: str = "instinctlab.tasks.shadowing.pgmt.supermimic.runners.temporal_runner:TemporalRunner"
+    depth: dict = asdict(TemporalConfig("C10LN"))

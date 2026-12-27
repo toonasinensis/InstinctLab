@@ -9,9 +9,11 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.perception.pgmt_models import D
 from instinctlab.tasks.shadowing.pgmt.supermimic.pgmt_models import PGMTPolicy, PolicyNormalizer
 
 
-def load_policy(saved, num_actions, device, weights, *, native=None):
+def load_policy(saved, num_actions, device, weights, *, native=None, encoder_weights="ema"):
     from isaaclab.utils import string_to_callable
 
+    if weights not in ("ema", "online", "raw"):
+        raise ValueError("Unknown actor weight selection")
     policy_cfg = copy.deepcopy(saved["supermimic"]["contract"]["policy"])
     actor_type = string_to_callable(policy_cfg.pop("class_name"))
     if saved["supermimic"]["contract"].get("depth_schema") == "d0-elu-mm-48x64-e0-v1":
@@ -41,5 +43,5 @@ def load_policy(saved, num_actions, device, weights, *, native=None):
     if "depth" in saved["supermimic"]["contract"]:
         from ..perception.d0_inference import D0Inference
 
-        policy = D0Inference.from_checkpoint(policy, saved, device, native)
+        policy = D0Inference.from_checkpoint(policy, saved, device, native, encoder_weights=encoder_weights)
     return policy, norm

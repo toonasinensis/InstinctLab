@@ -90,7 +90,7 @@ class D0Env(PGMTWorldModelEnv):
                 obs = torch.cat((obs[:, :-65], match_rollout(z, obs[:, -65:-1]), obs[:, -1:]), -1)
         return obs, actor_observation(obs, z)
 
-    def external_latent(self, state, step):
+    def external_latent(self, state, step, history=None):
         cfg = self.visual.cfg
         previous = self.visual_path[-1]
         if step == self.horizon:
@@ -129,7 +129,7 @@ class D0Env(PGMTWorldModelEnv):
         next_z = (
             result[5][:, -65:-1]
             if self.visual.cfg.mode == "A"
-            else self.external_latent(result[0], len(self.visual_path))
+            else self.external_latent(result[0], len(self.visual_path), result[1])
         )
         if self.visual.cfg.mode == "A":
             next_z = next_z.detach().clone()

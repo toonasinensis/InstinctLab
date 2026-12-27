@@ -59,6 +59,7 @@ for suffix, env_class, agent_class in (
     ("D0J10LN", "G1PGMTSuperMimicDREnvCfg", "D0J10LNCfg"),
     ("D0D10LN", "G1PGMTSuperMimicDREnvCfg", "D0D10LNCfg"),
     ("D0C10LN", "G1PGMTSuperMimicDREnvCfg", "D0C10LNCfg"),
+    ("D0Temporal", "G1PGMTSuperMimicDREnvCfg", "D0TemporalCfg"),
     ("D0B10LN", "G1PGMTSuperMimicDREnvCfg", "D0B10LNCfg"),
     ("Baseline", "G1PGMTSuperMimicEnvCfg", "G1PGMTSuperMimicBaselineCfg"),
 ):

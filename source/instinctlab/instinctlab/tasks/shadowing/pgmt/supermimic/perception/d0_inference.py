@@ -16,27 +16,56 @@ class D0Inference(nn.Module):
         self.held = None
 
     @classmethod
-    def from_checkpoint(cls, policy, saved, device, native=None):
+    def from_checkpoint(cls, policy, saved, device, native=None, *, encoder_weights="ema"):
         contract = saved["supermimic"]["contract"]
+        if encoder_weights not in ("ema", "online"):
+            raise ValueError("Expected ema or online encoder")
+        if contract["depth_schema"] == "temporal-e0-ln-v2":
+            from .temporal_live import TemporalInference
+
+            return TemporalInference.load(policy, saved, device, native, encoder_weights)
         legacy = contract["depth_schema"] == "d0-elu-mm-48x64-e0-v1"
         if contract["depth_schema"] in ("d0-policy-cnn-v1", "d0-policy-ln-v1"):
             # Actor loading already selected a matched pair of online or EMA weights.
+            if encoder_weights != "ema":
+                raise ValueError("Policy-owned encoders follow the actor weight selection")
             encoder = policy.network.encoder
         else:
-            if not legacy and contract["depth_schema"] not in ("d0-elu-mm-32x48-e0-v2", "d0-e0-ln-v1"):
+            if not legacy and contract["depth_schema"] not in (
+                "d0-elu-mm-32x48-e0-v2",
+                "d0-e0-ln-v1",
+            ):
                 raise ValueError("Unsupported depth input contract")
             encoder_type = NormalizedEncoder if contract["depth_schema"] == "d0-e0-ln-v1" else PGMTDepthEncoder
             encoder = encoder_type().to(device).eval().requires_grad_(False)
-            encoder.load_state_dict(saved["depth"]["target"])
+            state = saved["depth"]["target"]
+            if encoder_weights == "online":
+                state = {
+                    k.removeprefix("encoder."): v
+                    for k, v in saved["depth"]["online"].items()
+                    if k.startswith("encoder.")
+                }
+            encoder.load_state_dict(state)
         renderer = None
         if native is not None:
             from .d0_camera import DepthRenderer
 
             cmd = native.command_manager.get_term("motion")
             renderer = DepthRenderer(
-                cmd.reference.cfg.robot_model_path, cmd.robot.joint_names, cmd.terrain.mesh, device, legacy=legacy
+                cmd.reference.cfg.robot_model_path,
+                cmd.robot.joint_names,
+                cmd.terrain.mesh,
+                device,
+                legacy=legacy,
             )
-        return cls(policy, encoder, D0Config(**contract["depth"]), native, renderer, legacy=legacy).eval()
+        return cls(
+            policy,
+            encoder,
+            D0Config(**contract["depth"]),
+            native,
+            renderer,
+            legacy=legacy,
+        ).eval()
 
     @torch.no_grad()
     def encode(self, raw, scale=0.001):

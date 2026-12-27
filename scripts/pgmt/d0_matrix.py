@@ -10,7 +10,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+TEMPORAL = {
+    f"{mode}-{source}": (mode.lower(), source.lower())
+    for mode in ("T0", "T1", "TMIN", "TPOSE", "T4", "T6")
+    for source in ("EMA", "ONLINE")
+}
 EXPERIMENTS = (
+    *TEMPORAL,
     "H",
     "D0-A50",
     "D0-B50",
@@ -28,6 +34,16 @@ EXPERIMENTS = (
 
 def command(experiment, stage, seed, output):
     suffix = "" if experiment == "H" else experiment.replace("-", "")
+    overrides = []
+    if experiment in TEMPORAL:
+        suffix = "D0Temporal"
+        architecture, source = TEMPORAL[experiment]
+        frames = {"t4": 52, "t6": 48}.get(architecture, 32)
+        overrides = [
+            f"agent.depth.architecture={architecture}",
+            f"agent.depth.source={source}",
+            f"agent.depth.frames={frames}",
+        ]
     task = f"Instinct-PGMT-SuperMimic{suffix}-G1-Newton-v0"
     name = f"pgmt-lafan40-{experiment.lower()}-{stage}-s{seed}"
     iterations = {"preflight": 60, "short": 10000, "long": 50000}[stage]
@@ -57,6 +73,7 @@ def command(experiment, stage, seed, output):
         "--logroot",
         str(output / name),
         "env.scene.motion_reference.motion_buffers.LAFAN.motion_names=null",
+        *overrides,
         *(
             ["agent.save_interval=60", "agent.flat_warmup_updates=30"]
             if stage == "preflight"
@@ -107,8 +124,18 @@ def preflight(cmd, repo, env):
     with (root / "train" / "metrics.jsonl").open() as f:
         rows = [json.loads(line) for line in f]
     recent = [r["metrics"] for r in rows if r.get("actor_updates", 0) > 35]
-    if not recent or not (root / "train" / "model_60.pt").is_file():
+    target = int(cmd[cmd.index("--max_iterations") + 1])
+    if len(recent) < 25 or not (root / "train" / f"model_{target}.pt").is_file():
         raise RuntimeError("Missing post-transition updates or final checkpoint")
+    recent = recent[-25:]
+    if "D0Temporal" in cmd[cmd.index("--task") + 1]:
+        for row in recent:
+            if not all(
+                0 < row[key] < float("inf") for key in ("Depth/grad", "Depth/height_mse", "Depth/supervised_frames")
+            ):
+                raise RuntimeError("Missing or nonfinite temporal reconstruction")
+        if "--resume" in cmd and recent[-1]["Depth/version"] <= 60:
+            raise RuntimeError("Encoder version did not advance from the restored checkpoint")
     for key in ("wm", "actor", "critic"):
         if not recent[-1].get("Performance/cuda_graph_" + key):
             raise RuntimeError(f"Missing {key} graph")
@@ -126,7 +153,8 @@ def preflight(cmd, repo, env):
         if any(m["Depth/stale_fraction"] != 0 or m["Depth/fresh_targets"] <= 0 for m in recent):
             raise RuntimeError("Full replay must supervise fresh targets without age rejection")
     print(
-        "Mean milliseconds, last 25 updates", 1000 * statistics.mean(r["Performance/iteration_seconds"] for r in recent)
+        "Mean milliseconds, last 25 updates",
+        1000 * statistics.mean(r["Performance/iteration_seconds"] for r in recent),
     )
     if len(minimum_free) != 4 or min(minimum_free.values()) < 1024:
         raise RuntimeError("Check assigned physical GPU UUIDs and 1 GiB headroom in gpu.csv")
@@ -134,18 +162,27 @@ def preflight(cmd, repo, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("experiment", choices=EXPERIMENTS)
+    parser.add_argument(
+        "experiment",
+        choices=EXPERIMENTS,
+        help="Depth Base v2.0 uses T1-EMA or T6-ONLINE. Controls are T6-EMA and T4-ONLINE.",
+    )
     parser.add_argument("--stage", choices=("preflight", "short", "long"), default="preflight")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--logroot", type=Path, required=True)
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--resume-preflight", type=Path, help="Continue a 60-update temporal preflight for 30 updates")
     parser.add_argument(
         "--recompute",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Recompute imagined WM activations for all six groups by default on 24 GiB cards",
     )
-    parser.add_argument("--fp32-foot", action="store_true", help="Use the original FP32 raster for comparison")
+    parser.add_argument(
+        "--fp32-foot",
+        action="store_true",
+        help="Use the original FP32 raster for comparison",
+    )
     parser.add_argument(
         "--single-stream",
         action=argparse.BooleanOptionalAction,
@@ -156,7 +193,24 @@ def main():
     if args.stage == "long" and args.seed is None:
         parser.error("Specify a paired seed for long runs")
     repo = Path(__file__).resolve().parents[2]
-    cmd = command(args.experiment, args.stage, 42 if args.seed is None else args.seed, args.logroot.absolute())
+    cmd = command(
+        args.experiment,
+        args.stage,
+        42 if args.seed is None else args.seed,
+        args.logroot.absolute(),
+    )
+    if args.resume_preflight:
+        path = args.resume_preflight.resolve()
+        if args.stage != "preflight" or args.experiment not in TEMPORAL or path.name != "model_60.pt":
+            parser.error("Expected an isolated temporal preflight model_60.pt")
+        cmd[cmd.index("--max_iterations") + 1] = "90"
+        cmd[cmd.index("--task") : cmd.index("--task")] = [
+            "--resume",
+            "--load_run",
+            str(path.parent),
+            "--checkpoint",
+            path.name,
+        ]
     if args.recompute:
         cmd.append("agent.supermimic.execution.wm_recompute=true")
     if not args.fp32_foot:

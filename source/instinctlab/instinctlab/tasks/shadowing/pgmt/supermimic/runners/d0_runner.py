@@ -15,9 +15,12 @@ from .pgmt_runner import PGMTSuperMimicRunner
 
 class D0Runner(PGMTSuperMimicRunner):
     imagination_type = D0Env
+    config_type = D0Config
+    visual_type = VisualLearner
+    frames_type = FrameReplay
 
     def __init__(self, env, train_cfg, log_dir=None, device="cpu"):
-        self.depth = D0Config(**train_cfg["depth"])
+        self.depth = self.config_type(**train_cfg["depth"])
         if train_cfg.get("initialize_checkpoint") or train_cfg.get("actor_scan_dr", {}).get("enabled"):
             raise ValueError("D0 is single-stage and has no Height187 actor sensor")
         if self.depth.mode == "A":
@@ -43,20 +46,20 @@ class D0Runner(PGMTSuperMimicRunner):
         else:
             with torch.random.fork_rng(devices=[self.device]):
                 torch.manual_seed(train_cfg["seed"] + 71527)
-                self.visual = VisualLearner(
+                self.visual = self.visual_type(
                     self.depth, self.device, capture=self._capture_actor and self.device.type == "cuda"
                 )
             self.generators["depth"] = torch.Generator(device=self.device).manual_seed(
                 train_cfg["seed"] + self.rank + 8137
             )
-            self.frames = FrameReplay(n, self.depth, self.device)
+            self.frames = self.frames_type(n, self.depth, self.device)
             self.version = torch.zeros(n, dtype=torch.int32, device=self.device)
             self.probes = DriftProbes(self.options.collection.replay_steps, min(n, 4), self.device)
         if self.depth.joint_reconstruction:
             with torch.random.fork_rng(devices=[self.device]):
                 torch.manual_seed(train_cfg["seed"] + 71527)
                 self.aux = JointReconstruction(self.depth, self.device)
-            self.frames = FrameReplay(n, self.depth, self.device)
+            self.frames = self.frames_type(n, self.depth, self.device)
             self.generators["depth"] = torch.Generator(device=self.device).manual_seed(
                 train_cfg["seed"] + self.rank + 8137
             )

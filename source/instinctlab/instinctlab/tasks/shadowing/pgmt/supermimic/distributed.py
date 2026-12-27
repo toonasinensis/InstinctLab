@@ -1,9 +1,8 @@
 """DDP boundaries for training objectives that call networks across a rollout."""
 
-from contextlib import nullcontext
-
 import torch
 import torch.distributed as dist
+from contextlib import nullcontext
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel
 
@@ -46,5 +45,10 @@ def distributed_objective(network, objective, *, capture_stream=None):
             gradient_as_bucket_view=True,
         )
     if capture_stream is not None:
+        # Periodic DDP timing synchronizes CUDA events. After a resume or phase
+        # overflow the first captured critic minibatch can coincide with sample 100*k.
+        # Keep the initial ten samples (covered by DDP_CAPTURE_WARMUP), then
+        # defer runtime logging beyond this run. Gradient reduction is unchanged.
+        wrapped._set_ddp_runtime_logging_sample_rate(2**31 - 1)
         current_stream.wait_stream(capture_stream)
     return wrapped

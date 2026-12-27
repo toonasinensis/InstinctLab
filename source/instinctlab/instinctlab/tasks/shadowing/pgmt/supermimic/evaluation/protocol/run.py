@@ -2,23 +2,30 @@
 
 import hashlib
 import json
+import numpy as np
 import platform
 import re
 import subprocess
 import time
+import torch
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-
-import numpy as np
-import torch
 
 from . import noise, spec, starts
 
 TERRAINS = tuple(spec.GEOMETRY)
 ERROR_FIELDS = (
-    "err_upper_cm", "err_lower_cm", "err_all_cm", "world_upper_cm", "world_lower_cm", "world_all_cm",
-    "root_cm", "root_xy_cm", "anchor_cm", "world_anchor_cm",
+    "err_upper_cm",
+    "err_lower_cm",
+    "err_all_cm",
+    "world_upper_cm",
+    "world_lower_cm",
+    "world_all_cm",
+    "root_cm",
+    "root_xy_cm",
+    "anchor_cm",
+    "world_anchor_cm",
 )
 # Reference-only command terms whose resampling does nothing (ShadowingCommandBase._resample_command is a
 # no-op) but whose timers draw from the global generator: the evaluator pins their timers after each reset.
@@ -131,16 +138,17 @@ def training_info(checkpoint, saved):
         seed = int(match.group(1)) if match else None
         config_sha = hashlib.sha256(text.encode()).hexdigest()
     contract = saved.get("supermimic", {}).get("contract", {}).get("options", {}).get("seeds")
-    return dict(training_seed=seed, training_component_seeds=contract, run_dir=str(run_dir),
-                run_config_sha256=config_sha)
+    return dict(
+        training_seed=seed, training_component_seeds=contract, run_dir=str(run_dir), run_config_sha256=config_sha
+    )
 
 
-def load_any_policy(saved, num_actions, device, native=None):
+def load_any_policy(saved, num_actions, device, native=None, *, actor_weights="ema", encoder_weights="ema"):
     """SuperMimic checkpoints load through the training policy classes. Other formats need a loader here."""
     if "supermimic" in saved and "scan187" in saved:
         from ..policy import load_policy
 
-        return load_policy(saved, num_actions, device, "ema", native=native)[0]
+        return load_policy(saved, num_actions, device, actor_weights, native=native, encoder_weights=encoder_weights)[0]
     raise NotImplementedError(
         "Only SuperMimic (scan187) checkpoints have a loader. Add one returning an object with "
         "collect(observation) -> action for PPO checkpoints."
@@ -156,8 +164,13 @@ def _check_geometry(cfg):
         rings = int((span - sub.platform_width) // (2 * sub.step_width)) + 1
         if abs(span - 2 * rings * sub.step_width - spec.STAIRS_PLATEAU_WIDTH_M) > 1e-9:
             raise ValueError(f"{name}: generated plateau differs from the protocol")
-        if abs(sub.platform_width - spec.STAIRS_PLATFORM_WIDTH_M) > 1e-9 or abs(sub.step_width - spec.STAIRS_STEP_WIDTH_M) > 1e-9:
-            raise ValueError(f"{name}: platform {sub.platform_width} m / tread {sub.step_width} m differ from the protocol")
+        if (
+            abs(sub.platform_width - spec.STAIRS_PLATFORM_WIDTH_M) > 1e-9
+            or abs(sub.step_width - spec.STAIRS_STEP_WIDTH_M) > 1e-9
+        ):
+            raise ValueError(
+                f"{name}: platform {sub.platform_width} m / step width {sub.step_width} m differ from the protocol"
+            )
 
 
 def prepare(env, rows):
@@ -194,8 +207,17 @@ def prepare(env, rows):
     installed = noise.install(native.observation_manager, context)
     current = [None]
     native.add_transition_observer(lambda dt: current[0] is not None and current[0](dt))
-    return dict(native=native, c=c, terrain=terrain, columns=columns, motion_index=motion_index, terms=terms,
-                noise=context, noise_terms=installed, current=current)
+    return dict(
+        native=native,
+        c=c,
+        terrain=terrain,
+        columns=columns,
+        motion_index=motion_index,
+        terms=terms,
+        noise=context,
+        noise_terms=installed,
+        current=current,
+    )
 
 
 def chunks_of(rows, n):
@@ -241,12 +263,21 @@ def reset_batch(env, ctx, rows, ids, eval_seed, record_steps):
     if not (torch.equal(terrain.terrain_types, types) and torch.equal(terrain.terrain_levels, levels)):
         raise AssertionError("Terrain assignment changed during reset")
     robot = native.scene["robot"].data
-    state = (robot.root_state_w.torch, c.robot_joint_pos, c.robot_joint_vel, c.offset, c.rotation, c.terrain.support_z,
-             observation)
+    state = (
+        robot.root_state_w.torch,
+        c.robot_joint_pos,
+        c.robot_joint_vel,
+        c.offset,
+        c.rotation,
+        c.terrain.support_z,
+        observation,
+    )
     return observation, state
 
 
-def evaluate(env, rows, checkpoints, outputs, eval_seed, run_meta, log=print):
+def evaluate(
+    env, rows, checkpoints, outputs, eval_seed, run_meta, log=print, *, actor_weights="ema", encoder_weights="ema"
+):
     """Evaluate every checkpoint on rows (one replicate, table order). run_meta: table and subset identity."""
     from ..metrics import EpisodeMetrics
 
@@ -267,7 +298,10 @@ def evaluate(env, rows, checkpoints, outputs, eval_seed, run_meta, log=print):
         saved = torch.load(path, map_location="cpu", weights_only=True)
         with open(path, "rb") as f:
             checkpoint_sha = hashlib.file_digest(f, "sha256").hexdigest()
-        record = {k: np.zeros(len(rows)) for k in ("steps", "reward", "failed", "noise_checksum", "action0_checksum", *ERROR_FIELDS)}
+        record = {
+            k: np.zeros(len(rows))
+            for k in ("steps", "reward", "failed", "noise_checksum", "action0_checksum", *ERROR_FIELDS)
+        }
         record.update({"flag_" + t: np.zeros(len(rows), bool) for t in terms})
         record["case_id"] = np.array([r["case_id"] for r in rows])
         initial = []
@@ -276,7 +310,9 @@ def evaluate(env, rows, checkpoints, outputs, eval_seed, run_meta, log=print):
             observation, state = reset_batch(env, ctx, rows, ids, eval_seed, spec.HORIZON_STEPS)
             k = len(real)
             initial.append(_hash(t[:k] for t in state))
-            policy = load_any_policy(saved, env.num_actions, device, native)
+            policy = load_any_policy(
+                saved, env.num_actions, device, native, actor_weights=actor_weights, encoder_weights=encoder_weights
+            )
             metric = EpisodeMetrics(native, record_trace=False)
             ctx["current"][0] = metric
             with torch.inference_mode():
@@ -308,7 +344,9 @@ def evaluate(env, rows, checkpoints, outputs, eval_seed, run_meta, log=print):
                 record["flag_" + t][take] = metric.flags[:k, j].cpu().numpy()
             log(f"PROTOCOL {Path(path).name} cases {take[0]}-{take[-1]} done")
         c.forced_starts = None
-        valid = int(np.sum(np.isfinite(record["reward"]) & (record["steps"] >= 1) & (record["steps"] <= spec.HORIZON_STEPS)))
+        valid = int(
+            np.sum(np.isfinite(record["reward"]) & (record["steps"] >= 1) & (record["steps"] <= spec.HORIZON_STEPS))
+        )
         if valid != len(rows):
             raise AssertionError(f"Only {valid}/{len(rows)} cases produced a valid record")
         out.mkdir(parents=True, exist_ok=True)
@@ -332,7 +370,8 @@ def evaluate(env, rows, checkpoints, outputs, eval_seed, run_meta, log=print):
             checkpoint=str(path),
             checkpoint_sha256=checkpoint_sha,
             iteration=int(saved.get("iter", -1)),
-            weights="ema",
+            weights=actor_weights,
+            encoder_weights=encoder_weights if "target" in saved.get("depth", {}) else None,
             **training_info(path, saved),
             eval_seed=eval_seed,
             num_envs=n,
@@ -384,8 +423,20 @@ def selfcheck(env, rows, plan, eval_seed, steps, inject, output, log=print):
     ctx["c"].forced_starts = None
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(output / "selfcheck.npz", **{f"{k}.{f}": v[f] for k, v in results.items() for f in ("first_action", "noise")})
-    (output / "selfcheck.json").write_text(json.dumps(
-        dict(plan=[(l, str(p), m) for l, p, m in plan], inject=inject, steps=steps, num_envs=n,
-             initial={k: v["initial"] for k, v in results.items()}), indent=2) + "\n")
+    np.savez_compressed(
+        output / "selfcheck.npz", **{f"{k}.{f}": v[f] for k, v in results.items() for f in ("first_action", "noise")}
+    )
+    (output / "selfcheck.json").write_text(
+        json.dumps(
+            dict(
+                plan=[(l, str(p), m) for l, p, m in plan],
+                inject=inject,
+                steps=steps,
+                num_envs=n,
+                initial={k: v["initial"] for k, v in results.items()},
+            ),
+            indent=2,
+        )
+        + "\n"
+    )
     return results

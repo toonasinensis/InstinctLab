@@ -15,7 +15,7 @@ def _dump(path, obj):
     return text
 
 
-def main(argv=None):
+def main(argv=None, *, evaluator=None):
     p = argparse.ArgumentParser(prog="evaluation.protocol", description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
     s = sub.add_parser("starts", help="Generate and validate the frozen start table")
@@ -34,6 +34,8 @@ def main(argv=None):
 
     r = sub.add_parser("run", help="One execution per checkpoint on one replicate (needs the simulator)")
     sim_args(r)
+    r.add_argument("--actor-weights", choices=("ema", "online"), default="ema")
+    r.add_argument("--encoder-weights", choices=("ema", "online"), default="ema")
     r.add_argument("--replicate", type=int, required=True, help="0 = unperturbed (main), 1 = 1 cm spawn offset")
     r.add_argument("--checkpoint", required=True, type=Path, nargs="+")
     r.add_argument("--output", required=True, type=Path, help="One fresh subdirectory per checkpoint is created")
@@ -51,8 +53,12 @@ def main(argv=None):
         q.add_argument("--starts", required=True, type=Path)
         q.add_argument("--output", type=Path)
         if executions:
-            q.add_argument("--executions", type=int, default=None,
-                           help="Executions per checkpoint (default: the protocol's main count; 1 = single-run debug)")
+            q.add_argument(
+                "--executions",
+                type=int,
+                default=None,
+                help="Executions per checkpoint (default: the protocol's main count; 1 = single-run debug)",
+            )
 
     m = sub.add_parser("summarize", help="Main scores, per-execution scores, diagnostics, breakdowns")
     table_args(m)
@@ -62,8 +68,14 @@ def main(argv=None):
     table_args(c)
     c.add_argument("--mode", choices=("screening", "formal"), default="screening")
     c.add_argument("--budget", type=int, help="Formal: training budget; groups must hold its last 3 checkpoints")
-    c.add_argument("--baseline", action="append", nargs="+", required=True, type=Path,
-                   help="One occurrence per training seed: all execution directories of that seed's checkpoints")
+    c.add_argument(
+        "--baseline",
+        action="append",
+        nargs="+",
+        required=True,
+        type=Path,
+        help="One occurrence per training seed: all execution directories of that seed's checkpoints",
+    )
     c.add_argument("--candidate", action="append", nargs="+", required=True, type=Path)
     c.add_argument("--gates", nargs="*", help="Screening only: non-inferiority gates to apply (default all)")
     e = sub.add_parser("repeat", help="Execution-to-execution diagnostics of checkpoints (two executions each)")
@@ -82,7 +94,9 @@ def main(argv=None):
     t.add_argument("--logdir", required=True, type=Path)
     t.add_argument("--runs", required=True, type=Path, nargs="+")
     for cmd in (m, c, t):
-        cmd.add_argument("--phase-data", type=Path, help="Rebuild phase labels from named/ and contacts/ for an existing table")
+        cmd.add_argument(
+            "--phase-data", type=Path, help="Rebuild phase labels from named/ and contacts/ for an existing table"
+        )
     for cmd in (m, c, e, st, t):
         cmd.add_argument("--calibration", type=Path, help="Validated calibrate JSON matching this device and table")
     args = p.parse_args(argv)
@@ -100,7 +114,7 @@ def main(argv=None):
     if args.command in ("run", "selfcheck"):
         if table_meta["version"] != spec.VERSION:
             raise SystemExit("Archived tables are for analysis only. Generate a v1.3 table with starts.")
-        run(args, table, table_meta)
+        run(args, table, table_meta, evaluator=evaluator)
         return
 
     if args.command in ("summarize", "compare", "tensorboard"):
@@ -152,14 +166,28 @@ def main(argv=None):
                 s["replicate"] = u["meta"][0]["replicate"]
                 out[f"{u['checkpoint']}#replicate{s['replicate']}"] = s
         _dump(args.output, out)
-        print(_dump(None, {k: {q: dict(nr=v[q]["nr"]["sqrt"], success=v[q]["success"]["sqrt"])
-                               for q in scoring.FULL_SUITES} for k, v in out.items()}))
+        print(
+            _dump(
+                None,
+                {
+                    k: {q: dict(nr=v[q]["nr"]["sqrt"], success=v[q]["success"]["sqrt"]) for q in scoring.FULL_SUITES}
+                    for k, v in out.items()
+                },
+            )
+        )
     elif args.command == "compare":
         executions = args.executions or spec.MAIN_EXECUTIONS
         base = [load_units(g, executions) for g in args.baseline]
         cand = [load_units(g, executions) for g in args.candidate]
-        verdict, tab = report.compare(scoring.Layout(base[0][0]["rows"]), base, cand, mode=args.mode,
-                                      budget=args.budget, gates=args.gates, tolerances=tol)
+        verdict, tab = report.compare(
+            scoring.Layout(base[0][0]["rows"]),
+            base,
+            cand,
+            mode=args.mode,
+            budget=args.budget,
+            gates=args.gates,
+            tolerances=tol,
+        )
         print(_dump(args.output, dict(verdict=verdict, table=tab)))
     elif args.command == "repeat":
         loaded = load_runs(args.runs)
@@ -171,6 +199,7 @@ def main(argv=None):
             (ma, ra, rows_a), (mb, rb, rows_b) = items
             report.check_independent([ma, mb])
             if args.allow_replicate_mix:
+
                 def start_keys(rows):
                     return [(r["clip"], r["frame"], r["terrain"], r["level"]) for r in rows]
 
@@ -186,6 +215,7 @@ def main(argv=None):
             )
         print(_dump(args.output, out))
     elif args.command == "stability":
+
         def one_unit(name):
             units = load_units(getattr(args, name))
             if len(units) != 1:
@@ -205,19 +235,22 @@ def main(argv=None):
         report.check_comparable(metas)
         report.check_independent(metas)
         groups = report.by_checkpoint(loaded)
-        unit_list = [dict(checkpoint=items[0][0]["checkpoint"], raws=[r for _, r, _ in items]) for items in groups.values()]
+        unit_list = [
+            dict(checkpoint=items[0][0]["checkpoint"], raws=[r for _, r, _ in items]) for items in groups.values()
+        ]
         out = report.calibrate(scoring.Layout(loaded[0][2]), unit_list)
         out.update(report.calibration_checks(out, metas))
-        out["execution_ids"] = {items[0][0]["checkpoint"]: [m["execution_id"] for m, _, _ in items] for items in groups.values()}
+        out["execution_ids"] = {
+            items[0][0]["checkpoint"]: [m["execution_id"] for m, _, _ in items] for items in groups.values()
+        }
         print(_dump(args.output, out))
     elif args.command == "tensorboard":
-        runs = [(u["iteration"], summarize(u))
-                for u in load_units(args.runs, args.executions)]
+        runs = [(u["iteration"], summarize(u)) for u in load_units(args.runs, args.executions)]
         tag = "eval_v1_3" if table_meta["version"] == spec.VERSION else "eval_v1_2"
         report.write_tensorboard(runs, args.logdir, tag=tag)
 
 
-def run(args, table, table_meta):
+def run(args, table, table_meta, *, evaluator=None):
     import torch
 
     from isaaclab.app import launch_simulation
@@ -261,9 +294,23 @@ def run(args, table, table_meta):
                 return
             if len(set(labels)) != len(labels):
                 raise SystemExit("--labels must be unique")
-            run_meta = dict(table_sha256=table_meta["table_sha256"], clips=sorted(args.clips) if args.clips else None,
-                            replicate=replicate)
-            evaluate(env, rows, args.checkpoint, [args.output / label for label in labels], args.eval_seed, run_meta)
+            run_meta = dict(
+                table_sha256=table_meta["table_sha256"],
+                clips=sorted(args.clips) if args.clips else None,
+                replicate=replicate,
+            )
+            if evaluator is None:
+                evaluator = evaluate
+            evaluator(
+                env,
+                rows,
+                args.checkpoint,
+                [args.output / label for label in labels],
+                args.eval_seed,
+                run_meta,
+                actor_weights=args.actor_weights,
+                encoder_weights=args.encoder_weights,
+            )
         finally:
             env.close()
 

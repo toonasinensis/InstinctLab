@@ -1,6 +1,8 @@
 # Single-frame depth policies
 
-Use `D0-C10-LN` as the starting point for new single-frame experiments. The
+This guide covers v1.0. Use `D0-C10-LN` to reproduce the original single-frame
+reference. [Depth Base v2.0](TEMPORAL_DEPTH.md) adds a synchronized physical
+history to the vision encoder and offers a recurrent variant. The
 launcher requires an explicit variant. Existing task IDs keep their previous
 normalization and checkpoint contracts.
 

@@ -4,6 +4,10 @@ This directory copies the desktop SuperMimic runtime and keeps its original modu
 PGMT subclasses are colocated with their bases and use a `pgmt_` prefix. There is one
 `learners/` directory. The previous Collector/Components/core framework is removed.
 
+For G1 raycast policies, start with [Depth Base v2.0](TEMPORAL_DEPTH.md)
+using T1-EMA (single frame) or T6-Online (GRU).
+The [v1.0 guide](SINGLE_FRAME_DEPTH.md) covers earlier single-frame checkpoints.
+
 ## Source provenance
 
 Copy source: `/home/thl/Desktop/实验/supermimic/src/supermimic`, frozen on 2026-11-12 at
