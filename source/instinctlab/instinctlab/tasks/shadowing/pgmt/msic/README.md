@@ -13,6 +13,58 @@ Local playback dependencies live outside the checkout in the sibling `InstinctLa
 directory. Set `PGMT_REFERENCE_DIR` to override that location.
 The web control panel is http://127.0.0.1:6020 ; change it with `--port`.
 
+## Temporal Depth Base v2
+
+Use the SuperMimic evaluation Python environment with MuJoCo installed. Set
+`PGMT_MUJOCO_PYTHON` and `PGMT_REFERENCE_DIR` when using an independent worktree.
+For example, set `CK` to the archived checkpoints directory and `DATA` to the
+LAFAN directory containing `named/` and `contacts/`. Run from this checkout.
+
+```bash
+bash source/instinctlab/instinctlab/tasks/shadowing/pgmt/msic/play.sh \
+  --checkpoint "$CK/t6-online-s42/model_50000.pt" \
+  --compare "$CK/t1-ema-s42/model_50000.pt" "$CK/t4-online-s42/model_50000.pt" \
+  --env-yaml "$CK/t6-online-s42/params/env.yaml" --weights ema \
+  --motion "$DATA/named/walk1_subject1.named.npz" --contacts "$DATA/contacts" \
+  --terrain stairs --level 6 --start-frame 4405 --start-xy -3.5 -0.3
+```
+
+`--weights` selects the actor. Each temporal checkpoint supplies its own encoder
+source through `contract.depth.source`. The dashboard shows the architecture
+and encoder source. A fresh frame and synchronized proprioception update the
+encoder at 10 Hz. The actor uses the held feature at 50 Hz. Reset, placement,
+model and input-mode changes start with empty visual history. During pixel
+interventions, real and modified streams have separate histories.
+
+MSIC applies the 2.5 m limit to optical depth after ray intersection. Geometry
+culling by distance to the origin can otherwise hide a nearby part of the floor.
+
+## D0 and Height187 comparisons
+
+Use the SuperMimic evaluation environment with MuJoCo and Pillow installed.
+For standalone EMA exports, provide the saved environment explicitly. For example,
+
+```bash
+MUJOCO_GL=egl python scripts/pgmt/play_mujoco.py --headless --web-view \
+  --checkpoint b10_40000.pt --compare h_40000.pt a50_40000.pt c10_40000.pt \
+  --env-yaml params/env.yaml --weights ema --motion data/named/walk1_subject1.named.npz \
+  --contacts data/contacts --terrain stairs --level 6 --start-frame 4405 --start-xy -3.5 -0.3
+```
+
+Compare only models with the same G1 environment and height grid. For matching filenames, use
+distinct parent directory names. Switching models resets the selected scene and restores real inputs.
+`--web-view` shows a live camera on the dashboard. `--replay FILE.mp4` adds a separate prerecorded clip.
+`--weights auto` selects EMA for D0 and EMA-only exports, and raw for full height checkpoints.
+
+D0 v2 uses the saved torso mount, FOV and 48 × 32 cropped pixel centres, with MuJoCo rays
+against terrain and visual robot meshes. The frozen target encoder receives millimetre
+optical depth, refreshed every 1 or 5 control steps and on reset. The height grid remains
+available for diagnostics only. The depth controls can replace pixels with 2.5 m, zero
+the normalized visual features, or shuffle the pixels. Mesh and contact differences from
+the training simulator can change the trajectory.
+
+## Viewer controls
+
 The MuJoCo player shows one physical robot with a reference ghost and a height scan.
 The attention actor also shows its four terrain regions. Scene changes preserve the free camera.
 
@@ -35,8 +87,8 @@ and total height above the reference in `total_lift_m`. For historical compariso
 select the same mode explicitly in the viewer and evaluation.
 
 The player loads native `TerrainActor` (21 × 21) and SuperMimic `TerrainCNNActor` and multi-encoder `CnnActor` checkpoints,
-including Height187 (17 × 11). It uses the raw actor weights, frozen observation statistics,
-and the checkpoint's scan size, spacing, and offset for the CNN. All actors receive raw terrain
+including Height187 (17 × 11). Height models use the selected actor weights, frozen observation statistics,
+and the checkpoint's scan size, spacing, and offset for the CNN. Height actors receive raw terrain
 heights. Joint mapping, PD, action scales, armature, limits and reset duration come from the saved environment.
 NPZ remains WXYZ at the boundary. Scan point order matches the native ray pattern exactly;
 the panel converts it to physical XY for display. There is no training, automatic evaluation,

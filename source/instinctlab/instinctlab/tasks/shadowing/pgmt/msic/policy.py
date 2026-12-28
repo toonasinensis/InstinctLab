@@ -14,18 +14,29 @@ from instinctlab.utils.instinct_rl_cli import load_saved_yaml
 
 
 class TerrainPolicy:
-    def __init__(self, checkpoint):
+    def __init__(self, checkpoint, *, env_yaml=None, weights="auto"):
         self.path = Path(checkpoint).resolve()
         saved = torch.load(self.path, map_location="cpu", weights_only=True)
         native = saved.get("supermimic", {})
-        self.cnn = native.get("schema") == "pgmt-supermimic-upstream-v2"
+        contract = native.get("contract", {})
+        has_ema = "actor_ema" in saved.get("scan187", {})
+        is_depth = "depth" in contract
+        self.weights = weights
+        if weights == "auto":
+            self.weights = "ema" if is_depth or "model_state_dict" not in saved else "raw"
+        if self.weights == "ema" and not has_ema:
+            raise ValueError("This checkpoint has no EMA actor")
+        if self.weights == "raw" and "model_state_dict" not in saved:
+            raise ValueError("This checkpoint contains only EMA weights")
+        self.depth = None
+        self.cnn = native.get("schema") == "pgmt-supermimic-upstream-v2" or (has_ema and "policy" in contract)
         if not self.cnn and saved.get("infos", {}).get("schema") != "pgmt-lafan-terrain-v1":
             raise ValueError("Select a native PGMT terrain or SuperMimic height-scan checkpoint")
-        self.env_cfg = load_saved_yaml(str(self.path.parent / "params/env.yaml"))
+        self.env_cfg = load_saved_yaml(str(env_yaml or self.path.parent / "params/env.yaml"))
         if self.cnn:
             config = native["contract"]["policy"]
             actors = {f"{cls.__module__}:{cls.__name__}": cls for cls in (TerrainCNNActor, CnnActor)}
-            if config["class_name"] not in actors:
+            if not is_depth and config["class_name"] not in actors:
                 raise ValueError(f"Unsupported SuperMimic actor: {config['class_name']}")
             self.scan_shape = tuple(config["scan_shape"])
             scan = saved.get("scan187", {}).get("scan", self.env_cfg.get("height_scan"))
@@ -33,15 +44,25 @@ class TerrainPolicy:
                 raise ValueError(f"Height scan configuration must match the checkpoint shape {self.scan_shape}")
             self.env_cfg["height_scan"] = scan
             self.env_cfg["actor_scan_period"] = native["contract"].get("actor_scan_dr", {}).get("period_steps", 1)
-            self.actor = actors[config["class_name"]](29, self.scan_shape).eval()
+            if is_depth:
+                from .depth import DepthPlayback
+
+                self.depth = DepthPlayback(saved, self.weights)
+                self.actor = self.depth.inference.policy.network
+            else:
+                self.actor = actors[config["class_name"]](29, self.scan_shape).eval()
         else:
             self.scan_shape = (21, 21)
             self.actor = TerrainActor().eval()
         self.scan_width = self.scan_shape[0] * self.scan_shape[1]
-        self.actor.load_state_dict(
-            {k.removeprefix("actor."): v for k, v in saved["model_state_dict"].items() if k.startswith("actor.")},
-            strict=True,
-        )
+        if self.depth is None:
+            if self.weights == "ema":
+                state = saved["scan187"]["actor_ema"]
+            else:
+                state = {
+                    k.removeprefix("actor."): v for k, v in saved["model_state_dict"].items() if k.startswith("actor.")
+                }
+            self.actor.load_state_dict(state, strict=True)
         normalizer = saved["policy_normalizer_state_dict"]
         self.mean, self.std = normalizer["_mean"], normalizer["_std"]
         self.scan_order = torch.randperm(self.scan_width, generator=torch.Generator().manual_seed(42))
@@ -61,11 +82,19 @@ class TerrainPolicy:
             checkpoint=str(self.path),
             update=self.update,
             actor=type(self.actor).__name__,
-            normalization="frozen; raw height map bypass",
+            weights=self.weights,
+            normalization="D0 frozen + z64" if self.depth else "frozen; raw height map bypass",
             parameters=sum(p.numel() for p in self.actor.parameters()),
         )
 
+    def evaluate_sim(self, sim, obs, mode="real"):
+        if self.depth is not None:
+            return self.depth.evaluate(sim, obs, mode)
+        return self.evaluate(obs, sim.flat_height, sim.action_scale, mode=mode)
+
     def normalize(self, obs):
+        if self.depth is not None:
+            raise ValueError("Depth playback requires evaluate_sim with the current MuJoCo state")
         x = torch.cat([obs[key] for key in ("prop", "rbt_cmd_mf", "terrain")], -1)
         normalized = (x - self.mean) / (self.std + 0.01)
         return torch.cat((normalized[:, :1678], x[:, 1678:]), -1)

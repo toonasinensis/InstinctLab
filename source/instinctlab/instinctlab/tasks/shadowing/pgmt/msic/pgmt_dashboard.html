@@ -3,7 +3,19 @@
 *{box-sizing:border-box}body{margin:0;background:#0d131b;color:#e1eaf4;font:14px system-ui,"Noto Sans CJK SC",sans-serif}main{max-width:1260px;margin:auto;padding:26px}h1{font-size:25px;margin:0 0 6px}h2{font-size:16px;margin:0 0 14px}p{color:#97aabd;line-height:1.7}.top{display:flex;justify-content:space-between;align-items:center;gap:20px}.status{color:#63dcb9}button,select{background:#223243;color:#e1eaf4;border:1px solid #41596c;border-radius:5px;padding:8px 12px;cursor:pointer}button.active{background:#23514b;border-color:#63dcb9}.controls{display:flex;gap:8px;flex-wrap:wrap;margin:18px 0}.cards{display:grid;grid-template-columns:1.1fr 1fr;gap:18px}.panel{background:#17212d;border:1px solid #2c4052;border-radius:10px;padding:20px}.numbers{display:flex;gap:30px;flex-wrap:wrap;margin:20px 0}.n label{display:block;color:#97aabd;font-size:12px}.n b{display:block;font-size:24px;margin-top:5px}canvas{display:block;width:100%;height:auto}small{color:#91a9bf;line-height:1.7}.row{display:grid;grid-template-columns:60px 1fr 56px;align-items:center;gap:8px;margin:6px 0;font:12px monospace}.track{height:12px;background:#293848}.fill{height:100%;background:#79b3df}.hist{display:flex;gap:3px;margin-top:10px}.hc{background:#2c465c;flex:1;text-align:center;padding:8px 0;font-size:11px;border-radius:3px}.diagnostic{margin-top:18px}table{border-collapse:collapse;width:100%}td,th{padding:9px 7px;border-bottom:1px solid #2c4052;text-align:left}th{color:#a9bdce;font-size:12px}.foot{font-size:12px;color:#8299ae}a{color:#75c9ed}.chip{color:#ffc670}#patches{display:flex;gap:7px}#patches canvas{width:24%;border-radius:4px}.notice{color:#efc06d} @media(max-width:850px){.cards{grid-template-columns:1fr}main{padding:15px}.top{align-items:flex-start}}
 input{background:#0f1b27;color:#e1eaf4;border:1px solid #41596c;border-radius:5px;padding:8px;width:100%;font:inherit}input[type=range]{padding:0;accent-color:#67dabc;border:0}select{max-width:100%}button:disabled,input:disabled,select:disabled{opacity:.5;cursor:default}.scene_editor{margin-top:22px}.scene_grid{display:grid;grid-template-columns:1.1fr 1fr;gap:28px}.scene_fields{display:grid;grid-template-columns:1fr 1fr;gap:14px}.scene_fields label{display:block;font-size:12px;color:#a9bdce;margin-bottom:6px}.scene_fields select{width:100%}.wide{grid-column:1/-1}.scene_buttons{display:flex;gap:10px;margin:16px 0 8px}.primary{background:#23514b;border-color:#63dcb9}.mode_help{background:#17212d;border-left:3px solid #63dcb9;padding:10px 14px}.map_legend{display:flex;gap:18px;font-size:12px;margin:8px 0}.map_legend b{font-size:18px}.scene_editor h2{display:flex;justify-content:space-between;gap:20px}.scene_editor h2 span{font-size:12px;font-weight:normal;color:#91a9bf}#terrain_map{cursor:crosshair;touch-action:none;max-width:480px;margin:auto}#scene_feedback{min-height:24px;line-height:1.6;color:#67dabc}#scene_current{margin-top:12px;overflow-wrap:anywhere}.small_number{max-width:110px}#heading_row{display:flex;gap:12px;align-items:center}#heading_row input[type=range]{flex:1}#scene_form{min-width:0} @media(max-width:850px){.scene_grid{grid-template-columns:1fr}.scene_buttons{flex-wrap:wrap}}
 .reset_settings{border-top:1px solid #2c4052;margin-top:16px;padding-top:16px}.reset_row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.reset_row input{width:120px}.reset_row label{color:#a9bdce}.reset_settings p{margin:8px 0 0}#reset_feedback{color:#67dabc}#last_reset{color:#efc06d}
-</style><main><div class="top"><div><h1>G1 · MuJoCo 地形播放</h1><p style="margin:0">选择动作、地形和放置位置 · 查看高度扫描与跟踪状态</p></div><div id="status" class="status">连接中…</div></div>
+</style><main><div class="top"><div><h1>G1 · MuJoCo 地形播放</h1><p style="margin:0">选择模型、动作与地形 · 切换模型会重置到同一起点</p></div><div id="status" class="status">连接中…</div></div>
+<div class="controls" id="models"></div>
+<section class="panel" id="live" hidden>
+<div class="scene_grid">
+<div><h2 id="live_title">实时仿真</h2><img id="view" width="640" height="360" alt="MuJoCo 实时画面" style="width:100%;height:auto;border-radius:6px"></div>
+<div><h2 id="sensor_title">相机</h2><canvas id="sensor" width="480" height="320" style="max-height:340px;object-fit:contain"></canvas><small id="sensor_note"></small></div>
+</div></section>
+<div class="controls"><button onclick="control('pause')" id="pause">暂停</button><button onclick="control('reset')">重置同一初态</button><button onclick="control('ghost')" id="ghost">参考机器人 开/关</button><button onclick="control('scan')">地面扫描 开/关</button></div>
+<details id="comparison" class="panel" hidden>
+<summary style="cursor:pointer;color:#76e3c8;font-size:16px">同步对比录像 · 点击展开</summary>
+<video id="movie" controls muted loop playsinline style="width:100%;margin-top:14px"></video>
+<small>录像独立播放。下方设置仅控制实时仿真。</small>
+</details>
 <section class="panel scene_editor"><h2>播放设置 <span id="catalog_count">正在读取动作列表…</span></h2><div class="scene_grid">
 <form id="scene_form"><div class="scene_fields">
 <div class="wide"><label for="motion_select">参考动作</label><select id="motion_select" required></select></div>
@@ -17,7 +29,7 @@ input{background:#0f1b27;color:#e1eaf4;border:1px solid #41596c;border-radius:5p
 <div id="scene_feedback" role="status">选好动作与地形后，在右侧地图点击放置位置。</div><small id="ground_notice"></small><p class="foot">修改设置不会立即打断播放；点击应用后重置参考、历史和机器人状态。Z 根据所选位置的真实地面自动计算，并检查身体穿地。</p></form>
 <div><canvas id="terrain_map" width="480" height="450" aria-label="地形俯视图，点击或拖动选择机器人放置位置"></canvas><div class="map_legend"><span style="color:#ffc45d"><b>➜</b> 待放置位置 / 朝向</span><span style="color:#64e1bf"><b>➜</b> 当前机器人</span></div><small id="map_height">俯视图为地形世界坐标，单位 m。</small><p class="foot" id="scene_current">当前播放：—</p></div>
 </div><div class="reset_settings"><form id="reset_form" class="reset_row"><label for="reset_seconds">RESET 时间 / s</label><input id="reset_seconds" type="number" min="0" step="any" required aria-label="自动重置时间，0 表示关闭定时重置"><button id="apply_reset_time" type="submit">更新时间</button><span id="reset_clock">读取中…</span><span id="reset_feedback" role="status"></span></form><p class="foot">按本轮已播放的仿真秒数计时，暂停不计时。修改时间不重置姿态；0 = 关闭定时重置。失败、动作结束或离开地形块仍会重置。</p><p id="last_reset" class="foot">本次场景尚未自动 RESET。</p></div></section>
-<div class="controls"><button onclick="control('pause')" id="pause">暂停</button><button onclick="control('reset')">重置同一初态</button><button onclick="control('ghost')" id="ghost">参考机器人 开/关</button><button onclick="control('scan')">地面扫描 开/关</button></div>
+
 <div class="controls" style="align-items:center"><label for="reference_display">参考机器人显示：</label><select id="reference_display"><option value="terrain">地形适配参考</option><option value="source">原始 NPZ（不抬高）</option></select><span id="reference_feedback" role="status" class="status"></span></div>
 <p class="foot" id="reference_help">两种显示均沿用当前机器人的 XY / yaw 对齐。切换立即生效，只改变青色参考，不重置播放。</p>
 <div class="controls"><span style="padding:8px">实际控制输入：</span><button data-mode="real" onclick="control('real')">真实地形</button><button data-mode="flat" onclick="control('flat')">压平高度</button><button data-mode="off" onclick="control('off')">屏蔽地形特征</button><button data-mode="shuffled" onclick="control('shuffled')">打乱空间</button></div>
@@ -32,6 +44,60 @@ const $=x=>document.getElementById(x), C=['#ffb033','#36d9a6','#a885ff','#ff6385
 async function control(command){await fetch('/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({command})})}
 function color(v,lo,hi){let t=Math.max(0,Math.min(1,(v-lo)/Math.max(.02,hi-lo)));return `rgb(${25+150*t},${80+125*t},${145-50*t})`}
 function avg(a,h){return h>=0?a[h]:a[0].map((_,i)=>a.reduce((v,r)=>v+r[i],0)/a.length)}
+let pendingFrame=false;
+setInterval(async()=>{
+  if(!last?.web_view || pendingFrame || document.hidden) return;
+  pendingFrame=true;
+  try{
+    const res=await fetch('/frame.jpg');
+    if(res.status===200){
+      const next=URL.createObjectURL(await res.blob());
+      const previous=$('view').src;
+      $('view').src=next;
+      if(previous.startsWith('blob:')) URL.revokeObjectURL(previous);
+    }
+  } finally {pendingFrame=false}
+},40);
+$('comparison').ontoggle=async()=>{
+  const movie=$('movie');
+  if(!$('comparison').open){movie.pause(); return}
+  if(!movie.src) movie.src=URL.createObjectURL(await (await fetch('/replay.mp4')).blob());
+  if($('comparison').open) movie.play();
+};
+function showInput(s){
+  const depth=!!s.depth_mm;
+  $('comparison').hidden=!s.replay;
+  $('live').hidden=!s.web_view&&!depth;
+  $('view').parentElement.hidden=!s.web_view;
+  const models=$('models');
+  if(models.dataset.loaded!==JSON.stringify(s.policies)){
+    models.replaceChildren();
+    models.dataset.loaded=JSON.stringify(s.policies);
+    for(const name of s.policies){
+      const b=document.createElement('button');
+      b.textContent=name.toUpperCase().replace(/_(\d+)$/, ' · $1');
+      b.dataset.model=name;
+      b.onclick=()=>fetch('/control',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({command:'policy',name})});
+      models.append(b);
+    }
+  }
+  for(const b of models.children) b.classList.toggle('active',b.dataset.model===s.policy);
+  $('live_title').textContent='实时仿真   /   '+s.policy.toUpperCase()+'   ·   '+s.policy_weights.toUpperCase()+(s.paused?'   ·   已暂停':'');
+  $('sensor_title').textContent=depth?s.depth_variant+'  ·  48 × 32 深度图  /  '+s.depth_hz+' Hz':'局部高度扫描  /  '+s.scan_x_m.length+' × '+s.scan_y_m.length+'   ·   '+s.scan_hz+' Hz';
+  const a=s.depth_mm||s.height,ctx=$('sensor').getContext('2d'),w=480/a[0].length,h=320/a.length;
+  a.forEach((row,y)=>row.forEach((v,x)=>{
+    ctx.fillStyle=depth?(v?color(2500-v,0,2500):'#070e16'):color(v,-1.5,0);
+    ctx.fillRect(x*w,(depth?y:a.length-1-y)*h,w+.1,h+.1);
+  }));
+  $('sensor_note').textContent=depth?'亮色近，暗色远，黑色为无效深度。当前帧已保持 '+(s.depth_age*20)+' ms。'+(s.mode==='off'?'视觉特征已屏蔽。':''):'前方朝右，亮色较高。下方可查看坐标和高度值。';
+  const labels=depth?['真实深度','全远平面','屏蔽视觉特征','打乱像素']:['真实地形','压平高度','屏蔽地形特征','打乱空间'];
+  document.querySelectorAll('[data-mode]').forEach((b,i)=>b.textContent=labels[i]);
+  if(depth){
+    $('scan_note').textContent='高度扫描仅供对照，未输入深度策略。';
+    $('mode_help').textContent=({real:'头部相机实时测距，包含机器人自身遮挡。',flat:'全部像素替换为 2.5 m。',off:'将标准化后的视觉特征置零。',shuffled:'打乱深度像素，保持深度分布。'})[s.mode];
+  }
+}
 function draw(s){
 last=s;
 const attention=Boolean(s.weights);
@@ -67,12 +133,13 @@ $('mass').textContent=(s.terrain_mass*100).toFixed(2)+'%';
 $('bars').innerHTML=w.map((v,i)=>`<div class="row"><span>${i===0?'history':i<12?'ref+'+(i-1):'T'+(i-12)}</span><div class="track"><div class="fill" style="width:${Math.max(.1,v*100)}%;background:${i>=12?C[i-12]:'#79b3df'}"></div></div><span>${(v*100).toFixed(2)}%</span></div>`).join('');
 $('history').innerHTML=hw.map((v,i)=>`<div class="hc">${i-9} 帧<br>${(v*100).toFixed(1)}%</div>`).join('');$('patches').innerHTML='';s.patches.forEach((p,k)=>{let cv=document.createElement('canvas');cv.width=125;cv.height=150;let c=cv.getContext('2d');p.forEach((v,i)=>{c.fillStyle=color(v,lo,hi);c.fillRect(i%5*25,(4-Math.floor(i/5))*25,25,25)});c.fillStyle=C[k];c.font='12px sans-serif';c.fillText('T'+k+' · 实际输入',5,143);$('patches').appendChild(cv)});
 }
-$('counter').innerHTML=Object.entries(s.counterfactual).map(([k,v])=>`<tr><td>${{flat:'压平（保留脚下高度）',off:'屏蔽地形特征',shuffled:'空间打乱（保留直方图）'}[k]}</td><td>${v.target_rmse_rad.toFixed(5)} rad</td><td>${v.target_max_rad.toFixed(5)} rad</td></tr>`).join('');
+$('counter').innerHTML=Object.entries(s.counterfactual).map(([k,v])=>`<tr><td>${{flat:s.depth_mm?'全远平面':'压平（保留脚下高度）',off:'屏蔽地形特征',shuffled:'空间打乱（保留直方图）'}[k]}</td><td>${v.target_rmse_rad.toFixed(5)} rad</td><td>${v.target_max_rad.toFixed(5)} rad</td></tr>`).join('');
 $('update').textContent=s.checkpoint_update;$('terrain').textContent=s.terrain==='box_test'?'箱台 10/20/30/40 cm':s.terrain+' · L'+s.level;$('joint').textContent=s.metrics.joint_rmse_rad.toFixed(3)+' rad';$('episode').textContent=s.metrics.episode+' / '+s.metrics.episode_time_s.toFixed(1)+'s';$('pause').textContent=s.paused?'继续':'暂停';document.querySelectorAll('[data-mode]').forEach(e=>e.classList.toggle('active',e.dataset.mode===s.mode));
 $('metrics').textContent=`步数 ${s.step} · 参考帧 ${s.metrics.frame} · 移动路径 ${(s.metrics.traveled_xy_m??0).toFixed(2)} m · 平台外 ${(s.metrics.off_platform_s??0).toFixed(2)} s · 根部高度误差 ${s.metrics.root_height_error_m.toFixed(3)} m · 倾斜误差 ${s.metrics.root_tilt_error_rad.toFixed(3)} rad · 身体最大误差 ${s.metrics.body_error_max_m.toFixed(3)} m · 支撑地面 ${s.metrics.support_z_m.toFixed(3)} m`;
 $('scan_note').textContent=s.mode==='real'?'当前使用真实高度图。':(attention?'底图显示真实扫描。小图与注意力对应当前控制模式。':'底图显示真实扫描，控制器正在使用所选对照输入。');
 
 $('mode_help').textContent=({real:'真实地形：使用 '+nx+'×'+ny+' 高度扫描进行控制。',flat:'压平高度：只把网络收到的扫描图填成脚下的地面高度，去掉周围起伏；仿真中的台阶、方块仍然存在。',off:'屏蔽地形特征：禁用策略的地形特征，扫描图仍可显示。',shuffled:'打乱空间：保留 '+(nx*ny)+' 个高度值，打乱它们的位置。'})[s.mode];
+showInput(s);
 window.sceneEditor?.update(s);
 window.resetTimer?.update(s);
 window.referenceDisplay?.update(s);

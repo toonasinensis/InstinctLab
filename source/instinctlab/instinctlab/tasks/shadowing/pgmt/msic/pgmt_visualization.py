@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import time
 import numpy as np
 import threading
 import uuid
@@ -20,7 +22,9 @@ COLORS = np.array([[1.0, 0.69, 0.20], [0.21, 0.85, 0.65], [0.66, 0.52, 1.0], [1.
 
 
 class Dashboard:
-    def __init__(self, port, catalog=None):
+    def __init__(self, port, catalog=None, *, policies=(), replay=None):
+        self.jpeg = None
+        self.last_request = 0
         self.snapshot = {}
         self.commands = deque()
         self.lock = threading.Lock()
@@ -49,7 +53,16 @@ class Dashboard:
                     except ValueError as error:
                         self.reply(dict(error=str(error)), 400)
                     return
-                if self.path.split("?")[0] == "/state":
+                if self.path == "/frame.jpg":
+                    dashboard.last_request = time.monotonic()
+                    payload, mime = dashboard.jpeg, "image/jpeg"
+                    if payload is None:
+                        self.send_response(204)
+                        self.end_headers()
+                        return
+                elif self.path == "/replay.mp4" and replay:
+                    payload, mime = replay.read_bytes(), "video/mp4"
+                elif self.path.split("?")[0] == "/state":
                     with dashboard.lock:
                         payload = json.dumps(dashboard.snapshot, allow_nan=False).encode()
                     mime = "application/json"
@@ -65,7 +78,10 @@ class Dashboard:
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(payload)
+                try:
+                    self.wfile.write(payload)
+                except (ConnectionResetError, BrokenPipeError):
+                    pass
 
             def do_POST(self):
                 try:
@@ -80,6 +96,11 @@ class Dashboard:
                             settings=catalog.validate(request.get("settings")),
                             request_id=uuid.uuid4().hex,
                         )
+                    elif value == "policy":
+                        name = request["name"]
+                        if not isinstance(name, str) or name not in policies:
+                            raise ValueError("请选择已加载的模型")
+                        value = dict(command="policy", name=name, request_id=uuid.uuid4().hex)
                     elif value == "reset_time":
                         value = dict(
                             command="reset_time",
@@ -138,6 +159,43 @@ class Dashboard:
         self.thread.join(timeout=2)
 
 
+class WebView:
+    """Render only while the local page is requesting frames."""
+
+    def __init__(self):
+        self.renderer = None
+        self.model = None
+        self.camera = mujoco.MjvCamera()
+        self.camera.azimuth, self.camera.elevation, self.camera.distance = 110, -16, 3.1
+        self.options = mujoco.MjvOption()
+        self.options.geomgroup[3] = 0
+        self.last_frame = 0
+
+    def close(self):
+        if self.renderer is not None:
+            self.renderer.close()
+            self.renderer = None
+
+    def update(self, dashboard, overlay, result, show_scan, show_ghost, reference_display):
+        from PIL import Image
+
+        now = time.monotonic()
+        if now - dashboard.last_request > 1 or now - self.last_frame < 0.035:
+            return
+        self.last_frame = now
+        sim = overlay.sim
+        if self.model is not sim.model:
+            self.close()
+            self.model = sim.model
+            self.renderer = mujoco.Renderer(sim.model, height=360, width=640, max_geom=4000)
+        self.camera.lookat[:] = sim.root_pos + [0, 0, -0.12]
+        self.renderer.update_scene(sim.data, camera=self.camera, scene_option=self.options)
+        overlay.draw(self.renderer.scene, result, show_scan, show_ghost, reference_display, append=True)
+        buf = io.BytesIO()
+        Image.fromarray(self.renderer.render()).save(buf, format="JPEG", quality=85)
+        dashboard.jpeg = buf.getvalue()
+
+
 class SceneOverlay:
     def __init__(self, simulation):
         self.sim = simulation
@@ -147,10 +205,12 @@ class SceneOverlay:
         self.options.geomgroup[2] = 1
         self.perturbation = mujoco.MjvPerturb()
 
-    def draw(self, scene, result, show_scan=True, show_ghost=True, reference_display="terrain"):
+    def draw(self, scene, result, show_scan=True, show_ghost=True, reference_display="terrain", *, append=False):
         sim = self.sim
-        scene.ngeom = 0
+        if not append:
+            scene.ngeom = 0
         if show_ghost:
+            first = scene.ngeom
             pos, quat = sim.display_reference(reference_display)
             self.reference.qpos[:] = sim.model.qpos0
             self.reference.qpos[:3] = pos[sim.pelvis]
@@ -160,7 +220,7 @@ class SceneOverlay:
             mujoco.mjv_addGeoms(
                 sim.model, self.reference, self.options, self.perturbation, mujoco.mjtCatBit.mjCAT_DYNAMIC, scene
             )
-            for i in range(scene.ngeom):
+            for i in range(first, scene.ngeom):
                 scene.geoms[i].rgba[:] = [0.25, 0.95, 0.85, 0.24]
         for box in sim.terrain_info.get("test_boxes", []):
             if scene.ngeom >= scene.maxgeom:
@@ -261,6 +321,7 @@ def make_snapshot(sim, policy, result, observations, metrics, mode, paused, step
     snapshot = dict(
         step=step,
         checkpoint_update=policy.update,
+        scan_hz=round(1 / (sim.dt * sim.cfg.get("actor_scan_period", 1))),
         mode=mode,
         paused=paused,
         reset_seconds=sim.reset_seconds,
@@ -276,6 +337,13 @@ def make_snapshot(sim, policy, result, observations, metrics, mode, paused, step
         root_heading_deg=float(np.rad2deg(np.arctan2(rotation[1, 0], rotation[0, 0]))),
         scan_definition="terrain world z minus pelvis z; yaw aligned; [-5,5] m",
     )
+    if "depth_mm" in result:
+        snapshot.update(
+            depth_mm=result["depth_mm"].tolist(),
+            depth_hz=result["depth_hz"],
+            depth_age=result["depth_age"],
+            depth_variant=result["depth_variant"],
+        )
     if "intent_weights" in result:
         weights = result["intent_weights"][:, 0]
         snapshot.update(
