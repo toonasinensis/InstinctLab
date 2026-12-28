@@ -58,7 +58,7 @@ class SurvivalReplay:
                 previous,
                 action,
                 obs,
-                contexts[i + 1].to_dict(),
+                {k: v[rows] for k, v in wm.contexts[i + 1].items()},
                 ids,
                 prop_noise[i].to_dict(),
                 obs_noise[i + 1].to_dict(),
@@ -66,8 +66,9 @@ class SurvivalReplay:
             )
             states.append(state)
             supports.append(support)
-        keys = ("ref_position", "ref_rotation", "ref_body_position", "family", "level")
-        ctx = {k: contexts[k][1:].transpose(0, 1).flatten(0, 1) for k in keys}
+        keys = ("ref_position", "ref_rotation", "ref_body_rotation", "drift_target", "ref_body_position", "level", "family", "fall_allowed")
+        ctx = {k: torch.stack([x[k][rows] for x in wm.contexts[1:]], 1).flatten(0, 1) for k in keys}
+        ctx["initial_age"] = inputs["data", "recovery_age"][rows, 0]
         ids = ids[:, None].expand(-1, learner.cfg.horizon).flatten()
         states = torch.stack(states, 1).flatten(0, 1)
         bodies = wm.bodies_forward(states, ids)

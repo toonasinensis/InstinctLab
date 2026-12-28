@@ -110,6 +110,56 @@ class PGMTReplayBuffer(ReplayBuffer):
         data["replay_age"] = age
         return data
 
+    def prepare_recovery(self, options, command, frames):
+        self.fall_by_motion = command.fall_by_motion
+        # Construct once per collection. Only sample from training environments.
+        data = self.data
+        ages = torch.arange(self.size, device=data["done"].device)
+        rows = self.rows(ages)
+        wm = options.world_model
+        stride = wm.holdout_stride
+        keep = torch.ones(self.num_envs, device=ages.device, dtype=torch.bool) if not wm.wm_holdout else torch.arange(self.num_envs, device=ages.device) % stride != 0
+        active = (data["recovery_gate"][rows] >= .5) & keep[None]
+        self.wm_pool = active[:self.size - wm.horizon + 1].nonzero()
+        h = max(options.policy.horizon, wm.horizon, *wm.validation_horizons)
+        pool = active[:self.size - h + 1].nonzero()
+        row, env = self.rows(pool[:, 0]), pool[:, 1]
+        valid = data["frame"][row, env] + h + frames < command.label_lengths[data["motion"][row, env]]
+        self.actor_pool = pool[valid]
+
+    def mix(self, ids, ages, generator, actor=False):
+        pool = self.actor_pool if actor else self.wm_pool
+        fraction = self.actor_fraction if actor else self.wm_fraction
+        # Fill the quota from recovery starts; replace excess positives with
+        # negatives from the original random draw where available.
+        # Draw only within eligible slots. Preserve all other indices and ages.
+        eligible = self.data["recovery_enabled"][self.rows(ages), ids]
+        slots = eligible.nonzero().flatten()
+        full_ids, full_ages = ids, ages
+        ids, ages = ids[slots], ages[slots]
+        size = len(ids)
+        count = round(size * fraction) if len(pool) else 0
+        active = self.data["recovery_gate"][self.rows(ages), ids] >= .5
+        neg = (~active).nonzero().flatten()
+        if len(neg) < size-count and len(neg):
+            extra = torch.randint(len(neg), (size-count-len(neg),), device=ids.device, generator=generator)
+            neg = torch.cat((neg, neg[extra]))
+        if count and len(neg):
+            neg = neg[:size-count]
+            pick = pool[torch.randint(len(pool), (count,), device=ids.device, generator=generator)]
+            ids = torch.cat((ids[neg], pick[:, 1]))
+            ages = torch.cat((ages[neg], pick[:, 0]))
+            perm = torch.randperm(size, device=ids.device, generator=generator)
+            ids, ages = ids[perm], ages[perm]
+        ids = full_ids.scatter(0, slots, ids)
+        ages = full_ages.scatter(0, slots, ages)
+        actual = (self.data["recovery_gate"][self.rows(ages), ids] >= .5).float().mean()
+        if actor:
+            self.actor_actual = actual
+        else:
+            self.wm_actual = actual
+        return ids, ages
+
     def clear(self):
         self._step = self.num_transitions = 0
         self.added = 0

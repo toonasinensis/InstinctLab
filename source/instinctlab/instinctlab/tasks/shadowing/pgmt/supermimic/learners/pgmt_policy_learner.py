@@ -224,7 +224,7 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             actor_grad_norm=result["grad_norm"],
             critic_grad_norm=critic["grad_norm"],
             imagination_survival=result["survival"],
-            reward_means=result["reward_means"],
+            reward_means=result["reward_means"], terrain_means=result["terrain_means"],
             **{key: value for key, value in critic.items() if key.startswith("ValueGradient/")},
             **{
                 key: value
@@ -328,7 +328,7 @@ class PGMTActorCriticPolicyLearner(SuperMimicPolicyLearner):
             targets=targets,
             survival=trajectory["survival"].prod(1).detach().mean(),
             valid=trajectory["valid"],
-            reward_means=trajectory["reward_means"].detach(),
+            reward_means=trajectory["reward_means"].detach(), terrain_means=trajectory["terrain_means"],
         )
 
     def _sparse_objective(self, inputs):

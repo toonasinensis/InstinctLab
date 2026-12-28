@@ -2,6 +2,7 @@
 
 import math
 import torch
+from ...mdp.recovery import WINDOW as RECOVERY_WINDOW
 from torch.nn import functional as F
 
 from isaaclab.utils.math import matrix_from_quat, quat_inv, quat_mul, yaw_quat
@@ -297,30 +298,29 @@ class PGMTMDP:
         rotation_error = (orientation - identity)[:, :, :2].flatten(1)
         spin = context["ref_body_angular"][:, self.command.motion_anchor_body_index]
         joint_error = q - context["ref_q"]
-        errors = torch.cat(
-            (
-                joint_error,
-                0.1 * (qd - context["ref_qd"]),
-                excess,
-                limb.flatten(1),
-                quat_apply_inverse(rot, offset),
-                0.5 * quat_apply_inverse(rot, x["linear_velocity"] - context["ref_velocity"]),
-                0.25 * quat_apply_inverse(rot, x["angular_velocity"] - spin),
-            ),
-            -1,
-        )
+        errors = torch.cat((
+            joint_error, 0.1 * (qd - context["ref_qd"]), excess, limb.flatten(1),
+            quat_apply_inverse(rot, offset),
+            0.5 * quat_apply_inverse(rot, x["linear_velocity"] - context["ref_velocity"]),
+            0.25 * quat_apply_inverse(rot, x["angular_velocity"] - spin),
+        ), -1)
         # Smooth bounded costs, independent of the training reward and its weights.
-        costs = torch.stack(
-            (
-                offset.square().sum(-1) / 0.3**2,
-                limb.square().sum(-1).mean(-1) / 0.3**2,
-                joint_error.square().mean(-1) / 0.25**2,
-            ),
-            -1,
-        )
+        costs = torch.stack((
+            offset.square().sum(-1) / 0.3**2,
+            limb.square().sum(-1).mean(-1) / 0.3**2,
+            joint_error.square().mean(-1) / 0.25**2,
+        ), -1)
         return torch.cat((3 * torch.tanh(errors / 3), rotation_error, 1 - torch.exp(-costs)), -1)
 
-    def soft_survival(self, state, support, context, bodies):
+    def recovery_pose(self, state, support, context, bodies):
+        from ...mdp.recovery import posture
+        t = self.command.impact_ids[1]
+        pose = posture(state[:, :3], matrix_from_quat(state[:, 3:7]), bodies[0][:, t, 2], bodies[1][:, t],
+                       support, context["ref_position"], context["ref_rotation"], context["ref_body_rotation"][:, t])
+
+        return (pose[0] * context["fall_allowed"], *pose[1:])
+
+    def native_survival(self, state, support, context, bodies):
         c = self.command
         position = bodies[0]
         delta = yaw_quat(quat_mul(state[:, self.state_layout["rotation"]], quat_inv(context["ref_rotation"])))
@@ -346,6 +346,17 @@ class PGMTMDP:
         alive = torch.sigmoid((self.thresholds["root_height"] - height_error) / self.softness["height_m"])
         alive = alive * torch.sigmoid((tilt_cos - math.cos(self.thresholds["root_tilt"])) / self.softness["tilt_cos"])
         return alive * torch.sigmoid((self.thresholds["body_error"] - errors.amax(-1)) / self.softness["body_m"])
+
+    def soft_survival(self, state, support, context, bodies):
+        # Carry the true pre-window timer. Never charge a fresh window at every H32 boundary.
+        age = context["initial_age"]
+        gate = self.recovery_pose(state, support, context, bodies)[0].reshape(len(age), -1)
+        step = torch.arange(1, gate.shape[1] + 1, device=gate.device)[None]
+        reset = torch.where(gate < .5, step, -age[:, None])
+        elapsed = step - reset.cummax(1).values
+        drift = (context["drift_target"][:, :2] - state[:, :2]).norm(dim=-1)
+        recovered = torch.sigmoid((2.5 - drift) / .04) * (elapsed.flatten() < RECOVERY_WINDOW).float()
+        return torch.where(context["fall_allowed"], recovered, self.native_survival(state, support, context, bodies))
 
     def pack_history(self, history):
         return torch.cat([term.flatten(1) for term in history.split(tuple(self.proprio_widths.values()), -1)], -1)
@@ -406,4 +417,15 @@ def capture_real_rewards(rewards, foot_rewards, analytic_foot, ids, dt, terminal
         analytic_foot.memory.copy_(memory)
         analytic_foot.memory[native.reset_buf.bool()] = 0
         episode_terms.append(terminal["native_analytic_reward"])
-    return torch.cat(episode_terms, -1)
+    from ...mdp.recovery import blend
+    combined = blend(rewards, torch.cat(episode_terms, -1), command.recovery_pose, command.previous_gate)
+    keys = ["native_reward", "native_foot_reward"]
+    if analytic_foot is not None:
+        keys.append("native_analytic_reward")
+    first = 0
+    for key in keys:
+        size = terminal[key].shape[1]
+        terminal[key] = ordinary(combined[:, first:first + size])
+        first += size
+    terminal["native_recovery"] = ordinary(combined[:, first:])
+    return combined

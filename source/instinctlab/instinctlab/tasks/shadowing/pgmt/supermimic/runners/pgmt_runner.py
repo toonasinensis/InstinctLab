@@ -3,6 +3,7 @@
 import copy
 import os
 import torch
+from ...mdp.recovery import WINDOW as RECOVERY_WINDOW
 import torch.distributed as dist
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -134,6 +135,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         super().__init__(env, cfg, task_id="PGMT", device=self.device)
         self.replay_buffer.store_diagnostics = train_cfg.get("store_replay_diagnostics", True)
         self.ids = torch.arange(env.num_envs, device=self.device)
+        self.recovery_origin = self.train_cfg["flat_warmup_updates"]
         self.delayed = (
             DelayedValidation(self.world_model_learner, self.rank)
             if self.options.world_model.delayed_validation
@@ -307,6 +309,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             mdp.capture_collection_fk(options.execution.capture_warmup)
         self.policy, self.mdp, self.value = policy, mdp, value
         self.foot_rewards, self.analytic_foot = foot_rewards, analytic_foot
+        from ...mdp.recovery import init_gains
+        init_gains(rewards, len(foot_rewards.names)+(len(analytic_foot.names) if analytic_foot is not None else 0), device)
         self.wm_env = self.imagination_type(
             dynamics, mdp, context, self.replay_buffer, foot_rewards, analytic_foot, options
         )
@@ -336,7 +340,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         dynamics.predict_delta = compile_function(dynamics.predict_delta, True)
 
     def checkpoint_extra_contract(self):
-        contract = {}
+        from ...mdp.recovery import SPEC
+        contract = {"recovery": SPEC}
         if self.priority:
             contract.update(
                 priority_start_update=self.train_cfg["priority_start_update"],
@@ -350,6 +355,16 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             contract["gain_dr"] = {k: v for k, v in gains.params.items() if k != "asset_cfg"}
         return contract
 
+    def _recovery_schedule(self):
+        elapsed = self.policy_learner.actor_updates - self.recovery_origin
+        if elapsed >= 0:
+            self.command.fall_by_motion.copy_(self.command.fall_eligible)
+        else:
+            self.command.fall_by_motion.zero_()
+        fractions = ((0.,0.,0.) if elapsed < 0 else (.02,.10,.02) if elapsed < 1000
+                     else (.05,.20,.05) if elapsed < 3000 else (.15,.30,.10))
+        self.command.fall_probability, self.replay_buffer.wm_fraction, self.replay_buffer.actor_fraction = fractions
+
     def _build_logger(self, **kwargs):
         return PGMTLogger(self.env, self.mdp, self.foot_rewards, self.analytic_foot, self.log_root, **kwargs)
 
@@ -358,7 +373,17 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
 
     def _capture_transition(self, dt):
         self.terminal, terms = self.mdp.capture_transition(self.foot_rewards, self.analytic_foot, self.ids, dt)
-        self.logger.episode_rewards.add(terms, self.env.unwrapped.reset_buf.bool())
+        done = self.env.unwrapped.reset_buf.bool()
+        if hasattr(self, "terrain_group"):
+            self.logger.grouped.finish(self.terrain_group, done, self.logger.episode_rewards.running, terms,
+                                       self.env.unwrapped.episode_length_buf, self.env.unwrapped.termination_manager)
+        self.logger.episode_rewards.add(terms, done)
+        c = self.command
+        recovered = (c.last_age > 0) & (c.recovery_age == 0) & ~done
+        timed = c.recovery_age >= RECOVERY_WINDOW
+        interrupted = done & ~timed & (c.last_age > 0)
+        c.recovery_stats.add_(torch.stack((recovered.sum(),timed.sum(),interrupted.sum(),
+            (c.last_age*recovered).sum(),((c.drift>2.5)&c.fall_by_motion[c.motion_ids]).sum())))
         sampler = self.command.return_sampler
         if sampler is not None:
             manager = self.env.unwrapped.termination_manager
@@ -394,6 +419,9 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         diagnostics = self.replay_buffer.store_diagnostics
         contact = self.command.contacts.contact
         record = dict(
+            recovery_gate=ordinary(self.command.recovery_gate),
+            recovery_age=ordinary(self.command.recovery_age),
+            recovery_enabled=ordinary(self.command.fall_by_motion[self.command.motion_ids]),
             contact=ordinary(contact.float() if diagnostics else contact),
             previous_action=ordinary(native.action_manager.action),
             support=ordinary(self.command.terrain.support_z),
@@ -405,6 +433,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             # Snapshot the actual tile before simulation/reset. The critic still consumes the original family.
             column = self.command.terrain.actual_tile[:, 1].clamp(0, len(self.clip_columns) - 1)
             record["clip_direction"] = ordinary(self.clip_columns[column])
+        self.terrain_group = self.logger.grouped.index(record)
         noise = (
             torch.randn(
                 self.env.num_envs, self.env.num_actions, device=self.device, generator=self.generators["collection"]
@@ -454,6 +483,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         return steps
 
     def _before_iteration(self, train_actor):
+        self._recovery_schedule()
         self._actor_updates_before_collection = self.policy_learner.actor_updates
         self._finish_flat_warmup()
         self.foot_rewards.set_updates(self.policy_learner.actor_updates)
@@ -501,6 +531,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         }
 
     def _sample_wm_batches(self):
+        self.replay_buffer.prepare_recovery(self.options, self.command, self.mdp.reference_frames)
         # The crossing batch updates both policy and WM inputs. Freeze on the next collection.
         samples = self.world_model_learner.update_normalization(
             self.replay_buffer, self.ids, input_ema=self.input_batch is not None, freeze_inputs=self.inputs_frozen
@@ -521,6 +552,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         )
         if active:
             data, group, weight, diagnostics = choose_starts(self, data)
+        self.selected_recovery = (data["recovery_gate"][:,0] >= .5).float().mean()
         inputs = self.wm_env.prepare(
             data, self.generators["observation"], defer_contexts=train_actor and self._capture_actor
         )
@@ -528,6 +560,7 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             # Keep the captured input schema stable across activation.
             inputs["importance"] = weight if active else torch.ones(len(data["env_id"]), device=self.device)
         metrics = self.policy_learner.update(inputs, train_actor=train_actor)
+        self.logger.grouped.add(1, self.logger.grouped.index(data, start=True), metrics.pop("terrain_means"))
         if self.priority:
             metrics["Sampling/priority_active"] = float(active)
             norm = metrics.pop("start_gradient", None)
@@ -539,6 +572,30 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         return metrics
 
     def _combine_metrics(self, metrics, wm, policy):
+        metrics.update({
+            "Recovery/eligible_fraction": self.command.fall_by_motion[self.command.motion_ids].float().mean(),
+            "Recovery/out_of_scope": ((~self.command.fall_by_motion[self.command.motion_ids]) & (self.command.random_start | (self.command.recovery_gate > 0) | (self.command.recovery_age > 0))).float().mean(),
+            "Recovery/reset_probability": self.command.fall_probability,
+            "Recovery/off_reference": (self.command.recovery_gate >= .5).float().mean(),
+            "Recovery/fallen_start_envs": self.command.random_start.float().mean(),
+            "Recovery/wm_fraction": self.replay_buffer.wm_actual,
+            "Recovery/actor_candidate_fraction": self.replay_buffer.actor_actual,
+            "Recovery/actor_fraction": self.selected_recovery,
+            "Recovery/elapsed": self.policy_learner.actor_updates - self.recovery_origin,
+        })
+        c = self.command
+        metrics["Recovery/active_fraction"] = metrics["Recovery/off_reference"]
+        metrics["Recovery/rebase_fraction"] = c.rebased.float().mean()
+        if (self.policy_learner.actor_updates % 100) == 0:
+            ok,timeout,interrupt,duration,drifts = c.recovery_stats.tolist()
+            total = ok + timeout + interrupt
+            metrics["Recovery/resolved_count"] = total
+            if total:
+                metrics["Recovery/success_rate"] = ok/total
+                metrics["Recovery/timeout_fraction"] = timeout/total
+            if ok:
+                metrics["Recovery/mean_duration"] = duration * self.env.unwrapped.step_dt / ok
+            c.recovery_stats.zero_()
         metrics.update(self.logger.metrics(self.replay_buffer, self.last_steps, policy.pop("reward_means")))
         metrics.update({key if "/" in key else "Train/" + key: value for key, value in policy.items()})
         metrics.update({key if "/" in key else "WorldModel/" + key: value for key, value in wm.items()})

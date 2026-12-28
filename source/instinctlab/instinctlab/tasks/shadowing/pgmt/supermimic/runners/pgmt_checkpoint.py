@@ -93,6 +93,7 @@ def contract(runner):
 
 def save(runner, path, **extra_state):
     path = Path(path)
+    extra_state["recovery_origin"] = runner.recovery_origin
     local = dict(
         environment=environment_state(runner),
         generators={key: generator.get_state() for key, generator in runner.generators.items()},
@@ -207,6 +208,7 @@ def load(runner, path):
     runner.collection_steps = payload["collection_steps"]
     runner.step_accumulator = payload["step_accumulator"]
     runner.normalize_during_warmup = payload["normalize_during_warmup"]
+    runner._recovery_schedule()
     restore_environment(runner, local["environment"])
     # Simulator episodes/replay restart; model, optimizer, clocks and curriculum continue.
     return saved
