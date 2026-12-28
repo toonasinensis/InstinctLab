@@ -652,22 +652,37 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
     def _combine_metrics(self, metrics, wm, policy):
         return metrics | wm | policy
 
+    _stage_events = None
+
     def iteration(self, train_actor=True):
-        started = time.perf_counter()
+        # CUDA events delimit phases without a device-wide host barrier. The
+        # generic runner keeps its original wall clock unless explicitly opted in.
+        events = self._stage_events
+
+        def mark(index):
+            if events is not None:
+                events[index].record()
+                return events[index]
+            if index:
+                self._synchronize()
+            return time.perf_counter()
+
+        started = mark(0)
         metrics = self._before_iteration(train_actor)
         metrics.update(self.collect(self._steps_this_iteration()))
-        self._synchronize()
-        collected = time.perf_counter()
+        collected = mark(1)
         wm, policy = {}, {}
         fitted = updated = collected
         for _ in range(self._updates_this_iteration()):
             wm = self.world_model_learner.update(self._sample_wm_batches())
-            self._synchronize()
-            fitted = time.perf_counter()
+            fitted = mark(2)
             policy = self._update_policy(train_actor)
-            self._synchronize()
-            updated = time.perf_counter()
+            updated = mark(3)
         metrics = self._combine_metrics(metrics, wm, policy)
+        if events is not None:
+            updated.synchronize()
+            collected, fitted, updated = (started.elapsed_time(end) * 0.001 for end in (collected, fitted, updated))
+            started = 0.0
         metrics.update(
             {
                 "Performance/collection_seconds": collected - started,

@@ -10,14 +10,20 @@ def update_bins(ema, index, values, valid):
     counts = torch.zeros_like(ema).scatter_add_(0, index, valid.float())
     sums = torch.zeros_like(ema).scatter_add_(0, index, torch.where(valid, values, 0.0).float())
     if dist.is_initialized():
-        dist.all_reduce(counts)
-        dist.all_reduce(sums)
+        moments = torch.stack((counts, sums))
+        dist.all_reduce(moments)
+        counts, sums = moments.unbind()
     mean = sums / counts.clamp_min(1)
     ema.copy_(torch.where(counts > 0, torch.where(ema > 0, ema.lerp(mean, EMA_RATE), mean), ema))
 
 
 def relative(ema):
-    median = ema[ema > 0].median().nan_to_num(nan=1.0).clamp_min(1e-10)
+    # Preserve torch.median's lower middle and empty-bin semantics without
+    # waiting on the host for the shape of a boolean-indexed CUDA tensor.
+    positive = ema > 0
+    middle = (positive.long().sum().clamp_min(1) - 1) // 2
+    ordered = ema.masked_fill(~positive, float("inf")).sort().values
+    median = ordered.gather(0, middle.view(1)).clamp_min(1e-10)
     return torch.where(ema > 0, ema / median, 1.0)
 
 
@@ -39,9 +45,10 @@ def choose_starts(runner, data):
     ids = data["env_id"]
     generator = runner.generators["actor"]
     noise = {k: v[0] for k, v in mdp.draw_rollout_noise(len(ids), 0, generator)[1].items()}
-    x, _, _ = wm.features(
-        data["state"][:, 0], data["history"][:, 0], data["support"][:, 0], mdp.context(wm.start(data)), ids, noise
-    )
+    compact = wm.execution.compact_references
+    context = mdp.context(wm.start(data), features_only=True) if compact else mdp.context(wm.start(data))
+    features = wm.features_forward if compact else wm.features
+    x, _, _ = features(data["state"][:, 0], data["history"][:, 0], data["support"][:, 0], context, ids, noise)
     values = runner.value(x)
     indices, group, weights = prioritize(values, runner.start_ema, wm.num_envs, generator)
     metrics = {

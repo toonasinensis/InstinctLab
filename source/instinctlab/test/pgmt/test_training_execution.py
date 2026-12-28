@@ -15,6 +15,30 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.utils.pgmt_mdp import PGMTMDP, 
 
 
 class TrainingExecutionTests(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA graph requires a GPU")
+    def test_captured_updates_share_only_live_pools(self):
+        from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_learner_utils import CapturedUpdate
+
+        weight = torch.ones(64, device="cuda")
+        inputs = TensorDict({"x": weight}, batch_size=[])
+
+        def make():
+            return CapturedUpdate(lambda data: {"z": data["x"] + weight}, lambda: [weight], warmup=0)
+
+        first, second = make(), make()
+        first(inputs)
+        held = second(inputs)["z"]
+        old_pool = second._graph.pool()
+        self.assertEqual(first._graph.pool(), old_pool)
+        second.reset()
+        first.reset()
+        # Keep a reference to the old pool's output across the reset.
+        weight.fill_(3)
+        actual = first(inputs)["z"]
+        self.assertNotEqual(first._graph.pool(), old_pool)
+        torch.testing.assert_close(held, torch.full_like(weight, 2))
+        torch.testing.assert_close(actual, torch.full_like(weight, 6))
+
     def test_kinematics_preserves_joint_order_fixed_links_and_gradients(self):
         import tempfile
         from pathlib import Path
@@ -152,6 +176,49 @@ class TrainingExecutionTests(unittest.TestCase):
                 self.assertEqual(frame.call_count, step + 1)
                 self.assertEqual(sensor._update_outdated_buffers.call_count, step + 1)
 
+    def test_newton_prefetch_waits_for_a_whole_unread_period(self):
+        sensor = NewtonMotionReferenceManager.__new__(NewtonMotionReferenceManager)
+        sensor._clear_callbacks = Mock()
+        sensor.cfg = SimpleNamespace(update_period=0.02)
+        sensor._symmetric_joint_mapping = None
+        sensor._ALL_INDICES = torch.arange(3)
+        sensor._env_origins = torch.zeros(3, 3)
+        sensor._timestamp_torch = torch.tensor([0.02, 0.16, 0.64])
+        sensor._reference_frame_timestamp = torch.zeros(3)
+        sensor._timestamp_last_update_torch = torch.zeros(3)
+        sensor._is_outdated_torch = torch.ones(3, dtype=torch.bool)
+        sensor._motion_buffers = {"main": Mock()}
+        sensor._motion_buffer_assignment = {"main": slice(0, 3)}
+        sensor._reference_frame, sensor._data = Mock(), Mock()
+        sensor._fill_selected_frames = Mock()
+        sensor._update_outdated_buffers = Mock()
+        with patch.object(MotionReferenceManagerBase, "update"):
+            for _ in range(3):
+                sensor.update(0.005)
+            sensor.prefetch_control_step()
+            sensor._fill_selected_frames.assert_not_called()
+            sensor._reset_data(torch.tensor([1]))
+            sensor.update(0.005)
+            sensor.prefetch_control_step()
+            sensor._fill_selected_frames.assert_not_called()
+            for _ in range(3):
+                sensor.update(0.005)
+            sensor.prefetch_control_step()
+            self.assertIs(sensor.data, sensor._data)
+            self.assertIs(sensor.reference_frame, sensor._reference_frame)
+            sensor._update_outdated_buffers.assert_not_called()
+            sensor._fill_selected_frames.assert_called_once_with(sensor._ALL_INDICES)
+            sensor._motion_buffers["main"].fill_motion_data.assert_called_once()
+            self.assertFalse(sensor._is_outdated_torch.any())
+            torch.testing.assert_close(sensor._reference_frame_timestamp, sensor._timestamp_torch)
+            torch.testing.assert_close(sensor._timestamp_last_update_torch, sensor._timestamp_torch)
+            sensor.update(0.02, force_recompute=True)
+            sensor.prefetch_control_step()
+            sensor.update(0.02)
+            sensor._motion_buffers["other"] = Mock()
+            sensor.prefetch_control_step()
+            sensor._fill_selected_frames.assert_called_once()
+
     def test_reference_masks_keep_row_alignment_with_multiple_motion_buffers(self):
         for device in ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]:
             for assignments in ({"only": slice(0, 6)}, {"first": slice(0, 3), "last": slice(3, 6)}):
@@ -229,6 +296,37 @@ class TrainingExecutionTests(unittest.TestCase):
             valid = torch.isfinite(pos).all(-1) & torch.isfinite(normals).all(-1)
             result = terrain.query(origins[..., :2])
             torch.testing.assert_close(result, (pos[..., 2], normals, valid), rtol=0, atol=0)
+
+    def test_deferred_terrain_check_preserves_failure_and_never_defers_reset(self):
+        from instinctlab.tasks.shadowing.pgmt.mdp.terrain_context import TerrainContext
+
+        plane = SimpleNamespace(cfg=SimpleNamespace(terrain_type="plane"))
+        env = SimpleNamespace(scene=SimpleNamespace(terrain=plane), num_envs=2, step_dt=0.02)
+        cmd = SimpleNamespace(
+            env=env,
+            cfg=SimpleNamespace(support_filter_seconds=0.1),
+            device="cpu",
+            robot_anchor_pos_w=torch.zeros(2, 3),
+            anchor_pos_w=torch.zeros(2, 3),
+            robot_body_pos_w=torch.zeros(2, 2, 3),
+            body_pos_w=torch.zeros(2, 2, 3),
+            foot_indices=[0, 1],
+            reference_contacts=torch.ones(2, 2, dtype=torch.bool),
+            reference_contact_valid=torch.ones(2, 2, dtype=torch.bool),
+        )
+        terrain = TerrainContext(cmd)
+        heights, normals, valid = terrain.query(torch.zeros(2, 3, 2))
+        valid[1, 1] = False
+        heights[1, 1] = torch.inf
+        terrain.query = Mock(return_value=(heights, normals, valid))
+        terrain._ray_error = Mock(return_value=FloatingPointError("invalid foot ray"))
+        packet = terrain.update(defer_check=True)
+        self.assertTrue(torch.isfinite(terrain.support_z).all())
+        with self.assertRaisesRegex(FloatingPointError, "invalid foot ray"):
+            terrain.validate_rays(*packet)
+        for args in ({}, {"reset_ids": torch.tensor([1]), "defer_check": True}):
+            with self.assertRaisesRegex(FloatingPointError, "invalid foot ray"):
+                terrain.update(**args)
 
     def test_mesh_query_tuning_preserves_capacity_and_skips_other_backends(self):
         phase = SimpleNamespace(
@@ -439,7 +537,7 @@ class TrainingExecutionTests(unittest.TestCase):
             command=SimpleNamespace(sampling_contract={}),
             rewards=SimpleNamespace(contract={}),
         )
-        flags = ("wm_bf16", "actor_bf16", "critic_bf16")
+        flags = ("wm_bf16", "wm_reduce_bf16", "actor_bf16", "critic_bf16")
         for enabled in (None, *flags):
             execution = ExecutionCfg(**({enabled: True} if enabled else {}))
             runner.options = SuperMimicCfg(execution=execution)

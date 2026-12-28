@@ -182,6 +182,48 @@ synchronization for their encoder and online predictor, respectively.
 
 ### Height187 execution options
 
+The default `agent.execution_profile=base` keeps the original execution path.
+For a fresh Height187 run on a single node with four GPUs, set
+`PROFILE=cluster1_48g` for the 48 GB RTX 4090 or `PROFILE=cluster4_24g` for the
+24 GB RTX 4090 D. Set `RUN_ROOT` to a writable experiment directory. For example
+
+```bash
+PROFILE=cluster4_24g
+TORCH_NCCL_ASYNC_ERROR_HANDLING=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
+  torchrun --standalone --nproc-per-node=4 scripts/instinct_rl/train.py \
+  --task Instinct-PGMT-SuperMimic-G1-Newton-v0 --num_envs 4096 --max_iterations 20000 \
+  --seed 42 --viz none --run_name "height187-${PROFILE}" --logroot "${RUN_ROOT:?}" \
+  env.scene.motion_reference.motion_buffers.LAFAN.motion_names=null \
+  agent.sampling_recipe=gpu6 agent.save_interval=1000 "agent.execution_profile=$PROFILE"
+```
+
+Both profiles keep the collection schedule, actor horizon, batch sizes, reward,
+sampling and optimizer budgets. They share the fast execution path because the
+smaller card also fits retained activations with a shared critic feature buffer.
+Start on idle cards. On a memory-constrained worker add
+`agent.supermimic.execution.actor_recompute=true` first, then
+`agent.supermimic.execution.wm_recompute=true` if needed. Larger motion banks,
+extra replay diagnostics and other workloads can change peak device memory.
+
+The profiles reuse overlapping references, encoded held scans and frozen model
+weights within one update. At the Newton control boundary, a full period with
+no reads or resets allows a dense motion refresh. Terrain validation waits
+until termination and reward kernels have been queued, then checks the same
+rays before observers or replay can consume the transition. Reset validation
+remains synchronous. G1-specific CUDA kernels compute body and ankle
+kinematics and their first derivatives. The frozen world model recomputes
+normalization and SiLU in its backward pass. The critic reads detached features
+directly from the actor rollout. On Ada, the two square 2048-wide Muon updates
+compute one triangle of each symmetric product and mirror the result. Set
+`agent.supermimic.execution.wm_symmetric_muon=false` to use the PyTorch products.
+Explicit execution flags override profile defaults.
+
+The profiles use BF16 for hidden layers and the distributed world-model gradient
+reduction. The optimizer, action and value outputs, simulated state and rewards
+stay in FP32. Rounding can change training trajectories. Resume with the original
+`actor_bf16`, `critic_bf16` and `wm_reduce_bf16` values. Existing base checkpoints
+can continue with `base`. Policy evaluation still uses the saved FP32 weights.
+
 For `Instinct-PGMT-SuperMimic-G1-Newton-v0`, the following switches control execution
 independently of the batch size, horizon and number of optimizer steps.
 
@@ -197,11 +239,10 @@ independently of the batch size, horizon and number of optimizer steps.
   gradients and `false` use the dense search.
 - `agent.supermimic.execution.wm_recompute=false` keeps world-model activations
   for the policy backward pass. Set it to `true` to save memory, including
-  when resuming. Actor recomputation stays enabled.
+  when resuming. The base profile also enables actor recomputation.
 - `agent.supermimic.execution.wm_bf16=true` uses BF16 for fitting and imagination.
-  Prediction heads, actor and critic stay in FP32. Use `wm_bf16=false` for
-  full precision. Older FP32 checkpoints can resume with WM BF16 enabled.
-  Keep `actor_bf16` and `critic_bf16` unchanged when resuming.
+  Prediction heads stay in FP32. The actor and critic have independent precision
+  flags. Older FP32 checkpoints can resume with WM BF16 enabled.
 
 For a single-node four-GPU job, you can compare the default NCCL settings
 with `NCCL_MIN_NCHANNELS=8` set for that launch on all ranks. Leave the DDP

@@ -17,6 +17,8 @@ from .learner_utils import _optimize_step, graph_state
 class CapturableMuon(torch.optim.Muon):
     """PyTorch Muon math with a device LR instead of a capture-time float."""
 
+    symmetric_products = False
+
     @torch.no_grad()
     def step(self, closure=None):
         from torch.optim._muon import _adjust_lr, _zeropower_via_newtonschulz
@@ -35,7 +37,12 @@ class CapturableMuon(torch.optim.Muon):
                 buffer = state["momentum_buffer"]
                 buffer.lerp_(grad, 1 - group["momentum"])
                 update = grad.lerp(buffer, group["momentum"]) if group["nesterov"] else buffer
-                update = _zeropower_via_newtonschulz(update, group["ns_coefficients"], group["ns_steps"], group["eps"])
+                orthogonalize = _zeropower_via_newtonschulz
+                if self.symmetric_products:
+                    from .symmetric_muon import square_newton_schulz
+
+                    orthogonalize = square_newton_schulz
+                update = orthogonalize(update, group["ns_coefficients"], group["ns_steps"], group["eps"])
                 ratio = _adjust_lr(1.0, group["adjust_lr_fn"], parameter.shape)
                 parameter.mul_(1 - lr * group["weight_decay"])
                 parameter.addcmul_(update.to(parameter.dtype), (-lr * ratio).to(parameter.dtype))

@@ -5,7 +5,7 @@ import torch.distributed as dist
 from dataclasses import asdict
 from pathlib import Path
 
-from ..config import DISTRIBUTED_CUDA_GRAPH_FLAGS, PolicyLearnerCfg
+from ..config import DISTRIBUTED_CUDA_GRAPH_FLAGS, ROLLOUT_EXECUTION_FLAGS, PolicyLearnerCfg
 
 SCHEMA = "pgmt-supermimic-upstream-v2"
 
@@ -63,12 +63,14 @@ def contract(runner):
     if not options["collection"]["freeze_after"]:
         del options["collection"]["freeze_after"]
     # These flags change how updates are launched, so they need not match on resume.
-    for flag in DISTRIBUTED_CUDA_GRAPH_FLAGS:
+    for flag in (*DISTRIBUTED_CUDA_GRAPH_FLAGS, *ROLLOUT_EXECUTION_FLAGS):
         options["execution"].pop(flag, None)
     # Existing actor evaluators unpack execution into the older policy config.
     # Keep the existing options schema for older players and unmodified runs.
     precision = {
-        flag: True for flag in ("wm_bf16", "actor_bf16", "critic_bf16") if options["execution"].pop(flag, False)
+        flag: True
+        for flag in ("wm_bf16", "wm_reduce_bf16", "actor_bf16", "critic_bf16")
+        if options["execution"].pop(flag, False)
     }
     sparse = options["policy"]["window_clip_dynamic"] or options["policy"]["window_clip_split_survival"]
     settings = dict(

@@ -14,6 +14,7 @@ from instinctlab.tasks.shadowing.pgmt.ssr_walkrun.guidance import OnlineFoothold
 from instinctlab.tasks.shadowing.pgmt.ssr_walkrun.model import ContactPredictor, PredictorCfg
 from instinctlab.tasks.shadowing.pgmt.ssr_walkrun.runner import SSRRunner
 from instinctlab.tasks.shadowing.pgmt.supermimic import config
+from instinctlab.tasks.shadowing.pgmt.supermimic.distributed import reduce_wm_bf16
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_policy_learner import PGMTActorCriticPolicyLearner
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_wm_learner import PGMTWorldModelLearner
 from instinctlab.tasks.shadowing.pgmt.supermimic.pgmt_models import Value
@@ -93,6 +94,16 @@ def worker(rank, directory):
     directory = Path(directory)
     dist.init_process_group("gloo", init_method=(directory / "init").as_uri(), rank=rank, world_size=2)
     try:
+        # DDP delegates division by world size to the custom hook. Check the
+        # actual average as well as cross-rank equality on consecutive steps.
+        layer = torch.nn.parallel.DistributedDataParallel(torch.nn.Linear(3, 1, bias=False))
+        layer.register_comm_hook(dist.get_world_size(), reduce_wm_bf16)
+        for scale in (1.0, 0.001):
+            inputs = torch.tensor([[1.5, 2.0, -1.1], [3.0, -0.2, 0.9]]) * scale
+            layer.zero_grad(set_to_none=True)
+            layer(inputs[rank]).sum().backward()
+            expected = (inputs.bfloat16() / 2).sum(0, keepdim=True).float()
+            torch.testing.assert_close(layer.module.weight.grad, expected, atol=0, rtol=0)
         torch.manual_seed(42 + rank)
         generator = torch.Generator().manual_seed(123 + rank)
         execution = config.ExecutionCfg(compile="none", cuda_graph=False)

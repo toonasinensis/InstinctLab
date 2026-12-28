@@ -21,11 +21,25 @@ class SurvivalReplay:
         self.step = compile_function(self._step, compile_enabled)
         self.survival = compile_function(wm.mdp.soft_survival, compile_enabled)
 
-    def _step(self, state, history, support, previous, action, obs, context, ids, prop_noise, obs_noise, path):
-        state, history, support, action, _, obs, _, _ = self.wm.transition(
-            state, history, support, previous, action, obs, context, ids, prop_noise, obs_noise, replay=path
+    def _step(
+        self, state, history, support, previous, action, obs, context, ids, prop_noise, obs_noise, path, clearance
+    ):
+        result = self.wm.transition(
+            state,
+            history,
+            support,
+            previous,
+            action,
+            obs,
+            context,
+            ids,
+            prop_noise,
+            obs_noise,
+            replay=path,
+            clearance=clearance,
         )
-        return state, history, support, obs, action
+        state, history, support, action, _, obs, _, _ = result[:8]
+        return state, history, support, obs, action, result[8] if clearance is not None else None
 
     def __call__(self, learner, inputs, clip):
         rows = clip["rows"]
@@ -42,6 +56,7 @@ class SurvivalReplay:
         threshold = clip["threshold"][rows]
         states, supports = [], []
         scan = wm.actor_scan
+        clearance = wm.dynamics.foot_patch(state) if wm.share_foot_fk else None
         if scan is not None:
             scan_inputs, held = inputs["scan"][rows], None
         for i in range(learner.cfg.horizon):
@@ -51,7 +66,7 @@ class SurvivalReplay:
                 actor_obs = scan.observation(obs, held)
             action = learner.policy(actor_obs)
             action.register_hook(learner._suffix_hook(threshold, energy))
-            state, history, support, obs, previous = self.step(
+            state, history, support, obs, previous, clearance = self.step(
                 state,
                 history,
                 support,
@@ -63,6 +78,7 @@ class SurvivalReplay:
                 prop_noise[i].to_dict(),
                 obs_noise[i + 1].to_dict(),
                 wm.replay_path(i, rows),
+                clearance,
             )
             states.append(state)
             supports.append(support)

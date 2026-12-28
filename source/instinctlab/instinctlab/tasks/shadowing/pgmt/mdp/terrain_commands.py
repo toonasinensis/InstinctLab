@@ -364,10 +364,13 @@ class TerrainMotion(CommandTerm):
     def corrected_velocity_w(self):
         return quat_apply(yaw_quat(self.anchor_quat_w), self.corrected_velocity_future_b[:, 0])
 
-    def advance(self):
+    def advance(self, *, overlap=False):
         # 每个控制步先更新地形支撑高度，再采样接触事件及实际/参考加速度，供终止和奖励使用。
-        self.terrain.update()
+        if overlap:
+            self.reference.prefetch_control_step()
+        rays = self.terrain.update(defer_check=overlap)
         self.contacts.update()
+        return rays
 
     def reset_placement(self, ids):
         """结算上一轮、采样参考片段，并将机器人放置到所分配地形块的出生位置。"""

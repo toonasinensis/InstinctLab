@@ -20,6 +20,23 @@ DISTRIBUTED_CUDA_GRAPH_FLAGS = (
     "distributed_wm_cuda_graph",
 )
 
+# Execution details only. Do not add these keys to the portable policy / resume contract.
+ROLLOUT_EXECUTION_FLAGS = (
+    "compact_references",
+    "stream_updates",
+    "compact_clip",
+    "share_foot_fk",
+    "cache_actor_scan",
+    "fused_actor",
+    "fused_body_fk",
+    "fused_frozen_wm",
+    "reuse_wm_weights",
+    "shared_critic_buffer",
+    "fused_ankles",
+    "wm_symmetric_muon",
+    "overlap_collection",
+)
+
 
 @dataclass(frozen=True)
 class ExecutionCfg:
@@ -35,8 +52,22 @@ class ExecutionCfg:
     bf16: bool = False
     bf16_heads: bool = False
     wm_bf16: bool = False  # Enable dynamics autocast independently of policy precision.
+    wm_reduce_bf16: bool = False  # Use BF16 for the WM gradient collective, FP32 for the optimizer.
+    wm_symmetric_muon: bool = False  # Compute one triangle of the WM Muon Gram products on Ada.
     actor_bf16: bool = False  # Height187 actor only. Keep actions and the simulated state in float32.
     critic_bf16: bool = False  # Value hidden layers only. Preserve the final scalar projection.
+    compact_references: bool = False  # Reuse overlapping frames within a single imagined trajectory.
+    stream_updates: bool = False  # Order captured updates on the caller stream without waiting on the host.
+    overlap_collection: bool = False  # Prefetch due Newton references and check terrain before committing a transition.
+    compact_clip: bool = False  # Compute per-cell quantiles over sorted windows.
+    share_foot_fk: bool = False  # Reuse ankle transforms for support and the following WM input.
+    cache_actor_scan: bool = False  # Reuse encoded scans within an actor update, preserving their gradients.
+    fused_actor: bool = False  # Compile observation normalization, unpacking and the network together.
+    fused_body_fk: bool = False  # G1 CUDA forward and analytical VJP for imagined body rewards.
+    fused_frozen_wm: bool = False  # Rematerialize pointwise ops only in the frozen WM trunk.
+    reuse_wm_weights: bool = False  # Cast frozen weights once per policy update, including survival replay.
+    shared_critic_buffer: bool = False  # Pass rollout features directly to the critic graph.
+    fused_ankles: bool = False  # Fuse the two six-joint chains and their Jacobian products.
 
 
 @dataclass(frozen=True)

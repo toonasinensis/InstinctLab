@@ -132,7 +132,22 @@ class PGMTPolicy(nn.Module):
         elif execution.actor_bf16:
             raise ValueError("actor_bf16 requires the Height187 multi-encoder actor")
 
-    def forward(self, observation):
+    def normalized_action(self, observation, encoded_scan=None):
+        inputs = self.network.inputs(self.normalizer(observation))
+        return self.network.action_from_inputs(*inputs, encoded_scan=encoded_scan)
+
+    def forward(self, observation, encoded_scan=None):
+        if self.execution.fused_actor or encoded_scan is not None:
+            if self.execution.actor_recompute and torch.is_grad_enabled():
+                return checkpoint(
+                    self.normalized_action,
+                    observation,
+                    encoded_scan,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                    early_stop=False,
+                )
+            return self.normalized_action(observation, encoded_scan)
         inputs = self.network.inputs(self.normalizer(observation))
         if self.execution.actor_recompute and torch.is_grad_enabled():
             return checkpoint(
@@ -167,6 +182,7 @@ class PGMTDynamics(SuperMimicDynamics):
         nn.Module.__init__(self)
         self.representation, self.cfg = representation, cfg
         self.execution = replace(execution, bf16=True) if execution.wm_bf16 else execution
+        self.rollout_weights = None
         self.context_width = context_width
         object.__setattr__(self, "terrain", terrain)
         layout = representation.layout
@@ -213,14 +229,20 @@ class PGMTDynamics(SuperMimicDynamics):
         self.input_norm = RunningMoments(self.input_norm.mean.numel() + patch.width, self.input_norm.epsilon).to(device)
         self.foot_patch = patch
 
-    def inputs(self, state, action, previous_action, heights, context):
+    def inputs(self, state, action, previous_action, heights, context, *, clearance=None):
         position = state[..., self.representation.layout.state["position"]]
         ground, _ = self.terrain.query(position[..., :-1])
         parts = (self.representation.represent(state, ground), action, previous_action)
         if self.foot_patch is not None:
-            parts += (self.foot_patch(state),)
+            parts += (self.foot_patch(state) if clearance is None else clearance,)
         # PGMTMDP.value_features reads the physical context from the final channels.
         return torch.cat((*parts, context), -1)
+
+    def prepare_rollout_weights(self):
+        """Read fresh parameters after the WM update, inside the actor graph."""
+        if not self.execution.bf16 or self.trunk[0].weight.requires_grad:
+            raise ValueError("Shared rollout casts require a frozen BF16 dynamics trunk")
+        self.rollout_weights = tuple((layer.weight.bfloat16(), layer.bias.bfloat16()) for layer in self.trunk[::3])
 
     def predict_delta(self, normalized, heights):
         with torch.autocast(
@@ -233,7 +255,22 @@ class PGMTDynamics(SuperMimicDynamics):
                 end = normalized.shape[-1] - self.context_width
                 start = end - self.foot_patch.width
                 features = (normalized[:, :start], normalized[:, end:], terrain, normalized[:, start:end])
-            hidden = self.trunk(torch.cat(features, -1))
+            hidden = torch.cat(features, -1)
+            if self.rollout_weights is not None:
+                for i in range(0, len(self.trunk), 3):
+                    hidden = torch.nn.functional.linear(hidden, *self.rollout_weights[i // 3])
+                    norm = self.trunk[i + 1]
+                    if self.execution.fused_frozen_wm:
+                        from .frozen_dynamics import frozen_norm_silu
+
+                        last = i + 3 == len(self.trunk)
+                        hidden = frozen_norm_silu(
+                            hidden, norm.weight, norm.bias, norm.eps, last and not self.execution.bf16_heads
+                        )
+                    else:
+                        hidden = self.trunk[i + 2](norm(hidden))
+            else:
+                hidden = self.trunk(hidden)
             if self.execution.bf16 and not self.execution.bf16_heads:
                 with torch.autocast(device_type=heights.device.type, enabled=False):
                     return self.predict_heads(hidden.float())
@@ -244,8 +281,8 @@ class PGMTDynamics(SuperMimicDynamics):
             self.contact_head(hidden).float() if self.contact_head is not None else None
         )
 
-    def predict_transition(self, state, action, previous_action, heights, context, *, recompute=False):
-        normalized = self.input_norm(self.inputs(state, action, previous_action, heights, context))
+    def predict_transition(self, state, action, previous_action, heights, context, *, recompute=False, clearance=None):
+        normalized = self.input_norm(self.inputs(state, action, previous_action, heights, context, clearance=clearance))
         if recompute and torch.is_grad_enabled():
             delta, logits = checkpoint(
                 self.predict_delta, normalized, heights, use_reentrant=False, preserve_rng_state=False, early_stop=False

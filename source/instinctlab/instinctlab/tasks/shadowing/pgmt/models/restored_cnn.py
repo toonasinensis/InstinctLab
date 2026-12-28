@@ -68,18 +68,24 @@ class CnnActor(nn.Module):
     def estimate_velocity(self, observation):
         return self.encode_history(self.inputs(observation)[0])[0]
 
-    def action_from_inputs(self, history, reference, heights, *, terrain_off=False):
+    def encode_scan(self, heights):
+        if self.actor_bf16 and heights.is_cuda:
+            with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                return self.height_encoder(heights)
+        return self.height_encoder(heights)
+
+    def action_from_inputs(self, history, reference, heights, *, terrain_off=False, encoded_scan=None):
         if self.actor_bf16 and history.is_cuda:
             with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
-                hidden = self._features(history, reference, heights, terrain_off)
+                hidden = self._features(history, reference, heights, terrain_off, encoded_scan)
                 for index in range(len(self.decoder) - 1):
                     hidden = self.decoder[index](hidden)
             return self.decoder[-1](hidden.float())
-        return self.decoder(self._features(history, reference, heights, terrain_off))
+        return self.decoder(self._features(history, reference, heights, terrain_off, encoded_scan))
 
-    def _features(self, history, reference, heights, terrain_off):
+    def _features(self, history, reference, heights, terrain_off, encoded_scan=None):
         velocity, latent = self.encode_history(history)
-        terrain = self.height_encoder(heights)
+        terrain = self.height_encoder(heights) if encoded_scan is None else encoded_scan
         if terrain_off:
             terrain = torch.zeros_like(terrain)
         return torch.cat((history[..., -1, :], velocity, latent, self.motion_encoder(reference), terrain), -1)

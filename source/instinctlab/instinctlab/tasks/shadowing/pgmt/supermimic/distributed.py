@@ -1,9 +1,8 @@
 """DDP boundaries for training objectives that call networks across a rollout."""
 
-from contextlib import nullcontext
-
 import torch
 import torch.distributed as dist
+from contextlib import nullcontext
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel
 
@@ -13,6 +12,22 @@ DDP_CAPTURE_WARMUP = 11
 
 def world_size():
     return dist.get_world_size() if dist.is_initialized() else 1
+
+
+def reduce_wm_bf16(size, bucket):
+    """Average one FP32 WM bucket in BF16 on the current CUDA stream.
+
+    DDP delegates both the division and the collective to this hook. Keep the
+    cast, NCCL stream dependency and write-back inside the captured step.
+    """
+    gradients = bucket.buffer()
+    reduced = gradients.bfloat16()
+    reduced.div_(size)
+    dist.all_reduce(reduced)
+    gradients.copy_(reduced)
+    result = torch.futures.Future()
+    result.set_result(gradients)
+    return result
 
 
 class TrainingObjective(nn.Module):

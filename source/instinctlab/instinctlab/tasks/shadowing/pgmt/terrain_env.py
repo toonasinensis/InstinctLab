@@ -6,6 +6,9 @@ from instinctlab.envs.manager_based_rl_env import InstinctRlEnv
 
 
 class PGMTTerrainEnv(InstinctRlEnv):
+    overlap_collection = False
+    _pending_rays = None
+
     def load_managers(self):
         # Place every initial articulation on a valid tile before observation shape probes raycast.
         robot = self.scene["robot"]
@@ -23,7 +26,11 @@ class PGMTTerrainEnv(InstinctRlEnv):
         reward = self.reward_manager.compute
 
         def compute_termination():
-            self.command_manager.get_term("motion").advance()
+            motion = self.command_manager.get_term("motion")
+            if self.overlap_collection:
+                self._pending_rays = motion.advance(overlap=True)
+            else:
+                motion.advance()
             return termination()
 
         def compute_reward(dt):
@@ -33,6 +40,11 @@ class PGMTTerrainEnv(InstinctRlEnv):
 
         def evaluate_reward(c, dt):
             values = reward(dt)
+            if self._pending_rays is not None:
+                # Queue termination and reward work behind the rays, then check
+                # before any observer, bootstrap, reset or replay insertion.
+                rays, self._pending_rays = self._pending_rays, None
+                c.terrain.validate_rays(*rays)
             self.extras["step"] = {
                 "PGMT/body_position_error_m": (c.body_pos_relative_w - c.robot_body_pos_w).norm(dim=-1).mean(),
                 "PGMT/joint_position_error_rad": (c.joint_pos - c.robot_joint_pos).abs().mean(),
