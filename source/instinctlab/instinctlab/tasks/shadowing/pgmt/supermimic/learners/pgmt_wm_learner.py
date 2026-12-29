@@ -12,6 +12,7 @@ from typing import TypedDict
 from instinctlab.tasks.shadowing.pgmt.supermimic.distributed import (
     DDP_CAPTURE_WARMUP,
     distributed_objective,
+    overlap_wm_bf16,
     reduce_wm_bf16,
     world_size,
 )
@@ -118,7 +119,10 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner, PGMTRollout):
             dynamics, compile_function(self.loss, execution.compile != "none"), capture_stream=capture_stream
         )
         if execution.wm_reduce_bf16 and world_size() > 1:
-            self.loss_forward.register_comm_hook(world_size(), reduce_wm_bf16)
+            if execution.overlap_wm_buckets:
+                self.loss_forward.register_comm_hook((world_size(), []), overlap_wm_bf16)
+            else:
+                self.loss_forward.register_comm_hook(world_size(), reduce_wm_bf16)
         self.updates = 0
         self.frozen_validation = None
 

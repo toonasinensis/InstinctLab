@@ -143,7 +143,7 @@ class Height187SamplingCfg(G1PGMTSuperMimicCfg):
 
     def configure_sampling(self, env_cfg, overrides):
         if self.execution_profile != "base":
-            if self.execution_profile not in ("cluster1_48g", "cluster4_24g"):
+            if self.execution_profile not in ("cluster1_48g", "cluster4_24g", "p2_cluster1_48g", "p2_cluster4_24g"):
                 raise ValueError(f"Unknown Height187 execution_profile {self.execution_profile}")
             # Keep sampler, losses, schedules and learner budgets independent
             # of hardware. Explicit Hydra overrides still win over the preset.
@@ -180,6 +180,20 @@ class Height187SamplingCfg(G1PGMTSuperMimicCfg):
             default("wm_reduce_bf16", mixed_wm)
             default("reuse_wm_weights", mixed_wm)
             default("fused_frozen_wm", execution["reuse_wm_weights"])
+            if self.execution_profile.startswith("p2_"):
+                if "env.scene.motion_reference.motion_buffers.LAFAN.load_chunk_frames" not in explicit:
+                    env_cfg.scene.motion_reference.motion_buffers["LAFAN"].load_chunk_frames = 65536
+                default("skip_terminal_history", True)
+                default("cache_spawn", True)
+                default("fuse_motion_reads", True)
+                default("collect_policy_only", execution["skip_terminal_history"])
+                default(
+                    "capture_collection_actor", execution["cuda_graph"] or execution["distributed_actor_cuda_graph"]
+                )
+                # Prepare policy inputs in parallel with WM compute and NCCL.
+                # On both 4090 variants, delaying the final bucket join
+                # separately did not shorten the full WM step.
+                default("pipeline_starts", execution["stream_updates"])
         if self.sampling_recipe not in ("jin", "gpu2", "gpu6"):
             raise ValueError(f"Unknown sampling_recipe {self.sampling_recipe}")
         if self.prioritized_starts is None:

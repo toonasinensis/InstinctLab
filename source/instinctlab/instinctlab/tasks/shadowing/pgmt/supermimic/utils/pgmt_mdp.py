@@ -15,32 +15,34 @@ from ..layouts import TensorLayout
 from ..pgmt_sim_context import ordinary
 
 
-class _CollectionKinematics:
-    """One independent, fixed-size FK graph for real pre-reset rewards.
+class CollectionGraph:
+    """Independent, fixed-size inference graph for one collection operation.
 
     The learner graphs share a pool and replay in a fixed order. This graph
     runs a variable number of times between updates, so it owns its pool.
-    The reward code consumes all outputs before the next collection step.
+    The caller consumes all outputs before the next collection step.
     """
 
-    def __init__(self, rewards, warmup):
-        self.rewards = rewards
+    def __init__(self, fn, warmup):
+        self.fn = fn
         self.warmup = warmup
         self.graph = None
 
-    def __call__(self, state, ids):
+    def __call__(self, *inputs):
         if self.warmup > 0:
             self.warmup -= 1
-            return self.rewards.bodies(state, ids)
+            return self.fn(*inputs)
         if self.graph is None:
-            self.state, self.ids = state.clone(), ids.clone()
+            self.inputs = tuple(value.clone() for value in inputs)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                self.outputs = self.rewards.bodies(self.state, self.ids)
+                self.outputs = self.fn(*self.inputs)
             self.graph = graph
         else:
-            self.state.copy_(state)
-            self.ids.copy_(ids)
+            for target, source in zip(self.inputs, inputs, strict=True):
+                if target.shape != source.shape or target.dtype != source.dtype:
+                    raise ValueError("Collection graph inputs changed shape or dtype")
+                target.copy_(source)
         self.graph.replay()
         return self.outputs
 
@@ -50,7 +52,7 @@ class PGMTMDP:
     _collection_fk = None
 
     def capture_collection_fk(self, warmup):
-        self._collection_fk = _CollectionKinematics(self.rewards, warmup)
+        self._collection_fk = CollectionGraph(self.rewards.bodies, warmup)
 
     def __init__(self, rewards, normalizer, dynamics, history_length, reference_frames, softness):
         self.rewards, self.normalizer, self.dynamics = rewards, normalizer, dynamics

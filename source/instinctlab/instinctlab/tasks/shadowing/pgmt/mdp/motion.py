@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-import numpy as np
 import torch
+from functools import partial
 from pathlib import Path
 
 from isaaclab.utils import configclass
@@ -16,64 +16,94 @@ from instinctlab.motion_reference.motion_files.amass_motion_cfg import AmassMoti
 from instinctlab.utils.torch import ConcatBatchTensor
 
 from ..selection import select_motion_files
+from .motion_chunks import frame_chunks, frame_ranges, named_frames
 
 
 class LafanNamedMotion(AmassMotion):
     """Preserve supplied velocities and link poses instead of differentiating them again."""
+
+    frame_gathers = None
 
     def _refresh_motion_file_list(self) -> None:
         manifest_path = Path(self.cfg.manifest).expanduser()
         manifest = json.loads(manifest_path.read_text())
         files = select_motion_files([f["name"] for f in manifest["files"]], self.cfg.motion_names)
         self._all_motion_files = [str(Path(self.cfg.path).expanduser() / name) for name in files]
+        self._manifest_frames = {
+            str(Path(self.cfg.path).expanduser() / row["name"]): row["frames"]
+            for row in manifest["files"]
+            if "frames" in row
+        }
+        if len(self._manifest_frames) != len(manifest["files"]):
+            self._manifest_frames = {}
         self._init_motion_weights()
 
+    def _load_motion_sequences(self):
+        limit = self.cfg.load_chunk_frames
+        if not limit or not self._manifest_frames:
+            return super()._load_motion_sequences()
+        lengths = [self._manifest_frames[p] for p in self._all_motion_files]
+        if not lengths or min(lengths) < 1:
+            raise ValueError("Invalid motion lengths in PGMT manifest")
+        bank = MotionSequence.make_emtpy_concat_batch(
+            buffer_lengths=lengths,
+            num_joints=self.articulation_access.max_dofs,
+            num_links=self.num_link_to_ref,
+            device=self.buffer_device,
+        )
+        bank.framerate.fill_(50)
+        bank.buffer_length.copy_(bank.joint_pos._batch_sizes)
+        read = partial(named_frames, joint_names=self.isaac_joint_names, link_names=self.link_of_interests)
+        for rows, fields in frame_chunks(self._all_motion_files, lengths, limit, read):
+            target = {k: getattr(bank, k)._concatenated_tensor[rows] for k in bank.attrs_with_frame_dim}
+            for name, frames in fields.items():
+                if frames.shape != target[name].shape:
+                    raise ValueError(f"Invalid shape for PGMT motion field {name}: {frames.shape}")
+                target[name].copy_(frames)
+            for key in ("base_quat_w", "link_quat_w"):
+                target[key].copy_(convert_quat(target[key], to="xyzw"))
+            del fields
+        # Retain clip boundaries for long trajectories. Pack only short
+        # ones so scripted rotations have enough rows to occupy the GPU.
+        for _, rows in frame_ranges(lengths, min(limit, 4096)):
+            target = {k: getattr(bank, k)._concatenated_tensor[rows] for k in bank.attrs_with_frame_dim}
+            relative = self._relative_fields(target)
+            for key, value in relative.items():
+                target[key].copy_(value)
+            del relative
+        self._all_motion_sequences = bank
+
+    @staticmethod
+    def _relative_fields(fields):
+        root_q = fields["base_quat_w"][:, None].expand_as(fields["link_quat_w"])
+        relative_position = fields["link_pos_w"] - fields["base_pos_w"][:, None]
+        angular = fields["base_ang_vel_w"][:, None]
+        return dict(
+            link_pos_b=quat_apply_inverse(root_q, relative_position),
+            link_quat_b=quat_mul(quat_inv(root_q), fields["link_quat_w"]),
+            link_lin_vel_b=quat_apply_inverse(
+                root_q,
+                fields["link_lin_vel_w"]
+                - fields["base_lin_vel_w"][:, None]
+                - torch.cross(angular.expand_as(relative_position), relative_position, dim=-1),
+            ),
+            link_ang_vel_b=quat_apply_inverse(root_q, fields["link_ang_vel_w"] - angular),
+        )
+
     def _read_motion_file(self, motion_file_idx: int) -> MotionSequence:
-        path = Path(self._all_motion_files[motion_file_idx])
-        with np.load(path, allow_pickle=False) as source:
-            joints = [source["joint_names"].tolist().index(n) for n in self.isaac_joint_names]
-            links = [source["body_names"].tolist().index(n) for n in self.link_of_interests]
-            root = source["body_names"].tolist().index("pelvis")
-
-            def tensor(name, ids):
-                return torch.as_tensor(source[name][:, ids], dtype=torch.float32, device=self.buffer_device)
-
-            position = tensor("body_pos_w", links)
-            rotation = convert_quat(tensor("body_quat_w", links), to="xyzw")
-            base_position = tensor("body_pos_w", root)
-            base_rotation = convert_quat(tensor("body_quat_w", root), to="xyzw")
-            linear = tensor("body_lin_vel_w", links)
-            angular = tensor("body_ang_vel_w", links)
-            base_linear = tensor("body_lin_vel_w", root)
-            base_angular = tensor("body_ang_vel_w", root)
-            root_q = base_rotation[:, None].expand_as(rotation)
-            relative_position = position - base_position[:, None]
-            rate = float(source["fps"].item())
-            if rate != 50.0:
-                raise ValueError(f"Expected 50 Hz LAFAN: {path}")
-            return MotionSequence(
-                joint_pos=tensor("joint_pos", joints),
-                joint_vel=tensor("joint_vel", joints),
-                base_pos_w=base_position,
-                base_quat_w=base_rotation,
-                base_lin_vel_w=base_linear,
-                base_ang_vel_w=base_angular,
-                link_pos_w=position,
-                link_quat_w=rotation,
-                link_lin_vel_w=linear,
-                link_ang_vel_w=angular,
-                link_pos_b=quat_apply_inverse(root_q, relative_position),
-                link_quat_b=quat_mul(quat_inv(root_q), rotation),
-                link_lin_vel_b=quat_apply_inverse(
-                    root_q,
-                    linear
-                    - base_linear[:, None]
-                    - torch.cross(base_angular[:, None].expand_as(relative_position), relative_position, dim=-1),
-                ),
-                link_ang_vel_b=quat_apply_inverse(root_q, angular - base_angular[:, None]),
-                framerate=torch.tensor(rate),
-                buffer_length=torch.tensor(len(position)),
-            )
+        path = self._all_motion_files[motion_file_idx]
+        fields = {
+            k: torch.as_tensor(v, dtype=torch.float32, device=self.buffer_device)
+            for k, v in named_frames(path, self.isaac_joint_names, self.link_of_interests).items()
+        }
+        for key in ("base_quat_w", "link_quat_w"):
+            fields[key] = convert_quat(fields[key], to="xyzw")
+        return MotionSequence(
+            **fields,
+            **self._relative_fields(fields),
+            framerate=torch.tensor(50.0),
+            buffer_length=torch.tensor(len(fields["joint_pos"])),
+        )
 
     def fill_init_reference_state(self, env_ids, env_origins, state_buffer):
         """Read the six reset fields at one common frame, preserving AMASS floor rounding."""
@@ -106,6 +136,14 @@ class LafanNamedMotion(AmassMotion):
         # Keep the original last-frame padding and the validity flag separately.
         rows = bank.joint_pos._batch_starts[motion, None] + torch.where(valid, frames, lengths - 1).long()
         origin = self._get_motion_based_origin(env_origins, env_ids)
+        if self.frame_gathers is not None and rows.is_cuda and rows.device == env_ids.device == origin.device:
+            from .frame_gather import FrameGather
+
+            gather = self.frame_gathers.get(id(data_buffer))
+            if gather is None or gather.bank is not bank:
+                gather = self.frame_gathers[id(data_buffer)] = FrameGather(bank, data_buffer)
+            gather(env_ids, rows, origin)
+            return
         for name in bank.attrs_with_frame_dim:
             value = getattr(bank, name)._concatenated_tensor[rows].to(self.output_device)
             if name == "base_pos_w":
@@ -130,7 +168,11 @@ class LafanNamedMotion(AmassMotion):
         # Include the final partial bin, reserving the entire 11-frame reference window.
         lengths = self._all_motion_sequences.buffer_length.to(self.buffer_device)
         counts = ((lengths - 11) // 50 + 1).long()
-        self._motion_bin_weights = ConcatBatchTensor(batch_sizes=counts, data_shape=tuple(), device=self.buffer_device)
+        # The generic constructor sums the sequence with Python's sum().
+        # Avoid one CUDA operation per clip when the manifest is large.
+        self._motion_bin_weights = ConcatBatchTensor(
+            batch_sizes=counts.tolist(), data_shape=tuple(), device=self.buffer_device
+        )
         self._motion_bin_weights._concatenated_tensor.fill_(1.0)
 
     def _sample_as_concat_motion_bins(self, assigned_ids: torch.Tensor) -> None:
@@ -152,6 +194,7 @@ class LafanNamedMotion(AmassMotion):
 class LafanNamedMotionCfg(AmassMotionCfg):
     class_type: type | str = "{DIR}.motion:LafanNamedMotion"
     manifest: str = ""
+    load_chunk_frames: int = 0
     motion_names: list[str] | None = None
     motion_bin_length_s: float = 1.0
     env_starting_stub_sampling_strategy: str = "concat_motion_bins"

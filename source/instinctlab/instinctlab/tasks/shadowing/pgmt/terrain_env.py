@@ -8,6 +8,8 @@ from instinctlab.envs.manager_based_rl_env import InstinctRlEnv
 class PGMTTerrainEnv(InstinctRlEnv):
     overlap_collection = False
     _pending_rays = None
+    terminal_checks = None
+    collecting_policy_only = False
 
     def load_managers(self):
         # Place every initial articulation on a valid tile before observation shape probes raycast.
@@ -24,6 +26,21 @@ class PGMTTerrainEnv(InstinctRlEnv):
         super().__init__(*args, **kwargs)
         termination = self.termination_manager.compute
         reward = self.reward_manager.compute
+        observations = self.observation_manager
+        compute = observations.compute
+
+        def compute_observations(update_history=False):
+            if (
+                self.collecting_policy_only
+                and update_history
+                and self.terminal_checks is not None
+                and len(self._transition_observers) == 1
+            ):
+                # SuperMimic consumes the policy group and derives its own
+                # critic inputs. External observation reads retain all groups.
+                observations._obs_buffer = {"policy": observations.compute_group("policy", update_history=True)}
+                return observations._obs_buffer
+            return compute(update_history=update_history)
 
         def compute_termination():
             motion = self.command_manager.get_term("motion")
@@ -65,7 +82,10 @@ class PGMTTerrainEnv(InstinctRlEnv):
                 self.extras["step"]["PGMT/effective/" + key] = effective.mean()
             self.extras["bootstrap_time_outs"] = (self.reset_time_outs & ~self.reset_terminated).clone()
             self.extras.pop("terminal_observations", None)
-            if self.extras["bootstrap_time_outs"].any():
+            bootstrap = bool(self.extras["bootstrap_time_outs"].any())
+            if bootstrap and self.terminal_checks is not None and len(self._transition_observers) == 1:
+                self.terminal_checks()
+            elif bootstrap:
                 # Take one terminal history frame and restore the buffers; normal compute appends once.
                 saved = []
                 for group in self.observation_manager._group_obs_term_history_buffer.values():
@@ -100,6 +120,7 @@ class PGMTTerrainEnv(InstinctRlEnv):
 
         self.termination_manager.compute = compute_termination
         self.reward_manager.compute = compute_reward
+        observations.compute = compute_observations
 
     def add_transition_observer(self, observer):
         """Observe post-physics, post-reward state before resets change any buffers."""

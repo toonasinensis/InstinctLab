@@ -30,14 +30,28 @@ class RolloutExecutionTests(unittest.TestCase):
 
         task = "Instinct-PGMT-SuperMimic-G1-Newton-v0"
         _, base = resolve_train_cfg(task, [])
-        for profile in ("cluster1_48g", "cluster4_24g"):
+        for profile in ("cluster1_48g", "cluster4_24g", "p2_cluster1_48g", "p2_cluster4_24g"):
             option = f"agent.execution_profile={profile}"
-            _, cfg = resolve_train_cfg(task, [option])
+            env, cfg = resolve_train_cfg(task, [option])
             for key in base.supermimic.keys() - {"execution"}:
                 self.assertEqual(cfg.supermimic[key], base.supermimic[key], key)
             for name in ("sampling_recipe", "prioritized_starts", "terrain_return_sampling", "actor_scan_dr"):
                 self.assertEqual(getattr(cfg, name), getattr(base, name))
             flags = cfg.supermimic["execution"]
+            is_p2 = profile.startswith("p2_")
+            self.assertEqual(
+                env.scene.motion_reference.motion_buffers["LAFAN"].load_chunk_frames, 65536 if is_p2 else 0
+            )
+            for flag in (
+                "pipeline_starts",
+                "skip_terminal_history",
+                "cache_spawn",
+                "fuse_motion_reads",
+                "collect_policy_only",
+                "capture_collection_actor",
+            ):
+                self.assertEqual(flags[flag], is_p2)
+            self.assertFalse(flags["overlap_wm_buckets"])
             self.assertFalse(flags["actor_recompute"])
             self.assertTrue(flags["wm_reduce_bf16"])
             self.assertTrue(flags["wm_symmetric_muon"])
@@ -52,11 +66,26 @@ class RolloutExecutionTests(unittest.TestCase):
             execution = override.supermimic["execution"]
             self.assertFalse(execution["reuse_wm_weights"] or execution["fused_frozen_wm"])
             self.assertFalse(execution["wm_reduce_bf16"])
+            self.assertFalse(execution["overlap_wm_buckets"])
             self.assertFalse(execution["cache_actor_scan"])
             _, override = resolve_train_cfg(task, [option, "agent.supermimic.execution.actor_recompute=true"])
             self.assertTrue(override.supermimic["execution"]["actor_recompute"])
         self.assertFalse(base.supermimic["execution"]["fused_body_fk"])
         self.assertFalse(base.supermimic["execution"]["wm_symmetric_muon"])
+        env, cfg = resolve_train_cfg(
+            task,
+            [
+                "agent.execution_profile=p2_cluster4_24g",
+                "env.scene.motion_reference.motion_buffers.LAFAN.load_chunk_frames=1024",
+                "agent.supermimic.execution.stream_updates=false",
+                "agent.supermimic.execution.cache_spawn=false",
+                "agent.supermimic.execution.overlap_wm_buckets=true",
+            ],
+        )
+        self.assertEqual(env.scene.motion_reference.motion_buffers["LAFAN"].load_chunk_frames, 1024)
+        self.assertFalse(cfg.supermimic["execution"]["pipeline_starts"])
+        self.assertFalse(cfg.supermimic["execution"]["cache_spawn"])
+        self.assertTrue(cfg.supermimic["execution"]["overlap_wm_buckets"])
         with self.assertRaisesRegex(ValueError, "execution_profile"):
             resolve_train_cfg(task, ["agent.execution_profile=unknown"])
 

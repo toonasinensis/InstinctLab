@@ -35,6 +35,13 @@ ROLLOUT_EXECUTION_FLAGS = (
     "fused_ankles",
     "wm_symmetric_muon",
     "overlap_collection",
+    "skip_terminal_history",
+    "cache_spawn",
+    "overlap_wm_buckets",
+    "pipeline_starts",
+    "fuse_motion_reads",
+    "collect_policy_only",
+    "capture_collection_actor",
 )
 
 
@@ -59,6 +66,13 @@ class ExecutionCfg:
     compact_references: bool = False  # Reuse overlapping frames within a single imagined trajectory.
     stream_updates: bool = False  # Order captured updates on the caller stream without waiting on the host.
     overlap_collection: bool = False  # Prefetch due Newton references and check terrain before committing a transition.
+    skip_terminal_history: bool = False  # Keep terminal scans and noise draws, omit the unused PPO history.
+    cache_spawn: bool = False  # Reuse static platform bounds and the reset pose for terrain probes.
+    overlap_wm_buckets: bool = False  # Start NCCL on each WM bucket and join before gradient clipping.
+    pipeline_starts: bool = False  # Prepare actor candidates while replaying the current WM update.
+    fuse_motion_reads: bool = False  # Gather native reference data and masks with one launch per window.
+    collect_policy_only: bool = False  # The SM critic uses imagined states, not the native PPO observation.
+    capture_collection_actor: bool = False  # Replay native inference from current weights on an independent graph.
     compact_clip: bool = False  # Compute per-cell quantiles over sorted windows.
     share_foot_fk: bool = False  # Reuse ankle transforms for support and the following WM input.
     cache_actor_scan: bool = False  # Reuse encoded scans within an actor update, preserving their gradients.

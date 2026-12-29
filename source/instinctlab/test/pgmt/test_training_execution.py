@@ -11,7 +11,7 @@ from instinctlab.motion_reference.newton import NewtonMotionReferenceManager
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_wm_learner import PGMTWorldModelLearner
 from instinctlab.tasks.shadowing.pgmt.supermimic.pgmt_replay_buffer import PGMTReplayBuffer
 from instinctlab.tasks.shadowing.pgmt.supermimic.runners.pgmt_runner import _tune_mesh_queries
-from instinctlab.tasks.shadowing.pgmt.supermimic.utils.pgmt_mdp import PGMTMDP, _CollectionKinematics
+from instinctlab.tasks.shadowing.pgmt.supermimic.utils.pgmt_mdp import PGMTMDP, CollectionGraph
 
 
 class TrainingExecutionTests(unittest.TestCase):
@@ -626,7 +626,7 @@ class TrainingExecutionTests(unittest.TestCase):
                 return state.square(), state + self.offsets[ids, None]
 
         rewards = Rewards()
-        captured = _CollectionKinematics(rewards, 2)
+        captured = CollectionGraph(rewards.bodies, 2)
         with torch.inference_mode():
             for step in range(6):
                 ids = torch.arange(16, device="cuda").roll(step)

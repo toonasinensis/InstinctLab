@@ -137,13 +137,13 @@ class TerrainContext:
         if not valid.all():
             raise self._ray_error(points, valid, reset_ids)
 
-    def update(self, reset_ids=None, *, defer_check=False):
+    def update(self, reset_ids=None, *, defer_check=False, reset_probes=None):
         c, env = self.command, self.env
         xy = c.robot_anchor_pos_w[:, :2]
         if reset_ids is not None:
             # Root caches can still contain the preceding episode during a reset.
             xy = xy.clone()
-            xy[reset_ids] = c.anchor_pos_w[reset_ids, :2]
+            xy[reset_ids] = c.anchor_pos_w[reset_ids, :2] if reset_probes is None else reset_probes[0]
         terrain = env.scene.terrain
         if terrain.cfg.terrain_type == "generator":
             origins = terrain.terrain_origins
@@ -163,7 +163,10 @@ class TerrainContext:
             # PhysX articulation link caches may still describe the old episode
             # until the next forward pass. The placed reset pose is already known.
             feet = feet.clone()
-            feet[reset_ids] = c.body_pos_w[reset_ids][:, c.foot_indices]
+            if reset_probes is None:
+                feet[reset_ids] = c.body_pos_w[reset_ids][:, c.foot_indices]
+            else:
+                feet[reset_ids, :, :2] = reset_probes[1]
         points = torch.cat((feet[..., :2], xy[:, None]), 1)
         heights, normals, valid = self.query(points)
         deferred = defer_check and reset_ids is None

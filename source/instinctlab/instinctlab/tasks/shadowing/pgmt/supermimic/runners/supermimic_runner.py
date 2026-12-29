@@ -646,6 +646,10 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
             for _ in range(self.cfg.wm.num_batches)
         )
 
+    def _fit_and_prepare_policy(self, train_actor):
+        """Return the WM metrics and the next policy update with any staged inputs bound."""
+        return self.world_model_learner.update(self._sample_wm_batches()), self._update_policy
+
     def _update_policy(self, train_actor):
         return self.policy_learner.update()
 
@@ -674,9 +678,10 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
         wm, policy = {}, {}
         fitted = updated = collected
         for _ in range(self._updates_this_iteration()):
-            wm = self.world_model_learner.update(self._sample_wm_batches())
+            wm, update_policy = self._fit_and_prepare_policy(train_actor)
             fitted = mark(2)
-            policy = self._update_policy(train_actor)
+            policy = update_policy(train_actor)
+            del update_policy
             updated = mark(3)
         metrics = self._combine_metrics(metrics, wm, policy)
         if events is not None:
