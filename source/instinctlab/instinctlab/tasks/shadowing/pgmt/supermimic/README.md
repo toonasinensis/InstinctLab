@@ -1,5 +1,7 @@
 # SuperMimic runtime with PGMT task extensions
 
+See [K04 T6-Online dual-GPU training](K04_T6_SEED.md) for this branch’s required LAFAN40 + BONES-SEED div10k dataset, single-GPU warmup and paired launch.
+
 This directory copies the desktop SuperMimic runtime and keeps its original module layout.
 PGMT subclasses are colocated with their bases and use a `pgmt_` prefix. There is one
 `learners/` directory. The previous Collector/Components/core framework is removed.
