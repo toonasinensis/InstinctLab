@@ -216,12 +216,13 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner, PGMTRollout):
                     len(replay) - cfg.horizon + 1, (cfg.batch_size,), device=env_ids.device, generator=generator
                 )
             )
+        sample, age = replay.mix(eligible[torch.cat(indices)], torch.cat(ages), generator)
         data = replay.sequences(
-            eligible[torch.cat(indices)],
+            sample,
             cfg.horizon,
             generator,
             history=False,
-            ages=torch.cat(ages),
+            ages=age,
             fields=self.training_fields,
         )
         shape = (cfg.num_batches, cfg.batch_size)

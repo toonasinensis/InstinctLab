@@ -129,6 +129,12 @@ def main():
             dump_yaml(os.path.join(log_dir, "params", "env.yaml"), cli.env_cfg_for_dump(env_cfg))
             dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
 
+        if os.environ.get("PAIR_ROLE"):
+            from instinctlab.tasks.shadowing.pgmt.supermimic.runners.pgmt_pair import install
+
+            if install(runner):
+                return
+
         profiler = None
         if args_cli.cprofile and rank == 0:
             import cProfile

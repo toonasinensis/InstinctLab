@@ -2,6 +2,7 @@
 
 import math
 import torch
+from ...mdp.recovery import WINDOW as RECOVERY_WINDOW
 from torch.nn import functional as F
 
 from isaaclab.utils.math import matrix_from_quat, quat_inv, quat_mul, yaw_quat
@@ -148,19 +149,33 @@ class PGMTMDP:
             family=c.terrain.family.clone(),
         )
 
-    def context(self, start, step=0):
+    def context(self, start, step=0, *, rollout_steps=1):
+        # Consecutive reference windows overlap. Read the bank once for each
+        # distinct frame, then expose time-major windows for the H+1 states.
         ids, motion = start["env_id"], start["motion"]
-        frames = start["frame"][:, None] + step + torch.arange(self.reference_frames, device=ids.device)
+        width = self.reference_frames
+        frames = start["frame"][:, None] + step + torch.arange(width + rollout_steps - 1, device=ids.device)
         lengths = self.command.label_lengths[motion, None]
-        valid = ((frames >= 0) & (frames < lengths)).all(-1)
+        valid = (frames >= 0) & (frames < lengths)
         # Real terminal windows may reach the clip end. Match the reference's final-frame padding.
         frames = torch.minimum(frames.clamp_min(0), lengths - 1)
         # The windows are clamped above. Reuse the LAFAN bank's common
         # frame offsets instead of synchronizing to check each field again.
         rows = self.bank.joint_pos._batch_starts[motion, None] + frames
 
+        if rollout_steps > 1:
+            start = {k: v.repeat((rollout_steps,) + (1,) * (v.ndim - 1)) for k, v in start.items()}
+            ids, motion = start["env_id"], start["motion"]
+            lengths = lengths.repeat(rollout_steps, 1)
+            valid = valid.unfold(1, width, 1).transpose(0, 1).reshape(-1, width)
+            frames = frames[:, :rollout_steps].T.reshape(-1, 1)
+        valid = valid.all(-1)
+
         def read(name):
-            return getattr(self.bank, name)._concatenated_tensor[rows].to(ids.device)
+            value = getattr(self.bank, name)._concatenated_tensor[rows].to(ids.device)
+            if rollout_steps == 1:
+                return value
+            return value.unfold(1, width, 1).permute(1, 0, 3, 2).reshape(-1, width, value.shape[-1])
 
         p, q, v = read("base_pos_w"), read("base_quat_w"), read("base_lin_vel_w")
         joint, joint_velocity = read("joint_pos"), read("joint_vel")
@@ -168,8 +183,10 @@ class PGMTMDP:
         future_rotation = placement[:, None].expand_as(q)
 
         # Body targets use only the current frame, even when the policy sees a future window.
+        first = rows[:, :rollout_steps].T.reshape(-1)
+
         def read_body(name):
-            return getattr(self.bank, name)._concatenated_tensor[rows[:, 0]].to(ids.device)
+            return getattr(self.bank, name)._concatenated_tensor[first].to(ids.device)
 
         body_q = read_body("link_quat_w")
         body_rotation = placement[:, None].expand_as(body_q)
@@ -274,7 +291,52 @@ class PGMTMDP:
             -1,
         )
 
-    def soft_survival(self, state, support, context, bodies):
+    @property
+    def tracking_residual_width(self):
+        # Joint position, rate, signed limit excess, hands/feet, root pose and twist, three costs.
+        return 3 * self.layout.joints + 3 * self.rewards.ee_ids.numel() + 15 + 3
+
+    def tracking_residual(self, state, positions, support, ids, context):
+        """Zero-centred critic features. Positions are world FK, references are root-relative."""
+        x = self.state_layout.unpack(state)
+        q, qd = x["joint_position"], x["joint_velocity"]
+        lo, hi = self.rewards.limits[ids].unbind(-1)
+        excess = (q - hi).relu() - (lo - q).relu()
+        rot, ref = x["rotation"], context["ref_rotation"]
+        ee = self.rewards.ee_ids
+        current = positions.index_select(1, ee) - x["position"][:, None]
+        target = context["ref_body_position"].index_select(1, ee)
+        limb = quat_apply_inverse(rot[:, None], current) - quat_apply_inverse(ref[:, None], target)
+        offset = x["position"] - context["ref_position"]
+        offset = torch.cat((offset[:, :2], offset[:, 2:] - support[:, None]), -1)
+        orientation = matrix_from_quat(rot).transpose(-1, -2) @ matrix_from_quat(ref)
+        identity = torch.eye(3, dtype=state.dtype, device=state.device)
+        rotation_error = (orientation - identity)[:, :, :2].flatten(1)
+        spin = context["ref_body_angular"][:, self.command.motion_anchor_body_index]
+        joint_error = q - context["ref_q"]
+        errors = torch.cat((
+            joint_error, 0.1 * (qd - context["ref_qd"]), excess, limb.flatten(1),
+            quat_apply_inverse(rot, offset),
+            0.5 * quat_apply_inverse(rot, x["linear_velocity"] - context["ref_velocity"]),
+            0.25 * quat_apply_inverse(rot, x["angular_velocity"] - spin),
+        ), -1)
+        # Smooth bounded costs, independent of the training reward and its weights.
+        costs = torch.stack((
+            offset.square().sum(-1) / 0.3**2,
+            limb.square().sum(-1).mean(-1) / 0.3**2,
+            joint_error.square().mean(-1) / 0.25**2,
+        ), -1)
+        return torch.cat((3 * torch.tanh(errors / 3), rotation_error, 1 - torch.exp(-costs)), -1)
+
+    def recovery_pose(self, state, support, context, bodies):
+        from ...mdp.recovery import posture
+        t = self.command.impact_ids[1]
+        pose = posture(state[:, :3], matrix_from_quat(state[:, 3:7]), bodies[0][:, t, 2], bodies[1][:, t],
+                       support, context["ref_position"], context["ref_rotation"], context["ref_body_rotation"][:, t])
+
+        return (pose[0] * context["fall_allowed"], *pose[1:])
+
+    def native_survival(self, state, support, context, bodies):
         c = self.command
         position = bodies[0]
         delta = yaw_quat(quat_mul(state[:, self.state_layout["rotation"]], quat_inv(context["ref_rotation"])))
@@ -300,6 +362,17 @@ class PGMTMDP:
         alive = torch.sigmoid((self.thresholds["root_height"] - height_error) / self.softness["height_m"])
         alive = alive * torch.sigmoid((tilt_cos - math.cos(self.thresholds["root_tilt"])) / self.softness["tilt_cos"])
         return alive * torch.sigmoid((self.thresholds["body_error"] - errors.amax(-1)) / self.softness["body_m"])
+
+    def soft_survival(self, state, support, context, bodies):
+        # Carry the true pre-window timer. Never charge a fresh window at every H32 boundary.
+        age = context["initial_age"]
+        gate = self.recovery_pose(state, support, context, bodies)[0].reshape(len(age), -1)
+        step = torch.arange(1, gate.shape[1] + 1, device=gate.device)[None]
+        reset = torch.where(gate < .5, step, -age[:, None])
+        elapsed = step - reset.cummax(1).values
+        drift = (context["drift_target"][:, :2] - state[:, :2]).norm(dim=-1)
+        recovered = torch.sigmoid((2.5 - drift) / .04) * (elapsed.flatten() < RECOVERY_WINDOW).float()
+        return torch.where(context["fall_allowed"], recovered, self.native_survival(state, support, context, bodies))
 
     def pack_history(self, history):
         return torch.cat([term.flatten(1) for term in history.split(tuple(self.proprio_widths.values()), -1)], -1)
@@ -360,4 +433,15 @@ def capture_real_rewards(rewards, foot_rewards, analytic_foot, ids, dt, terminal
         analytic_foot.memory.copy_(memory)
         analytic_foot.memory[native.reset_buf.bool()] = 0
         episode_terms.append(terminal["native_analytic_reward"])
-    return torch.cat(episode_terms, -1)
+    from ...mdp.recovery import blend
+    combined = blend(rewards, torch.cat(episode_terms, -1), command.recovery_pose, command.previous_gate)
+    keys = ["native_reward", "native_foot_reward"]
+    if analytic_foot is not None:
+        keys.append("native_analytic_reward")
+    first = 0
+    for key in keys:
+        size = terminal[key].shape[1]
+        terminal[key] = ordinary(combined[:, first:first + size])
+        first += size
+    terminal["native_recovery"] = ordinary(combined[:, first:])
+    return combined

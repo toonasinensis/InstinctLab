@@ -42,6 +42,11 @@ def choose_starts(runner, data):
     x, _, _ = wm.features(
         data["state"][:, 0], data["history"][:, 0], data["support"][:, 0], mdp.context(wm.start(data)), ids, noise
     )
+    if wm.options.policy.critic_residual:
+        state = data["state"][:, 0]
+        positions = mdp.rewards.kinematics.forward(state, None, None, velocities=False)[0]
+        errors = mdp.tracking_residual(state, positions, data["support"][:, 0], ids, mdp.context(wm.start(data)))
+        x = torch.cat((x, errors), -1)
     values = runner.value(x)
     indices, group, weights = prioritize(values, runner.start_ema, wm.num_envs, generator)
     metrics = {

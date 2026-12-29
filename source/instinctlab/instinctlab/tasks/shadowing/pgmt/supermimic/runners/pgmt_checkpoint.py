@@ -60,6 +60,9 @@ def restore_environment(runner, state):
 def contract(runner):
     options = asdict(runner.options)
     # Keep the previous checkpoint contract when these features are disabled.
+    for section, key in (("policy", "critic_residual"),):
+        if not options[section][key]:
+            del options[section][key]
     if not options["dynamics"]["foot_patch"]:
         del options["dynamics"]["foot_patch"]
     if not options["collection"]["freeze_after"]:
@@ -92,6 +95,7 @@ def contract(runner):
 
 def save(runner, path, **extra_state):
     path = Path(path)
+    extra_state["recovery_origin"] = runner.recovery_origin
     local = dict(
         environment=environment_state(runner),
         generators={key: generator.get_state() for key, generator in runner.generators.items()},
@@ -208,6 +212,7 @@ def load(runner, path):
     runner.collection_steps = payload["collection_steps"]
     runner.step_accumulator = payload["step_accumulator"]
     runner.normalize_during_warmup = payload["normalize_during_warmup"]
+    runner._recovery_schedule()
     restore_environment(runner, local["environment"])
     # Simulator episodes/replay restart; model, optimizer, clocks and curriculum continue.
     return saved

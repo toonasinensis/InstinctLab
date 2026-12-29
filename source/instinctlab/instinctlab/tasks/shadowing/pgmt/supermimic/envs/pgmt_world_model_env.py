@@ -8,6 +8,7 @@ an actual environment reward.
 import torch
 from tensordict import TensorDict
 
+from ...mdp import recovery
 from ..learners.pgmt_learner_utils import compile_function
 from .motion_tracking_env import MotionTrackingEnv
 
@@ -30,6 +31,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         self.device = context.device
         self._num_actions = self.representation.layout.joints
         chain = options.execution.compile == "chain"
+        if options.policy.critic_residual:
+            self.residual_forward = compile_function(mdp.tracking_residual, chain)
         self.features_forward = compile_function(self.features, chain)
         self.step_forward = compile_function(self.transition, chain)
         self.bodies_forward = compile_function(self.rewards.bodies, chain)
@@ -42,9 +45,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
 
     def rollout_contexts(self, data):
         batch, steps = len(data["env_id"]), self.horizon + 1
-        start = TensorDict(self.start(data), batch_size=[batch]).expand(steps, batch).reshape(-1)
-        offsets = torch.arange(steps, device=self.device).repeat_interleave(batch)[:, None]
-        return TensorDict(self.mdp.context(start, offsets), batch_size=[steps * batch]).reshape(steps, batch)
+        context = self.mdp.context(self.start(data), rollout_steps=steps)
+        return TensorDict(context, batch_size=[steps * batch]).reshape(steps, batch)
 
     def prepare(self, data, generator, *, defer_contexts=False):
         batch = len(data["env_id"])
@@ -132,8 +134,20 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         history = torch.cat(
             (history[:, 1:], self.mdp.proprioception(successor, action, ids, proprio_noise)[:, None]), 1
         )
+        if replay_support is None:
+            turn, offset = context["turn"], context["shift"]
+            target = recovery.quat_apply(turn, context["ref_position"]) + offset
+            ref_q = recovery.quat_mul(turn, context["ref_rotation"])
+            turn, offset = recovery.rebase(
+                successor[:, :3].detach(), successor[:, 3:7].detach(), (successor[:, 2] - next_support).detach(),
+                target, ref_q, context["ref_body_rotation"][:, self.mdp.command.impact_ids[1]], turn, offset)
+            allow = context["fall_allowed"][:, None]
+            turn = torch.where(allow, turn, context["turn"])
+            offset = torch.where(allow, offset, context["shift"])
+            context = recovery.transform(context, turn, offset)
+            context.update(turn=turn, shift=offset, drift_target=target)
         features, observation, valid = self.features(successor, history, next_support, context, ids, observation_noise)
-        return (
+        packed = (
             successor,
             history,
             next_support,
@@ -143,6 +157,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             support_valid & valid & context["reference_valid"],
             logits,
         )
+
+        return packed if replay_support is not None else (*packed, context)
 
     def _on_reset(self, inputs):
         self.data = data = inputs["data"].to_dict()
@@ -162,6 +178,9 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         self.critic_features = features.new_empty(len(self.ids), len(self.contexts), features.shape[-1])
         self.critic_features[:, 0].copy_(features.detach())
         self.current_features, self.states = features, [self.state]
+        self.turn = torch.zeros_like(self.state[:, 3:7])
+        self.turn[:, 3] = 1.
+        self.shift = torch.zeros_like(self.state[:, :3])
         self.actions, self.previous_actions, self.supports, self.logits = [], [], [], []
         self._rollout_step = 0
         if self.actor_scan is not None:
@@ -227,7 +246,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
 
     def _wm_step(self, rep_state, aux_state, action, last_action, sim_ctx):
         step = self._rollout_step
-        successor, history, support, action, features, observation, valid, logits = self.step_forward(
+        self.contexts[step + 1].update(turn=self.turn, shift=self.shift, fall_allowed=self.data["recovery_enabled"][:,0])
+        result = self.step_forward(
             self.state,
             self.history,
             self.support,
@@ -239,7 +259,9 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             self.proprio_noise[step],
             self.observation_noise[step + 1],
         )
-        return self.record_transition((successor, history, support, action, features, observation, valid, logits))
+        self.contexts[step+1] = result[-1]
+        self.turn, self.shift = result[-1]["turn"], result[-1]["shift"]
+        return self.record_transition(result[:-1])
 
     def record_transition(self, result):
         successor, history, support, action, features, observation, valid, logits = result
@@ -267,6 +289,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         batch, horizon, ids = len(self.ids), self.horizon, self.ids
         all_states = torch.stack(self.states, 1)
         reward_keys = (
+            "fall_allowed",
+            "drift_target",
             "ref_position",
             "ref_rotation",
             "ref_body_position",
@@ -284,6 +308,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         context = {key: torch.stack([row[key] for row in self.contexts[1:]], 1).flatten(0, 1) for key in reward_keys}
         if self.analytic_foot is not None:
             context["foot_acceleration_memory"] = self.data["foot_acceleration_memory"][:, 0]
+        context["initial_gate"] = self.data["recovery_gate"][:, 0]
+        context["initial_age"] = self.data["recovery_age"][:, 0]
         derivative_valid = self.state.new_ones(batch, horizon)
         derivative_valid[:, 0] = self.data["derivative_valid"][:, 0]
         bodies = self.bodies_forward(all_states.flatten(0, 1), ids[:, None].expand(-1, horizon + 1).flatten())
@@ -305,8 +331,20 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             rewards=reward,
             survival=survival,
             valid=self.valid,
-            reward_means=means,
+            reward_means=means[0], terrain_means=means[1],
         )
+        if self.options.policy.critic_residual:
+            # Reuse rollout FK, including the initial state. Backpropagate only through the bootstrap.
+            keys = ("ref_position", "ref_rotation", "ref_body_position", "ref_body_angular",
+                    "ref_velocity", "ref_q", "ref_qd")
+            refs = {key: torch.stack([row[key] for row in self.contexts], 1).flatten(0, 1) for key in keys}
+            supports = torch.stack([self.data["support"][:, 0], *self.supports], 1)
+            residual = self.residual_forward(
+                all_states.flatten(0, 1), bodies[0], supports.flatten(),
+                ids[:, None].expand(-1, horizon + 1).flatten(), refs,
+            ).reshape(batch, horizon + 1, -1)
+            result["features"] = torch.cat((self.critic_features, residual.detach()), -1)
+            result["terminal_features"] = torch.cat((self.current_features, residual[:, -1]), -1)
         return self.augment_trajectory(result, all_states, bodies)
 
     def augment_trajectory(self, result, states, bodies):
@@ -352,9 +390,15 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         rewards, reward_means = self.augment_imagined_rewards(
             rewards, successor, reward_context, ids, horizon, bodies, contact_logits, previous_bodies, derivative_valid
         )
+        pose = self.mdp.recovery_pose(successor, supports, reward_context, bodies)
+        gate = pose[0].view(batch, horizon)
+        previous = torch.cat((reward_context["initial_gate"][:, None], gate[:, :-1]), 1)
+        rewards = recovery.blend(self.rewards, rewards, pose, previous.flatten())
+        reward_means = rewards.detach().mean(0)
+        by_start = rewards.detach().reshape(batch, horizon, -1).mean(1)
         rewards = rewards.sum(-1).reshape(batch, horizon)
         survival = self.mdp.soft_survival(successor, supports, reward_context, bodies).reshape(batch, horizon)
-        return rewards, survival, reward_means
+        return rewards, survival, (reward_means, by_start)
 
     def augment_imagined_rewards(
         self, rewards, state, context, ids, horizon, bodies, logits, previous_bodies=None, derivative_valid=None
@@ -411,10 +455,12 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             total += len(selected)
             if total == count:
                 # The actor imagines its own successors. Eligibility still uses the full window.
+                sample_ids, sample_ages = self.replay_buffer.mix(
+                    torch.cat([part[0] for part in pieces]), torch.cat([part[1] for part in pieces]), generator, actor=True)
                 return self.replay_buffer.sequences(
-                    torch.cat([part[0] for part in pieces]),
+                    sample_ids,
                     1 if initial_frame_only else horizon,
                     generator,
-                    ages=torch.cat([part[1] for part in pieces]),
+                    ages=sample_ages,
                 )
         raise RuntimeError("Insufficient motion windows for the configured actor batch")

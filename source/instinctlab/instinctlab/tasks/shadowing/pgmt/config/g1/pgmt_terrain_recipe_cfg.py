@@ -33,6 +33,11 @@ class G1PGMTTerrainRecipeEnvCfg(G1PGMTFlatWarmupEnvCfg):
         # 29 rings * 2 sides * 0.30 m + 1 m plateau + 2 * 1 m border.
         generator.size = (20.4, 20.4)
         proportions = dict(flat=0.2, slope_up=0.1, slope_down=0.1, stairs_up=0.2, stairs_down=0.2, boxes=0.0, rough=0.2)
+        import os
+        if os.getenv("PGMT_BOX1M") == "1":
+            proportions = {key: (0.10 if key == "boxes" else 0.9 * weight) for key, weight in proportions.items()}
+            motion.terrain_sampling_weights = proportions.copy()
+            generator.sub_terrains["boxes"].grid_width = 1.0
         for name, cfg in generator.sub_terrains.items():
             cfg.proportion = proportions[name]
             if hasattr(cfg, "platform_width"):

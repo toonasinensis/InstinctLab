@@ -1,6 +1,7 @@
-"""Reference-aware failure rules. No recovery window or environment exemptions."""
+"""Reference-aware failure rules. three second recovery on eligible clips after flat warmup."""
 
 import torch
+from .recovery import WINDOW as RECOVERY_WINDOW
 
 from isaaclab.managers import ManagerTermBase
 from isaaclab.utils.math import quat_apply_inverse
@@ -43,7 +44,7 @@ def tile_exit(env):
 
 def height_failure(env, threshold=0.4):
     c = env.command_manager.get_term("motion")
-    return (c.anchor_pos_w[:, 2] - c.robot_anchor_pos_w[:, 2]).abs() > threshold
+    return torch.where(c.fall_by_motion[c.motion_ids], c.recovery_age >= RECOVERY_WINDOW, (c.anchor_pos_w[:, 2] - c.robot_anchor_pos_w[:, 2]).abs() > threshold)
 
 
 def tilt_failure(env, threshold=1.0):
@@ -52,7 +53,7 @@ def tilt_failure(env, threshold=1.0):
     ref = quat_apply_inverse(c.anchor_quat_w, gravity)
     actual = quat_apply_inverse(c.robot_anchor_quat_w, gravity)
     angle = torch.acos(torch.nn.functional.cosine_similarity(ref, actual).clamp(-1, 1))
-    return angle > threshold
+    return torch.where(c.fall_by_motion[c.motion_ids], c.drift > 2.5, angle > threshold)
 
 
 def body_failure(env, threshold=0.65):
@@ -61,4 +62,4 @@ def body_failure(env, threshold=0.65):
     error = (c.body_pos_relative_w - c.robot_body_pos_w).norm(dim=-1)
     lower, _ = c.tracking_indices["lower"]
     error[:, lower] = c.terrain.tolerance(error[:, lower], c.cfg.tolerance_position_m)
-    return error.amax(-1) > threshold
+    return ~c.fall_by_motion[c.motion_ids] & (error.amax(-1) > threshold)

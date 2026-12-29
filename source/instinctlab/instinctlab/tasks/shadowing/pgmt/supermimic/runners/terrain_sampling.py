@@ -30,6 +30,9 @@ class TerrainReturnSampler(ReturnSampler):
         # Restart the bin grid at each file boundary. Keep short final bins.
         valid = lengths - FUTURE
         sizes = (valid + bin_frames - 1) // bin_frames
+        assert len(lengths) > 40
+        self.cut = int(sizes[:40].sum())
+        self.draws = torch.zeros(2, device=device, dtype=torch.long)
         self.width = int(sizes.sum())
         self.bin_motion = torch.arange(len(lengths), device=device).repeat_interleave(sizes)
         self.first_bin = sizes.cumsum(0) - sizes
@@ -62,8 +65,10 @@ class TerrainReturnSampler(ReturnSampler):
         return (frames // self.frames_per_row) * self.width + self.frame_bin[frames % self.frames_per_row]
 
     def _clip_end_value(self):
-        means = self.value.view(self.rows, self.width).mean(1)
-        return means[self._frames // self.frames_per_row]
+        values = self.value.view(self.rows,self.width)
+        means = torch.stack([values[:,:self.cut].mean(1),values[:,self.cut:].mean(1)])
+        group = (self._bins(self._frames) % self.width >= self.cut).long()
+        return means[group,self._frames // self.frames_per_row]
 
     def _distribution(self):
         return self._build_cdf(update=True)
@@ -79,28 +84,34 @@ class TerrainReturnSampler(ReturnSampler):
         values = self.value.view(self.rows, self.width)
         counts = self.count.view_as(values)
         effort = self.effort.view_as(values)
-        visited = counts.amax(1, keepdim=True) > 0
-        focus = torch.softmax(-cfg.steepness * values / self.v_max, dim=1).double()
-        if update:
-            effort.add_(focus.square() * visited)
-        self.ready = visited.squeeze(1)
-        keep = effort
-        focus = focus / focus.sum(1, keepdim=True)
-        keep = keep / keep.sum(1, keepdim=True).clamp_min(1e-30)
-        weights = (1 - cfg.explore - cfg.keep) * focus + cfg.keep * keep
-        # Pack row CDFs into [row, row+1] for one GPU search without a [resets, bins] gather.
-        cdf = weights.cumsum(1)
-        self.cdf = (self.row_ids + cdf / cdf[:, -1:]).flatten()
-        return self.cdf
+        tables = []
+        for col in (slice(None,self.cut), slice(self.cut,None)):
+            visited = counts[:,col].amax(1) > 0
+            focus = torch.softmax(-cfg.steepness * values[:,col] / self.v_max, dim=1).double()
+            memory = effort[:,col]
+            if update:
+                memory.add_(focus.square() * visited[:,None])
+            keep = memory / memory.sum(1,keepdim=True).clamp_min(1e-30)
+            weights = (1 - cfg.explore - cfg.keep) * focus + cfg.keep * keep
+            cdf = weights.cumsum(1)
+            tables.append((self.row_ids + cdf / cdf[:, -1:]).flatten())
+        self.ready = torch.stack([counts[:,:self.cut].amax(1)>0,counts[:,self.cut:].amax(1)>0])
+        self.cdf = tables
+        return tables
 
     def sample(self, columns, levels):
         row = self.column_offsets[columns] + levels
         device = row.device
-        explore = (torch.rand(row.shape, device=device) < self.cfg.explore) | ~self.ready[row]
+        seed = torch.rand(row.shape,device=device) < .5
+        self.draws.add_(torch.stack([(~seed).sum(),seed.sum()]))
+        explore = (torch.rand(row.shape, device=device) < self.cfg.explore) | ~self.ready[seed.long(),row]
         query = row.double() + torch.rand(row.shape, device=device)
-        target = torch.searchsorted(self.cdf, query, right=True) - row * self.width
-        uniform = torch.randint(self.width, row.shape, device=device)
-        bins = torch.where(explore, uniform, target)
+        options = []
+        for table,offset,width in ((self.cdf[0],0,self.cut),(self.cdf[1],self.cut,self.width-self.cut)):
+            target = torch.searchsorted(table, query, right=True) - row * width
+            uniform = torch.randint(width,row.shape,device=device)
+            options.append(offset + torch.where(explore,uniform,target.clamp(0,width-1)))
+        bins = torch.where(seed,options[1],options[0])
         frame = self.bin_start[bins] + (torch.rand(row.shape, device=device) * self.bin_size[bins]).long()
         # Shift only focused/retained targets. Exploration still reaches the end of every clip.
         # Short prefixes use the available range instead of piling up starts at frame zero.

@@ -1,5 +1,6 @@
-"""将原始 LAFAN 参考动作放置到非配对地形上，并按支撑高度整体调整参考位置；恢复功能保持关闭。"""
+"""将原始 LAFAN 参考动作放置到非配对地形上，并按支撑高度整体调整参考位置；T014 支持跌倒后恢复。"""
 
+from . import recovery
 import numpy as np
 import torch
 from contextlib import contextmanager
@@ -116,6 +117,19 @@ class TerrainMotion(CommandTerm):
         self.motion_ids = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         # 类别ID保持稳定，动作轴按实际选中的manifest子集建立。
         self.num_motions = len(self.motion._all_motion_files)
+        self.recovery_gate = torch.zeros(self.num_envs, device=self.device)
+        self.drift = torch.zeros_like(self.recovery_gate)
+        self.recovery_age = torch.zeros_like(self.recovery_gate, dtype=torch.long)
+        self.random_start = torch.zeros_like(self.recovery_gate, dtype=torch.bool)
+        self.fall_probability = 0.
+        names = [Path(path).name.split(".")[0] for path in self.motion._all_motion_files]
+        if len(names) != 10040 or len(set(names)) != 10040 or not recovery.FALL_CLIPS.issubset(names[:40]):
+            raise ValueError(f"Expected LAFAN40 including all six Fall Recovery clips, got {names}")
+        self.fall_eligible = torch.tensor([recovery.ALL_CLIPS or name in recovery.FALL_CLIPS for name in names],
+                                          dtype=torch.bool, device=self.device)
+        print("[Recovery] window", recovery.WINDOW, "eligible", sorted(names if recovery.ALL_CLIPS else recovery.FALL_CLIPS), flush=True)
+        self.fall_by_motion = torch.zeros(self.num_motions, dtype=torch.bool, device=self.device)
+        self.recovery_stats = torch.zeros(5, device=self.device)
         self._load_contacts()
         self.terrain = TerrainContext(self)
         family_count = (
@@ -367,6 +381,7 @@ class TerrainMotion(CommandTerm):
     def advance(self):
         # 每个控制步先更新地形支撑高度，再采样接触事件及实际/参考加速度，供终止和奖励使用。
         self.terrain.update()
+        recovery.real_step(self)
         self.contacts.update()
 
     def reset_placement(self, ids):
@@ -415,7 +430,9 @@ class TerrainMotion(CommandTerm):
             weights = 1 + self.stratum_failure[family, level]
             uniform = self.cfg.motion_uniform_fraction
             weights = (1 - uniform) * weights / weights.sum(-1, keepdim=True) + uniform / self.num_motions
-            selected = torch.multinomial(weights, 1).squeeze(-1)
+            seed = torch.rand(len(ids),device=self.device)<.5
+            selected = torch.where(seed, 40+torch.multinomial(weights[:,40:],1).squeeze(-1),
+                                   torch.multinomial(weights[:,:40],1).squeeze(-1))
         else:
             selected = forced["motion"][ids]
         self.motion._assigned_env_motion_selection[ids] = selected
@@ -514,9 +531,11 @@ class TerrainMotion(CommandTerm):
             spawn_lift = (0.075 - bottom).clamp_min(0)
         # Only lift the simulated robot. Reference and support height stay unchanged.
         state_pos[:, 2] += spawn_lift
+        state_quat, joint_pos, qd = recovery.initialize(
+            self, ids, state_pos, state_quat, joint_pos, self.joint_vel[ids])
         self.robot.write_root_pose_to_sim(torch.cat((state_pos, state_quat), -1), env_ids=ids)
         self.robot.write_root_velocity_to_sim(
-            torch.cat(
+            (~self.random_start[ids, None]) * torch.cat(
                 (
                     self._velocity(self.reference.reference_frame.base_lin_vel_w[:, 0])[ids],
                     self._velocity(self.reference.reference_frame.base_ang_vel_w[:, 0])[ids],
@@ -525,7 +544,7 @@ class TerrainMotion(CommandTerm):
             ),
             env_ids=ids,
         )
-        self.robot.write_joint_state_to_sim(joint_pos, self.joint_vel[ids], env_ids=ids)
+        self.robot.write_joint_state_to_sim(joint_pos, qd, env_ids=ids)
         # 重置时用已知参考脚位置查询地形，避免读取尚未刷新的旧身体缓存；同时清空接触事件历史。
         self.terrain.update(reset_ids=ids)
         self.contacts.reset(ids)

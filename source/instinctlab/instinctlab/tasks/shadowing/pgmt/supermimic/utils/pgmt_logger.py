@@ -25,7 +25,11 @@ class PGMTLogger(Logger):
         )
         if analytic_foot is not None:
             self.term_groups["analytic2"] = tuple(analytic_foot.names)
+        from ...mdp.recovery import NAMES
+        self.term_groups["recovery4"] = NAMES
         self.terms = sum(self.term_groups.values(), ())
+        from .terrain_metrics import TerrainMetrics
+        self.grouped = TerrainMetrics(self.terms, self.native.max_episode_length_s, self.device)
         self.episode_rewards = EpisodeRewards(
             env.num_envs, self.terms, len(self.rewards.terms), self.native.max_episode_length_s, self.device
         )
@@ -96,7 +100,12 @@ class PGMTLogger(Logger):
         rewards = [replay.data[key][rows] for key in ("native_reward", "native_foot_reward")]
         if self.analytic_foot is not None:
             rewards.append(replay.data["native_analytic_reward"][rows])
-        result = self.reward_metrics("RealReward", torch.cat(rewards, -1).mean((0, 1)))
+        rewards.append(replay.data["native_recovery"][rows])
+        real = torch.cat(rewards, -1)
+        self.grouped.add(0, self.grouped.index({k: replay.data[k][rows] for k in
+                         ("level", "family", "clip_direction") if k in replay.data}), real)
+        result = self.reward_metrics("RealReward", real.mean((0, 1)))
+        result.update(self.grouped.take())
         result.update(self.reward_metrics("ImaginedReward", imagined_means))
         result.update(self.episode_rewards.take())
         result["Contact/scale"] = float(self.foot_rewards.scale)
@@ -127,6 +136,10 @@ class PGMTLogger(Logger):
 
     @staticmethod
     def scalar_tag(key):
+        if key == "Episode_Termination/root_height":
+            return "Episode_Termination/root_height_or_recovery_timeout"
+        if key == "Episode_Termination/root_tilt":
+            return "Episode_Termination/root_tilt_or_path_drift"
         if key.startswith("PGMT/raw/"):
             return "Tracking/raw/" + key.removeprefix("PGMT/raw/")
         if key.startswith("PGMT/effective/"):
