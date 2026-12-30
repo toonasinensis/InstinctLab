@@ -10,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+HOI_MASK_RATES = {"r0-n": 0.0, "r1-lite": 0.2, "r1": 0.4}
 TEMPORAL = {
     f"{mode}-{source}": (mode.lower(), source.lower())
     for mode in ("T0", "T1", "TMIN", "TPOSE", "T4", "T6")
@@ -118,11 +119,6 @@ def verify_hoi_resume(cmd, root, target, rows):
         for key in ("policy", "normalizers", "world_model", "iteration", "learner_round", "collection_steps"):
             exact(new["supermimic"][key], old["supermimic"][key], key)
         exact(new["depth"], old["depth"], "depth")
-        if scratch:
-            for prev, current in zip(old["supermimic"]["rank_states"], new["supermimic"]["rank_states"], strict=True):
-                for key, value in prev["environment"].items():
-                    if key.startswith("hoi_ada_"):
-                        exact(current["environment"][key], value, key)
     del old
     final = torch.load(root / f"train/model_{target}.pt", map_location="cpu", weights_only=True)
     payload = final["supermimic"]
@@ -149,36 +145,8 @@ def verify_hoi_resume(cmd, root, target, rows):
         protocol = contract["hoi_protocol"]
         if protocol["version"] != 3 or protocol["source"] != "scratch":
             raise RuntimeError("Expected isolated scratch preflight")
-        if arm == "r1-ada":
-            for rank in payload["rank_states"]:
-                for key in ("level", "pending", "history"):
-                    if not torch.isfinite(rank["environment"]["hoi_ada_" + key]).all():
-                        raise RuntimeError("Invalid Ada state")
-            if not any("HOI/ada_supported" in r["metrics"] for r in rows):
-                raise RuntimeError("Missing Ada reduction")
-            for key in ("mask", "imagined_mask"):
-                if not 0 < statistics.mean(r["metrics"]["HOI/" + key] for r in rows[-25:]) < 0.55:
-                    raise RuntimeError("Missing adaptive exposure")
-    if arm == "r1-cl" and scratch and start == 0:
-        # Check collection against its clock. Replay still holds earlier episodes at this point.
-        for i, row in enumerate(rows):
-            m = row["metrics"]
-            tick = i * 50000 // 60
-            rate = max(0, min(400, (tick - 5000) // 50)) / 1000
-            cap = 15 + max(0, min(30, (tick - 5000) * 30 // 20000))
-            if abs(m["HOI/target_rate"] - rate) > 1e-6 or m["HOI/target_cap"] != cap:
-                raise RuntimeError("Incorrect compressed CL clock")
-            if i <= 6 and (m["HOI/mask"] or m["HOI/imagined_mask"]):
-                raise RuntimeError("Unexpected mask before CL starts")
-        recent = [r["metrics"] for r in rows[-25:]]
-        observed = statistics.mean(m["HOI/mask"] for m in recent)
-        replay = statistics.mean(m["HOI/imagined_mask"] for m in recent)
-        print("CL full-strength collection / mixed-age replay", observed, replay, flush=True)
-        if not 0.33 <= observed <= 0.47 or not 0 < replay < 0.50:
-            raise RuntimeError("Missing CL transition in collection or replay")
-        return
-    if arm == "r1" or (scratch and arm != "r1-ada"):
-        probability = {"r0-n": 0.0, "r1-lite": 0.2}.get(arm, 0.4)
+    if scratch or arm == "r1":
+        probability = HOI_MASK_RATES[arm]
         recent = [row["metrics"] for row in rows[-25:]]
         for name, expected in (
             ("mask", probability),
@@ -191,8 +159,6 @@ def verify_hoi_resume(cmd, root, target, rows):
             print("HOI", name, rate, flush=True)
             if not abs(rate - expected) <= 0.07:
                 raise RuntimeError(f"Unexpected {name} fraction: {rate}")
-        if arm == "r1-cl" and any(m["HOI/target_cap"] != 45 or abs(m["HOI/target_rate"] - 0.4) > 1e-6 for m in recent):
-            raise RuntimeError("CL curriculum did not resume at full strength")
         if not probability and any(m["HOI/mask"] or m["HOI/imagined_mask"] for m in recent):
             raise RuntimeError("Unexpected mask in Nominal")
         if probability and not all(m["HOI/imagined_area"] > 0 and m["HOI/effective_area"] > 0 for m in recent):
@@ -290,7 +256,7 @@ def main():
     parser.add_argument("--seed", type=int)
     parser.add_argument("--logroot", type=Path, required=True)
     parser.add_argument("--execute", action="store_true")
-    parser.add_argument("--hoi", choices=("r0", "r0-n", "r1", "r1-lite", "r1-cl", "r1-ada"))
+    parser.add_argument("--hoi", choices=("r0", *HOI_MASK_RATES), help="Fixed mask recipe. r0 is migration-only.")
     parser.add_argument("--no-hoi", action="store_true", help="Use the previous unaugmented matrix path")
     parser.add_argument("--hoi-scratch", action="store_true", help="From-scratch T6 recipe, no v2 migration")
     parser.add_argument("--hoi-from", type=Path, help="Migrate this v2 50k file or resume an existing HOI run")
@@ -318,44 +284,49 @@ def main():
         parser.error("Specify a paired seed for long runs")
     if args.no_hoi and (args.hoi or args.hoi_scratch or args.hoi_resume or args.hoi_from):
         parser.error("--no-hoi cannot be combined with HOI options")
-    # Default only new T6 jobs. Migration and resume must specify the original recipe.
-    if (
-        args.experiment == "T6-ONLINE"
-        and args.stage in ("preflight", "long")
-        and (args.hoi is None or args.hoi_scratch)
-        and not (args.no_hoi or args.hoi_from or args.hoi_resume or args.resume_preflight)
-    ):
+    # Only new T6 jobs get a default. Resume must name the original recipe.
+    eligible = args.experiment == "T6-ONLINE" and args.stage in ("preflight", "long")
+    if eligible and not (args.no_hoi or args.hoi_from or args.hoi_resume or args.resume_preflight):
         args.hoi_scratch = True
         args.hoi = args.hoi or "r1-lite"
-        if args.seed is None:
-            args.seed = 42
+    if args.hoi or args.hoi_scratch or args.hoi_from or args.hoi_resume:
+        if not eligible or not args.hoi or args.resume_preflight:
+            parser.error("HOI requires T6-ONLINE preflight or long and a matching recipe")
+        if args.hoi_scratch:
+            if args.hoi == "r0" or bool(args.hoi_from) != args.hoi_resume:
+                parser.error("Scratch uses a fixed recipe. To resume, supply --hoi-resume and --hoi-from together.")
+        elif not args.hoi_from:
+            parser.error("Migration requires --hoi-from")
+        if args.hoi_from and args.seed is None:
+            parser.error("Specify the source seed for migration or resume")
+
     repo = Path(__file__).resolve().parents[2]
-    cmd = command(
-        args.experiment,
-        args.stage,
-        42 if args.seed is None else args.seed,
-        args.logroot.absolute(),
-    )
-    if args.hoi_scratch:
-        if (
-            args.experiment != "T6-ONLINE"
-            or args.stage not in ("long", "preflight")
-            or args.seed is None
-            or args.hoi in (None, "r0")
-            or args.resume_preflight
-            or bool(args.hoi_from) != args.hoi_resume
-        ):
-            parser.error("Scratch needs T6-ONLINE --seed N --stage preflight|long --hoi ARM. Resume with both flags.")
-        name = f"hoi05-scratch-{args.hoi}-s{args.seed}"
-        cmd.extend(("agent.hoi_scratch=true", f"agent.depth.hoi={args.hoi}", "agent.depth.depth_mode=near"))
-        if args.stage == "preflight":
+    seed = 42 if args.seed is None else args.seed
+    check = args.stage == "preflight"
+    # Migration preflight retains the v2 terrain schedule on both launches.
+    stage = "long" if args.hoi and not args.hoi_scratch else args.stage
+    cmd = command(args.experiment, stage, seed, args.logroot.absolute())
+    if args.hoi:
+        depth_options = [f"agent.depth.hoi={args.hoi}", "agent.depth.depth_mode=near"]
+        if args.hoi_scratch:
+            cmd.extend(["agent.hoi_scratch=true", *depth_options])
+        prefix = "hoi05-scratch" if args.hoi_scratch else "hoi05"
+        name = f"{prefix}-{args.hoi}-s{seed}"
+        start = 0 if args.hoi_scratch else 50000
+        if check:
             name += "-pf30" if args.hoi_resume else "-pf60"
             cmd.append("agent.hoi_preflight=true")
-            cmd[cmd.index("--max_iterations") + 1] = "90" if args.hoi_resume else "60"
-        if args.hoi_resume:
+            cmd[cmd.index("--max_iterations") + 1] = str(start + (90 if args.hoi_resume else 60))
+        elif not args.hoi_scratch:
+            cmd[cmd.index("--max_iterations") + 1] = "60000"
+        if args.hoi_from:
             path = args.hoi_from.resolve()
-            if not path.is_file() or (args.stage == "preflight" and path.name != "model_60.pt"):
-                parser.error("Provide an existing matching scratch checkpoint (model_60.pt for preflight)")
+            if not path.is_file():
+                parser.error("Expected an existing HOI source checkpoint")
+            if not args.hoi_resume and path.name != "model_50000.pt":
+                parser.error("Migration requires the original v2 model_50000.pt")
+            if args.hoi_resume and check and path.name != f"model_{start + 60}.pt":
+                parser.error(f"Preflight restart requires model_{start + 60}.pt")
             cmd[cmd.index("--task") : cmd.index("--task")] = [
                 "--resume",
                 "--load_run",
@@ -365,49 +336,13 @@ def main():
             ]
         target = args.logroot.absolute() / name
         if args.execute and (target / "train").exists():
-            parser.error("Use a new --logroot to avoid overwriting a previous scratch run")
-        cmd[cmd.index("--run_name") + 1] = name
-        cmd[cmd.index("--logroot") + 1] = str(target)
-    elif args.hoi in ("r1-cl", "r1-ada"):
-        parser.error("CL and Ada require --hoi-scratch")
-    elif args.hoi or args.hoi_from or args.hoi_resume:
-        if (
-            not args.hoi
-            or not args.hoi_from
-            or args.resume_preflight
-            or args.stage not in ("long", "preflight")
-            or args.seed is None
-            or args.experiment != "T6-ONLINE"
-        ):
-            parser.error("Use T6-ONLINE --stage preflight|long --seed N --hoi ARM --hoi-from FILE")
-        path = args.hoi_from.resolve()
-        if not path.is_file() or (not args.hoi_resume and path.name != "model_50000.pt"):
-            parser.error("Provide a v2 model_50000.pt or --hoi-resume with an existing HOI checkpoint")
-        name = f"hoi05-{args.hoi}-s{args.seed}"
-        check = args.stage == "preflight"
-        if check:
-            # Keep the released terrain schedule, including flat_warmup_updates, on both resumes.
-            cmd = command(args.experiment, "long", args.seed, args.logroot.absolute())
-            cmd.append("agent.hoi_preflight=true")
-            if args.hoi_resume and path.name != "model_50060.pt":
-                parser.error("A preflight restart requires model_50060.pt")
-            name += "-pf30" if args.hoi_resume else "-pf60"
-        target = args.logroot.absolute() / name
-        if args.execute and (target / "train").exists():
             parser.error("Use a new --logroot to avoid overwriting a previous HOI run")
-        cmd[cmd.index("--max_iterations") + 1] = ("50090" if args.hoi_resume else "50060") if check else "60000"
         cmd[cmd.index("--run_name") + 1] = name
         cmd[cmd.index("--logroot") + 1] = str(target)
-        cmd[cmd.index("--task") : cmd.index("--task")] = [
-            "--resume",
-            "--load_run",
-            str(path.parent),
-            "--checkpoint",
-            path.name,
-        ]
-        cmd.extend((f"agent.depth.hoi={args.hoi}", "agent.depth.depth_mode=near"))
-        if not args.hoi_resume:
-            cmd.append("agent.hoi_migrate=true")
+        if not args.hoi_scratch:
+            cmd.extend(depth_options)
+            if not args.hoi_resume:
+                cmd.append("agent.hoi_migrate=true")
     if args.resume_preflight:
         path = args.resume_preflight.resolve()
         if args.stage != "preflight" or args.experiment not in TEMPORAL or path.name != "model_60.pt":

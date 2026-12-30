@@ -1,4 +1,25 @@
-# Depth Base v2.0
+# HOI Depth Base v1.0
+
+New `T6-ONLINE` long runs and preflights default to **R1-lite**. At training
+time, the depth encoder sees persistent local occlusion while the decoder
+reconstructs clean Height187. Collection and imagination use the same
+episode key and exposure clock. Inference uses the saved depth protocol
+without synthetic noise or masks.
+
+| Training option | Nominal camera noise | Target masked exposures |
+| --- | ---: | ---: |
+| `--hoi r0-n` | 80% of episodes | 0% |
+| `--hoi r1-lite` (default) | 80% of episodes | 20% |
+| `--hoi r1` | 80% of episodes | 40% |
+
+Nominal strength ramps over 5,000 updates. Mask exposure is independent of
+Nominal and fixed from the first episode. Requested area ranges from 5% to
+45% of the crop. The HOI preflight runs 60 updates and resumes for 30 more.
+For a strict scratch resume, specify the original seed and recipe with
+`--hoi-scratch --hoi-resume --hoi-from PATH`. Use `--no-hoi` for the previous
+launcher path. CL and Ada experiments remain available at commit `371dbd3`.
+
+## Depth Base v2.0 reference
 
 Use **T1-EMA** for the single-frame baseline and **T6-Online** for the
 recurrent baseline. All four recipes use the same physical history at exposure,
@@ -17,7 +38,7 @@ prefix slots and T4 reserves 20 in addition to the 32 eligible target frames.
 T0 omits physical input to the encoder. Other variants remain available for
 ablations. For [v1.0](SINGLE_FRAME_DEPTH.md) use the original task and schema.
 
-## Choosing a comparison
+## Comparing the original v2.0 recipes
 
 - Compare T1-EMA with T6-EMA to hold the encoder source fixed. Comparing
   the two main recipes changes both recurrence and encoder source.
@@ -44,7 +65,7 @@ T6-Online led full-motion completion. T4-Online led difficult-stair NR
 and L9 completion. The T6-EMA advantage over T1-EMA on L9 at 40k reversed
 at 50k. Two training seeds give limited evidence for a general memory gain.
 
-## Reproducing a run
+## Launching a run
 
 In the Newton environment with LAFAN40 and contact labels, set
 `PGMT_OUTPUT_ROOT` to a fresh experiment directory. From the repository root
@@ -55,8 +76,8 @@ python scripts/pgmt/d0_matrix.py T1-EMA --stage preflight --seed 42 --logroot "$
 python scripts/pgmt/d0_matrix.py T6-ONLINE --stage long --seed 42 --logroot "$PGMT_OUTPUT_ROOT"
 ```
 
-Use the same stage and seed across recipes. The preflight changes the
-curriculum early and runs 60 updates. The long recipe uses four ranks, 4096
+Use the same stage and seed across recipes. The non-HOI preflight
+changes the curriculum early and runs 60 updates. The long recipe uses four ranks, 4096
 environments per rank and 50,000 updates from scratch. The launcher sets the
 architecture, source and replay capacity for
 `Instinct-PGMT-SuperMimicD0Temporal-G1-Newton-v0`. Preserve these overrides

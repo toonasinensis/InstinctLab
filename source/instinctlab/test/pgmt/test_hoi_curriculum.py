@@ -172,9 +172,10 @@ def test_sources():
 def test_cli(tmp_path):
     script = Path(__file__).resolve().parents[4] / "scripts/pgmt/d0_matrix.py"
     cmd = [sys.executable, str(script), "T6-ONLINE", "--seed", "42", "--logroot", str(tmp_path), "--hoi"]
-    for arm in ("r0-n", "r1-lite", "r1", "r1-cl", "r1-ada"):
+    for arm in ("r0-n", "r1-lite", "r1"):
         chosen = cmd + [arm, "--hoi-scratch"]
         long = shlex.split(subprocess.check_output(chosen + ["--stage", "long"], text=True))
+        assert shlex.split(subprocess.check_output(cmd + [arm, "--stage", "long"], text=True)) == long
         assert "--resume" not in long and long[long.index("--max_iterations") + 1] == "50000"
         assert "agent.hoi_scratch=true" in long and "agent.depth.hoi=" + arm in long
         assert "agent.hoi_preflight=true" not in long
@@ -193,7 +194,7 @@ def test_cli(tmp_path):
         assert b"agent.depth.hoi=" not in legacy and b"agent.hoi_scratch" not in legacy
     for flags in (["--no-hoi", "--hoi-scratch"], ["--no-hoi", "--hoi", "r1"]):
         assert subprocess.run(plain + flags, capture_output=True).returncode != 0
-    for bad in (["r1-cl"], ["r0", "--hoi-scratch"], ["r1-ada", "--hoi-scratch", "--hoi-resume"]):
+    for bad in (["r1-cl", "--hoi-scratch"], ["r0", "--hoi-scratch"], ["r1-ada", "--hoi-scratch"]):
         assert subprocess.run(cmd + bad, capture_output=True).returncode != 0
     assert not list(tmp_path.iterdir())
 
@@ -205,12 +206,8 @@ def test_scratch_preflight_verifier(tmp_path, monkeypatch):
     verify = runpy.run_path(str(script))["verify_hoi_resume"]
 
     def snap(tick):
-        contract = dict(depth=dict(hoi="r1-ada"), hoi_protocol=dict(version=3, source="scratch", preflight=True))
-        ranks = [
-            dict(environment={"hoi_ada_" + k: v.clone() for k, v in adaptive().state_dict().items()}) for _ in range(4)
-        ]
-        for i, rank in enumerate(ranks):
-            rank["environment"]["hoi_ada_pending"].fill_(i)
+        contract = dict(depth=dict(hoi="r1-lite"), hoi_protocol=dict(version=3, source="scratch", preflight=True))
+        ranks = [{} for _ in range(4)]
         state = dict(
             iteration=tick,
             contract=contract,
@@ -230,12 +227,23 @@ def test_scratch_preflight_verifier(tmp_path, monkeypatch):
             cmd += ["--resume", "--load_run", str(tmp_path), "--checkpoint", "model_60.pt"]
             data[tmp_path / "model_60.pt"] = snap(start)
         monkeypatch.setattr(torch, "load", lambda key, **kwargs: data[key])
-        metrics = {"HOI/ada_supported": 1, "HOI/mask": 0.3, "HOI/imagined_mask": 0.3}
+        metrics = {
+            "HOI/nominal": 0.8,
+            "HOI/imagined_nominal": 0.8,
+            "HOI/mask": 0.2,
+            "HOI/imagined_mask": 0.2,
+            "HOI/mask_only": 0.04,
+            "HOI/imagined_area": 0.04,
+            "HOI/effective_area": 0.04,
+        }
         rows = [dict(actor_updates=i, metrics=metrics) for i in range(start, stop + 1)]
         verify(cmd, tmp_path, stop, rows)
+        metrics["HOI/imagined_mask"] = 0.0
+        with pytest.raises(RuntimeError, match="Unexpected imagined_mask"):
+            verify(cmd, tmp_path, stop, rows)
         if start:
-            data[tmp_path / "model_60.pt"]["supermimic"]["rank_states"][2]["environment"]["hoi_ada_pending"].zero_()
-            with pytest.raises(AssertionError):
+            data[tmp_path / "model_60.pt"]["supermimic"]["collection_steps"] += 1
+            with pytest.raises(RuntimeError, match="Restore mismatch"):
                 verify(cmd, tmp_path, stop, rows)
 
 
