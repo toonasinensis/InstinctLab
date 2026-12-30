@@ -51,7 +51,7 @@ def auto_affinity():
 def main():
     """Launch the configured simulator and train with Instinct-RL."""
     cli.configure_inductor_threads(args_cli.task)
-    env_cfg, agent_cfg = cli.resolve_train_cfg(args_cli.task, overrides)
+    env_cfg, agent_cfg = cli.resolve_saved_cfg(args_cli.task, overrides)
     agent_cfg = cli.update_instinct_rl_cfg(agent_cfg, args_cli)
     if args_cli.num_envs is not None:
         env_cfg.scene.num_envs = args_cli.num_envs
@@ -100,6 +100,7 @@ def main():
         if args_cli.distributed:
             dist.broadcast_object_list(paths, src=0, device=torch.device(env_cfg.sim.device))
         log_dir, resume_path = paths
+        cli.configure_training(env_cfg, agent_cfg, overrides, resume_path)
 
         env_cfg.log_dir = log_dir
         if rank == 0:

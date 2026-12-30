@@ -22,9 +22,11 @@ class DepthExecutionTests(unittest.TestCase):
                 "agent.compact_foot_field=true",
                 "agent.single_stream_survival=true",
             ]
-            _, base = resolve_train_cfg(task, overrides)
+            _, base = resolve_train_cfg(task, [*overrides, "agent.execution_profile=base"])
+            _, fresh = resolve_train_cfg(task, overrides)
+            self.assertEqual(fresh.execution_profile, "p2a")
             self.assertFalse(base.supermimic["execution"]["fused_actor"])
-            for profile in ("cluster4_24g", "p2_cluster1_48g", "p2_cluster4_24g"):
+            for profile in ("p1", "p2a", "cluster4_24g", "p2_cluster1_48g", "p2_cluster4_24g"):
                 _, cfg = resolve_train_cfg(task, [*overrides, f"agent.execution_profile={profile}"])
                 for key in (
                     "depth",
@@ -39,12 +41,15 @@ class DepthExecutionTests(unittest.TestCase):
                 flags = cfg.supermimic["execution"]
                 self.assertTrue(flags["fused_actor"] and flags["shared_critic_buffer"] and flags["share_foot_fk"])
                 self.assertFalse(flags["cache_actor_scan"])
-                self.assertEqual(flags["pipeline_starts"], profile.startswith("p2_"))
+                is_p2 = profile == "p2a" or profile.startswith("p2_")
+                self.assertEqual(flags["pipeline_starts"], is_p2)
+                if is_p2:
+                    self.assertEqual(fresh.supermimic, cfg.supermimic)
 
     def test_joint_variants_keep_their_specialized_updates(self):
         for suffix in ("D0A10", "D0A50", "D0J10LN"):
             task = f"Instinct-PGMT-SuperMimic{suffix}-G1-Newton-v0"
-            _, cfg = resolve_train_cfg(task, ["agent.execution_profile=p2_cluster4_24g"])
+            _, cfg = resolve_train_cfg(task, [])
             flags = cfg.supermimic["execution"]
             if suffix == "D0J10LN":
                 self.assertFalse(flags["pipeline_starts"])

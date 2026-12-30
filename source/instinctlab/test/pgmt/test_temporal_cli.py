@@ -13,16 +13,27 @@ SCRIPTS = Path(__file__).resolve().parents[4] / "scripts" / "pgmt"
 
 
 class TemporalCliTest(unittest.TestCase):
-    def test_execution_profile_keeps_the_released_matrix_opt_in(self):
+    def test_new_runs_use_p2a_and_resume_inherits_saved_execution(self):
         command = [sys.executable, str(SCRIPTS / "d0_matrix.py"), "T6-ONLINE", "--logroot", "runs"]
 
         def args(*extra):
             return shlex.split(subprocess.check_output([*command, *extra], text=True))
 
-        original = args()
-        self.assertFalse(any(x.startswith("agent.execution_profile=") for x in original))
+        self.assertEqual(args(), args("--execution-profile", "p2a"))
+        self.assertIn("agent.execution_profile=p2a", args())
+        resume = ["--resume-preflight", "old/train/model_60.pt"]
+        resumed = args(*resume)
+        self.assertIn("--resume", resumed)
+        for field in ("execution_profile", "supermimic.execution", "single_stream_survival", "compact_foot_field"):
+            self.assertFalse(any(x.startswith(f"agent.{field}") for x in resumed))
+        custom = args(*resume, "--fp32-foot", "--no-single-stream", "--no-recompute")
+        self.assertIn("agent.single_stream_survival=false", custom)
+        self.assertIn("agent.compact_foot_field=false", custom)
+        self.assertIn("agent.supermimic.execution.wm_recompute=false", custom)
+        original = args("--execution-profile", "base")
+        self.assertIn("agent.execution_profile=base", original)
         self.assertIn("agent.supermimic.execution.wm_recompute=true", original)
-        for profile in ("cluster1_48g", "p2_cluster4_24g"):
+        for profile in ("p1", "p2a", "cluster1_48g", "p2_cluster4_24g"):
             option = ["--execution-profile", profile]
             fast = args(*option)
             self.assertIn(f"agent.execution_profile={profile}", fast)

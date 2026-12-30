@@ -186,30 +186,28 @@ synchronization for their encoder and online predictor, respectively.
 
 ### Height187 and D0 execution options
 
-The default `agent.execution_profile=base` keeps the original execution path.
-For a fresh four-GPU run, select the matching execution profile. All profiles
-use ordinary data parallel training. Each rank still collects its own environments
-and trains the world model, policy and critic. For the temporal depth launcher,
-see [Depth execution profiles](TEMPORAL_DEPTH.md#execution-profiles).
+New Height187 and D0 runs use **P2-A** on both clusters. Choose a profile
+with `agent.execution_profile` or the [Depth launcher](TEMPORAL_DEPTH.md#execution-profiles).
+Each DDP rank collects its own environments and trains the world model, policy and critic.
 
-| Device | P0 and P1 | Through P2-A |
+| Profile | Execution | Accepted aliases |
 | --- | --- | --- |
-| Cluster 1, 48 GB RTX 4090 | `cluster1_48g` | `p2_cluster1_48g` |
-| Cluster 4, 24 GB RTX 4090 D | `cluster4_24g` | `p2_cluster4_24g` |
+| `p2a` (default) | P0, P1 and P2-A | `p2_cluster1_48g`, `p2_cluster4_24g` |
+| `p1` | P0 and P1 | `cluster1_48g`, `cluster4_24g` |
+| `base` | Original settings | |
 
 Set `RUN_ROOT` to a writable experiment directory. A Height187 example follows.
 
 ```bash
-PROFILE=p2_cluster4_24g
 TORCH_NCCL_ASYNC_ERROR_HANDLING=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
   torchrun --standalone --nproc-per-node=4 scripts/instinct_rl/train.py \
   --task Instinct-PGMT-SuperMimic-G1-Newton-v0 --num_envs 4096 --max_iterations 20000 \
-  --seed 42 --viz none --run_name "height187-${PROFILE}" --logroot "${RUN_ROOT:?}" \
+  --seed 42 --viz none --run_name "height187-p2a" --logroot "${RUN_ROOT:?}" \
   env.scene.motion_reference.motion_buffers.LAFAN.motion_names=null \
-  agent.sampling_recipe=gpu6 agent.save_interval=1000 "agent.execution_profile=$PROFILE"
+  agent.sampling_recipe=gpu6 agent.save_interval=1000
 ```
 
-The profiles keep the collection schedule, actor horizon, batch sizes, reward,
+All three profiles keep the collection schedule, actor horizon, batch sizes, reward,
 sampling and optimizer budgets. P2-A also batches motion reads, caches spawn
 bounds and overlaps start selection with an already captured world-model update.
 Depth joins that update before the camera grouping collective. It never reuses
@@ -219,7 +217,7 @@ Start on idle cards. On a memory-constrained worker add
 `agent.supermimic.execution.wm_recompute=true` if needed. Larger motion banks,
 extra replay diagnostics and other workloads can change peak device memory.
 
-The profiles reuse overlapping references, encoded held scans and frozen model
+The optimized profiles reuse overlapping references, encoded held scans and frozen model
 weights within one update. At the Newton control boundary, a full period with
 no reads or resets allows a dense motion refresh. Terrain validation waits
 until termination and reward kernels have been queued, then checks the same
@@ -232,11 +230,23 @@ compute one triangle of each symmetric product and mirror the result. Set
 `agent.supermimic.execution.wm_symmetric_muon=false` to use the PyTorch products.
 Explicit execution flags override profile defaults.
 
-The profiles use BF16 for hidden layers and the distributed world-model gradient
+The optimized profiles use BF16 for hidden layers and the distributed world-model gradient
 reduction. The optimizer, action and value outputs, simulated state and rewards
-stay in FP32. Rounding can change training trajectories. Resume with the original
-`actor_bf16`, `critic_bf16` and `wm_reduce_bf16` values. Existing base checkpoints
-can continue with `base`. Policy evaluation still uses the saved FP32 weights.
+stay in FP32. Rounding can change training trajectories. Policy evaluation still
+uses the saved FP32 weights.
+
+On resume, omit the profile to restore the run's execution settings from
+`params/agent.yaml`. Runs predating profiles start from `base`. Without the YAML,
+the loader uses the checkpoint's stored precision, activation recomputation
+and foot raster on top of `base`. Keep the YAML to recover rollout optimizations
+that the checkpoint omits. Distributed graph capture depends on the current
+launch environment. Explicit overrides take precedence. Keep the original
+task, training arguments and rank count. Incompatible checkpoints still fail
+the existing validation.
+
+For the original Height187 comparison on a 24 GB card use
+`agent.execution_profile=base agent.supermimic.execution.wm_recompute=true`.
+The original settings with just Actor recomputation can run out of memory.
 
 For `Instinct-PGMT-SuperMimic-G1-Newton-v0`, the following switches control execution
 independently of the batch size, horizon and number of optimizer steps.

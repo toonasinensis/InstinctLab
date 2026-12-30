@@ -29,8 +29,10 @@ class RolloutExecutionTests(unittest.TestCase):
         from instinctlab.utils.instinct_rl_cli import resolve_train_cfg
 
         task = "Instinct-PGMT-SuperMimic-G1-Newton-v0"
-        _, base = resolve_train_cfg(task, [])
-        for profile in ("cluster1_48g", "cluster4_24g", "p2_cluster1_48g", "p2_cluster4_24g"):
+        _, base = resolve_train_cfg(task, ["agent.execution_profile=base"])
+        _, fresh = resolve_train_cfg(task, [])
+        self.assertEqual(fresh.execution_profile, "p2a")
+        for profile in ("p1", "p2a", "cluster1_48g", "cluster4_24g", "p2_cluster1_48g", "p2_cluster4_24g"):
             option = f"agent.execution_profile={profile}"
             env, cfg = resolve_train_cfg(task, [option])
             for key in base.supermimic.keys() - {"execution"}:
@@ -38,7 +40,10 @@ class RolloutExecutionTests(unittest.TestCase):
             for name in ("sampling_recipe", "prioritized_starts", "terrain_return_sampling", "actor_scan_dr"):
                 self.assertEqual(getattr(cfg, name), getattr(base, name))
             flags = cfg.supermimic["execution"]
-            is_p2 = profile.startswith("p2_")
+            is_p2 = profile == "p2a" or profile.startswith("p2_")
+            self.assertEqual(cfg.execution_profile, "p2a" if is_p2 else "p1")
+            if is_p2:
+                self.assertEqual(fresh.supermimic, cfg.supermimic)
             self.assertEqual(
                 env.scene.motion_reference.motion_buffers["LAFAN"].load_chunk_frames, 65536 if is_p2 else 0
             )

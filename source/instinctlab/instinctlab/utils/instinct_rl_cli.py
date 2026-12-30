@@ -283,15 +283,17 @@ def configure_inductor_threads(task: str) -> None:
     os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", str(min(6, cpus_per_rank)))
 
 
-def resolve_train_cfg(task: str, overrides: list[str]):
-    """Compose the training env and agent configs: task defaults, then the Hydra overrides."""
-    from isaaclab_tasks.utils import resolve_task_config
-
-    _reject_in_memory_meshes_with_hydra(task, overrides)
-    env_cfg, agent_cfg = resolve_task_config(task, AGENT_ENTRY_POINT, overrides=with_hydra_output_suppressed(overrides))
-    if hasattr(agent_cfg, "configure_sampling"):
-        agent_cfg.configure_sampling(env_cfg, overrides)
+def resolve_train_cfg(task: str, overrides: list[str], *, resume_path: str | None = None):
+    """Compose the training config, including any checkpoint-dependent task defaults."""
+    env_cfg, agent_cfg = resolve_saved_cfg(task, overrides)
+    configure_training(env_cfg, agent_cfg, overrides, resume_path)
     return env_cfg, agent_cfg
+
+
+def configure_training(env_cfg, agent_cfg, overrides, resume_path):
+    """Apply task defaults after all ranks agree on the checkpoint, before building the environment."""
+    if hasattr(agent_cfg, "configure_sampling"):
+        agent_cfg.configure_sampling(env_cfg, overrides, resume_path=resume_path)
 
 
 def resolve_play_cfg(task: str, overrides: list[str], *, env_yaml: dict | None = None, agent_yaml: dict | None = None):

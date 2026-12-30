@@ -3,10 +3,12 @@
 import math
 import os
 from dataclasses import asdict, replace
+from pathlib import Path
 
 from isaaclab.utils import configclass
 
 from instinctlab.tasks.shadowing.pgmt.supermimic.config import (
+    DISTRIBUTED_CUDA_GRAPH_FLAGS,
     AnalyticFootRewardCfg,
     ContactRewardCfg,
     ExecutionCfg,
@@ -16,6 +18,7 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.config import (
 from instinctlab.tasks.shadowing.pgmt.supermimic.perception.d0 import D0Config
 from instinctlab.tasks.shadowing.pgmt.supermimic.perception.temporal_live import TemporalConfig
 from instinctlab.tasks.shadowing.pgmt.supermimic.runners.reset_sampling import ReturnSamplerCfg
+from instinctlab.utils.instinct_rl_cli import load_saved_yaml
 
 from .agents.instinct_rl_ppo_cfg import AlgorithmCfg, NormalizersCfg
 from .pgmt_scan187_cfg import G1PGMTScan187EnvCfg
@@ -130,6 +133,31 @@ class G1PGMTSuperMimicCfg:
     load_checkpoint: str = "model_.*.pt"
 
 
+_PROFILE_ALIASES = {
+    "cluster1_48g": "p1",
+    "cluster4_24g": "p1",
+    "p2_cluster1_48g": "p2a",
+    "p2_cluster4_24g": "p2a",
+}
+
+
+def _saved_execution(path):
+    """Read only execution settings. Older standalone checkpoints omit rollout-only flags."""
+    params = Path(path).parent / "params" / "agent.yaml"
+    if params.is_file():
+        agent = load_saved_yaml(params)
+        return agent.get("execution_profile", "base"), agent["supermimic"]["execution"], agent
+
+    import torch
+
+    contract = torch.load(path, map_location="meta", weights_only=True)["supermimic"]["contract"]
+    execution = contract["options"]["execution"].copy()
+    for flag in ("wm_bf16", "actor_bf16", "critic_bf16", "wm_reduce_bf16"):
+        # Early WM-only files kept wm_bf16 in options. Later contracts omit disabled flags.
+        execution[flag] = contract.get(flag, execution.get(flag, False))
+    return "base", execution, {"compact_foot_field": "foot_field_units" in contract}
+
+
 @configclass
 class Height187SamplingCfg(G1PGMTSuperMimicCfg):
     """Sampling and actor scan settings for standard Height187 training."""
@@ -137,7 +165,7 @@ class Height187SamplingCfg(G1PGMTSuperMimicCfg):
     compact_foot_field: bool = False
     single_stream_survival: bool = False
     sampling_recipe: str = "gpu6"
-    execution_profile: str = "base"
+    execution_profile: str = "p2a"
     supermimic: dict = asdict(height187_recipe(window_clip_grouping="direction"))
     actor_scan_dr: dict = dict(enabled=True, period_steps=5, offset_m=0.05, noise_m=0.03)
     terrain_return_sampling: str | None = None
@@ -145,14 +173,26 @@ class Height187SamplingCfg(G1PGMTSuperMimicCfg):
     return_bin_seconds: float = 1.0
     reset_lead_range_s: tuple = (1.0, 3.0)
 
-    def configure_sampling(self, env_cfg, overrides):
+    def configure_sampling(self, env_cfg, overrides, *, resume_path=None):
+        explicit = {token.lstrip("+").partition("=")[0] for token in overrides}
+        execution = self.supermimic["execution"]
+        if resume_path is not None:
+            profile, saved, agent = _saved_execution(resume_path)
+            for key in ("compact_foot_field", "single_stream_survival"):
+                if key in agent and f"agent.{key}" not in explicit:
+                    setattr(self, key, agent[key])
+            if "agent.execution_profile" not in explicit:
+                self.execution_profile = profile
+                for name, value in saved.items():
+                    key = f"agent.supermimic.execution.{name}"
+                    if name in execution and name not in DISTRIBUTED_CUDA_GRAPH_FLAGS and key not in explicit:
+                        execution[name] = value
+                        explicit.add(key)
+
+        self.execution_profile = _PROFILE_ALIASES.get(self.execution_profile, self.execution_profile)
+        if self.execution_profile not in ("base", "p1", "p2a"):
+            raise ValueError(f"Unknown Height187 execution_profile {self.execution_profile}")
         if self.execution_profile != "base":
-            if self.execution_profile not in ("cluster1_48g", "cluster4_24g", "p2_cluster1_48g", "p2_cluster4_24g"):
-                raise ValueError(f"Unknown Height187 execution_profile {self.execution_profile}")
-            # Keep sampler, losses, schedules and learner budgets independent
-            # of hardware. Explicit Hydra overrides still win over the preset.
-            execution = self.supermimic["execution"]
-            explicit = {token.lstrip("+").partition("=")[0] for token in overrides}
 
             def default(name, value):
                 if f"agent.supermimic.execution.{name}" not in explicit:
@@ -188,7 +228,7 @@ class Height187SamplingCfg(G1PGMTSuperMimicCfg):
             default("wm_reduce_bf16", mixed_wm)
             default("reuse_wm_weights", mixed_wm and not joint_wm)
             default("fused_frozen_wm", execution["reuse_wm_weights"])
-            if self.execution_profile.startswith("p2_"):
+            if self.execution_profile == "p2a":
                 if "env.scene.motion_reference.motion_buffers.LAFAN.load_chunk_frames" not in explicit:
                     env_cfg.scene.motion_reference.motion_buffers["LAFAN"].load_chunk_frames = 65536
                 default("skip_terminal_history", True)

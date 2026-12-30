@@ -170,9 +170,8 @@ def main():
     parser.add_argument("--stage", choices=("preflight", "short", "long"), default="preflight")
     parser.add_argument(
         "--execution-profile",
-        choices=("base", "cluster1_48g", "cluster4_24g", "p2_cluster1_48g", "p2_cluster4_24g"),
-        default="base",
-        help="Use the original matrix by default, or select the P0/P1 or P2-A DDP execution settings",
+        choices=("base", "p1", "p2a", "cluster1_48g", "cluster4_24g", "p2_cluster1_48g", "p2_cluster4_24g"),
+        help="New runs default to p2a. Resume inherits saved settings. Use base for the original matrix.",
     )
     parser.add_argument("--seed", type=int)
     parser.add_argument("--logroot", type=Path, required=True)
@@ -192,8 +191,8 @@ def main():
     parser.add_argument(
         "--single-stream",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Serialize sparse survival on the actor stream",
+        default=None,
+        help="Serialize sparse survival on the actor stream (default for new runs)",
     )
     args = parser.parse_args()
     if args.stage == "long" and args.seed is None:
@@ -205,10 +204,14 @@ def main():
         42 if args.seed is None else args.seed,
         args.logroot.absolute(),
     )
-    if args.execution_profile != "base":
-        cmd.append(f"agent.execution_profile={args.execution_profile}")
+    profile = args.execution_profile
+    if profile is None and not args.resume_preflight:
+        profile = "p2a"
+    if profile:
+        cmd.append(f"agent.execution_profile={profile}")
+    if profile != "base":
         for option in ("--run_name", "--logroot"):
-            cmd[cmd.index(option) + 1] += "-" + args.execution_profile
+            cmd[cmd.index(option) + 1] += "-" + (profile or "resume")
     if args.resume_preflight:
         path = args.resume_preflight.resolve()
         if args.stage != "preflight" or args.experiment not in TEMPORAL or path.name != "model_60.pt":
@@ -221,14 +224,14 @@ def main():
             "--checkpoint",
             path.name,
         ]
-    if args.recompute or (args.recompute is None and args.execution_profile == "base"):
+    if args.recompute or (args.recompute is None and profile == "base"):
         cmd.append("agent.supermimic.execution.wm_recompute=true")
-    elif args.recompute is False and args.execution_profile != "base":
+    elif args.recompute is False:
         cmd.append("agent.supermimic.execution.wm_recompute=false")
-    if not args.fp32_foot:
-        cmd.append("agent.compact_foot_field=true")
-    if args.single_stream:
-        cmd.append("agent.single_stream_survival=true")
+    if args.fp32_foot or not args.resume_preflight:
+        cmd.append(f"agent.compact_foot_field={str(not args.fp32_foot).lower()}")
+    if args.single_stream is not None or not args.resume_preflight:
+        cmd.append(f"agent.single_stream_survival={str(args.single_stream is not False).lower()}")
     env = os.environ.copy()
     alloc = "PYTORCH_ALLOC_CONF" if "PYTORCH_ALLOC_CONF" in env else "PYTORCH_CUDA_ALLOC_CONF"
     if "expandable_segments" not in env.get(alloc, ""):

@@ -66,22 +66,27 @@ start cold on resume.
 
 ## Execution profiles
 
-Omit `--execution-profile` to keep the original matrix settings, including
-world-model recomputation, compact foot heights and single-stream survival.
-For a fresh four-rank DDP run, use `p2_cluster1_48g` on cluster 1 or
-`p2_cluster4_24g` on cluster 4. The corresponding profiles without `p2_`
-enable only P0 and P1. The launcher adds the profile to the output directory.
+New runs default to `p2a` on both clusters. Select `--execution-profile p1`
+for P0 and P1 only. To reproduce the release settings with WM recomputation
+use `--execution-profile base`. All three retain the compact foot raster and
+single-stream survival by default. The [old cluster names](README.md#height187-and-d0-execution-options)
+still work. The launcher keeps the original directory name for `base` and
+appends the selected profile for optimized runs.
 
 ```sh
-python scripts/pgmt/d0_matrix.py T1-EMA --stage preflight --seed 42 --logroot "$PGMT_OUTPUT_ROOT" --execution-profile p2_cluster4_24g
-python scripts/pgmt/d0_matrix.py T6-ONLINE --stage preflight --seed 42 --logroot "$PGMT_OUTPUT_ROOT" --execution-profile p2_cluster1_48g
+python scripts/pgmt/d0_matrix.py T1-EMA --stage preflight --seed 42 --logroot "$PGMT_OUTPUT_ROOT"
+python scripts/pgmt/d0_matrix.py T6-ONLINE --stage preflight --seed 42 --logroot "$PGMT_OUTPUT_ROOT" --execution-profile base
 ```
+
+With `--resume-preflight /path/to/train/model_60.pt`, omit the profile to
+inherit the saved execution flags and foot raster. The launcher uses a
+separate `-resume` output directory. Keep the checkpoint's `params` directory.
 
 Append `--execute` to train. The original frame capacities, 10 Hz camera,
 encoder source, BPTT horizon and update counts are unchanged. The visual
 optimizer owns a separate graph pool. Only fixed-size actor inference is
 captured during collection, after the camera and recurrent state have advanced.
-The actor and critic use BF16 hidden layers and the world model reduces gradients
+The optimized profiles use BF16 hidden layers and reduce world-model gradients
 in BF16. Rounding can change individual trajectories. Resume checkpoints with
 the same precision, depth configuration and foot raster used to create them.
 Use `--recompute` to save activation memory without reducing the training batch.

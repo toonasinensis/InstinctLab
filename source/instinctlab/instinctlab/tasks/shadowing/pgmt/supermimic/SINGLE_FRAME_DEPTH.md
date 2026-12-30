@@ -25,6 +25,8 @@ The following command prints the four-GPU invocation.
 python scripts/pgmt/d0_matrix.py D0-C10-LN --stage preflight --seed 42 --logroot "$PGMT_OUTPUT_ROOT"
 ```
 
+Fresh runs use [P2-A](README.md#height187-and-d0-execution-options).
+Add `--execution-profile base` for the original execution settings.
 Append `--execute` to run. Use `--stage long` for 50,000 updates from scratch.
 Each worker uses 4,096 environments. The preflight changes terrain early and
 checks graph capture, memory headroom and checkpoint creation. Keep preflight
