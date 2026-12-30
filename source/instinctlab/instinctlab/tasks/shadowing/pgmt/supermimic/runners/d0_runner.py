@@ -33,7 +33,14 @@ class D0Runner(PGMTSuperMimicRunner):
             raise ValueError("D0 requires 50 Hz control")
         urdf = self.command.reference.cfg.robot_model_path
         self.mount = head_camera_mount(urdf)
-        self.renderer = DepthRenderer(urdf, self.command.robot.joint_names, self.command.terrain.mesh, self.device)
+        self.renderer = DepthRenderer(
+            urdf,
+            self.command.robot.joint_names,
+            self.command.terrain.mesh,
+            self.device,
+            depth_mode=getattr(self.depth, "depth_mode", "v2"),
+            exclude_mount=getattr(self.depth, "hoi", "disabled") != "disabled",
+        )
         n = len(self.ids)
         self.z_sums = torch.zeros(129, device=self.device)
         self.held = torch.zeros(n, 64, dtype=torch.half, device=self.device)

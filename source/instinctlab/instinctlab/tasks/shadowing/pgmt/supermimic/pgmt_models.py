@@ -77,9 +77,16 @@ class RunningMoments(nn.Module):
     def update(self, values, *, ema=False):
         if not ema and self.count >= self.max_count:
             return 0
+        return self.merge_stats(self.batch_stats(values), ema=ema)
+
+    def batch_stats(self, values):
+        """Sufficient statistics around the same, unchanged mean for every refill block."""
         values = values.reshape(-1, self.mean.numel()).float()
         shifted = values - self.mean
-        stats = torch.cat((shifted.sum(0), shifted.square().sum(0), values.new_tensor([len(values)])))
+        return torch.cat((shifted.sum(0), shifted.square().sum(0), values.new_tensor([len(values)])))
+
+    @torch.no_grad()
+    def merge_stats(self, stats, *, ema=False):
         if dist.is_initialized():
             dist.all_reduce(stats)
         total_batch = stats[-1]

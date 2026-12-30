@@ -175,6 +175,9 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner, PGMTRollout):
     def update_normalization(self, replay, env_ids, *, input_ema=False, freeze_inputs=False):
         model, rep = self.dynamics, self.dynamics.representation
         ids = self.cfg.training_ids(env_ids)
+        # The first update on scratch resume has a full 500-step replay while the
+        # input EMA is still live. Reduce locally per block, merge across ranks once.
+        stream_stats = replay.added > 32 and getattr(self, "hoi_stream_refill", False)
         inputs, deltas, errors = [], [], []
         ages = torch.arange(len(replay) - replay.added, len(replay), device=ids.device)
         # Indexing with a 0-D CUDA row would wait on the CPU for each field.
@@ -193,14 +196,29 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner, PGMTRollout):
                 features = model.inputs(
                     data["state"], data["action"], data["previous_action"], heights, self.context[selected]
                 )
-                inputs.append(features[valid])
-            deltas.append(rep.target(data["state"], data["next_state"])[valid])
+                values = features[valid]
+                inputs.append(model.input_norm.batch_stats(values) if stream_stats else values)
+            target = rep.target(data["state"], data["next_state"])[valid]
+            deltas.append(model.delta_norm.batch_stats(target) if stream_stats else target)
             if model.error_norm is not None:
-                errors.append(rep.state_error(data["next_state"], data["state"])[valid])
-        samples = 0 if freeze_inputs else model.input_norm.update(torch.cat(inputs), ema=input_ema)
-        model.delta_norm.update(torch.cat(deltas))
-        if model.error_norm is not None:
-            model.error_norm.update(torch.cat(errors))
+                error = rep.state_error(data["next_state"], data["state"])[valid]
+                errors.append(model.error_norm.batch_stats(error) if stream_stats else error)
+        if stream_stats:
+
+            def merge(norm, parts, ema=False):
+                if not ema and norm.count >= norm.max_count:
+                    return 0
+                return norm.merge_stats(torch.stack(parts).sum(0), ema=ema)
+
+            samples = 0 if freeze_inputs else merge(model.input_norm, inputs, input_ema)
+            merge(model.delta_norm, deltas)
+            if model.error_norm is not None:
+                merge(model.error_norm, errors)
+        else:
+            samples = 0 if freeze_inputs else model.input_norm.update(torch.cat(inputs), ema=input_ema)
+            model.delta_norm.update(torch.cat(deltas))
+            if model.error_norm is not None:
+                model.error_norm.update(torch.cat(errors))
         replay.added = 0
         return samples
 

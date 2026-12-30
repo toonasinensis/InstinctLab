@@ -280,4 +280,7 @@ class D0J10LNCfg(D0Cfg):
 @configclass
 class D0TemporalCfg(D0C10LNCfg):
     runner_class_name: str = "instinctlab.tasks.shadowing.pgmt.supermimic.runners.temporal_runner:TemporalRunner"
-    depth: dict = asdict(TemporalConfig("C10LN"))
+    depth: dict = asdict(TemporalConfig("C10LN", depth_mode="near"))
+    hoi_scratch: bool = False
+    hoi_migrate: bool = False
+    hoi_preflight: bool = False

@@ -47,6 +47,7 @@ class Height187Inputs(unittest.TestCase):
         torch.testing.assert_close(x[:, 901:930], expected[:, -1])
         torch.testing.assert_close(x[:, 1678:], obs[:, 1678:])
         player = TerrainPolicy.__new__(TerrainPolicy)
+        player.depth = None  # The isolated fixture bypasses TerrainPolicy.__init__.
         player.mean, player.std, player.actor = norm._mean, norm._std, CnnActor().eval()
         terms = dict(zip(("prop", "rbt_cmd_mf", "terrain"), obs.split((930, 748, 187), -1)))
         torch.testing.assert_close(player._forward(terms)["actions"], player.actor(x))

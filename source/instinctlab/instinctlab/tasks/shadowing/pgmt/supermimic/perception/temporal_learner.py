@@ -65,7 +65,7 @@ class TemporalLearner(VisualLearner):
     def __init__(self, cfg, device, *, capture=False):
         self.cfg = cfg
         stream = _capture_stream_and_pool(torch.device(device))[0] if capture else None
-        self.online = TemporalModel(cfg.architecture).to(device)
+        self.online = TemporalModel(cfg.architecture, depth_mode=cfg.depth_mode, blur=cfg.blur).to(device)
         self.opt = OptimizerCfg(kind="muon", lr=cfg.lr)
         enc = self.online.encoder
         matrices = [enc.cnn.projection[0].weight, *hidden_matrices(self.online.decoder)]

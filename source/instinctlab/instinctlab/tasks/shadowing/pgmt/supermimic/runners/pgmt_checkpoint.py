@@ -15,6 +15,7 @@ def environment_state(runner):
     return dict(
         **(c.return_sampler.state_dict() if getattr(c, "return_sampler", None) is not None else {}),
         **(dict(start_ema=runner.start_ema) if hasattr(runner, "start_ema") else {}),
+        **({f"hoi_ada_{k}": v for k, v in runner.ada.state_dict().items()} if getattr(runner, "ada", None) else {}),
         failures=c.stratum_failure,
         visits=c.stratum_visits,
         levels=terrain.terrain_levels,
@@ -46,6 +47,8 @@ def restore_terrain_assignment(c, terrain, state):
 @torch.inference_mode()
 def restore_environment(runner, state):
     # Collection may have replaced terrain sampler buffers inside inference_mode.
+    if getattr(runner, "ada", None):
+        runner.ada.load_state_dict({k: state[f"hoi_ada_{k}"] for k in runner.ada.state_dict()})
     restore_terrain_assignment(runner.command, runner.env.unwrapped.scene.terrain, state)
     if getattr(runner.command, "return_sampler", None) is not None:
         runner.command.return_sampler.load_state_dict(state)
@@ -187,6 +190,8 @@ def load(runner, path):
             settings["wm_bf16"] = True
     if expected_contract.get("wm_bf16", False):
         saved_contract["wm_bf16"] = True
+    if "hoi_protocol" in expected_contract:
+        saved_contract = runner.check_hoi_source(payload, path, expected_contract)
     if payload["schema"] != SCHEMA or saved_contract != expected_contract:
         raise ValueError("Resume configuration differs; use explicit weight initialization for a changed experiment")
     runner.policy_learner.load_state_dict(payload["policy"])

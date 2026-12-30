@@ -11,7 +11,8 @@ class D0Inference(nn.Module):
     def __init__(self, policy, encoder, cfg, native=None, renderer=None, *, legacy=False):
         super().__init__()
         self.policy, self.encoder, self.cfg = policy, encoder, cfg
-        self.pre = DepthInput(legacy).to(next(encoder.parameters()).device)
+        pre = DepthInput(legacy, depth_mode=getattr(cfg, "depth_mode", "v2"), blur=getattr(cfg, "blur", True))
+        self.pre = pre.to(next(encoder.parameters()).device)
         self.native, self.renderer = native, renderer
         self.held = None
 

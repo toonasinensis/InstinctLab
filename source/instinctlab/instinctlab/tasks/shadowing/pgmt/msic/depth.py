@@ -8,7 +8,9 @@ import mujoco
 
 
 class DepthCamera:
-    def __init__(self, camera):
+    def __init__(self, camera, *, depth_mode="v2", exclude_mount=False):
+        self.exclude_mount = exclude_mount
+        self.clip_first = depth_mode == "near"
         if camera["convention"] != "opengl" or camera["far_m"] != 2.5:
             raise ValueError("D0 expects an OpenGL camera with 2.5 m optical range")
         self.parent = camera["parent"]
@@ -40,14 +42,18 @@ class DepthCamera:
             rays.ravel(),
             self.groups,
             True,
-            -1,
+            torso.id if self.exclude_mount else -1,
             self.ids,
             self.dist,
             nray=len(rays),
             cutoff=mujoco.mjMAXVAL,
             **({"normal": None} if "normal:" in mujoco.mj_multiRay.__doc__ else {}),
         )
-        # Training starts each ray 10 cm from the camera. A closer hit may hide a second surface.
+        if self.clip_first:
+            z = -self.rays[:, 2] * self.dist * 1000
+            mm = np.where((self.dist >= 0) & np.isfinite(z), z.clip(100, 2500), 2500)
+            return torch.from_numpy((mm + 0.5).astype(np.int16).reshape(1, 32, 48))
+        # v2 starts each ray 10 cm from the camera. A closer hit may hide a second surface.
         for i in np.flatnonzero((self.dist >= 0) & (self.dist < 0.1)):
             hit = mujoco.mj_ray(
                 sim.model, sim.data, origin + 0.1 * rays[i], rays[i], self.groups, True, -1, self.ids[i : i + 1]
@@ -74,7 +80,12 @@ class DepthPlayback:
         self.inference, _ = load_policy(saved, 29, "cpu", weights, encoder_weights=source)
         cfg = self.inference.cfg
         self.variant = f"{cfg.architecture}-{source}".upper() if self.temporal else cfg.variant
-        self.camera = DepthCamera(contract["camera"])
+        # In msic/assets/g1.xml all three fixed visuals belong to torso_link.
+        self.camera = DepthCamera(
+            contract["camera"],
+            depth_mode=contract["depth"].get("depth_mode", "v2"),
+            exclude_mount=contract["depth"].get("hoi", "disabled") != "disabled",
+        )
         self.period = cfg.period
         self.order = torch.randperm(32 * 48, generator=torch.Generator().manual_seed(42))
 

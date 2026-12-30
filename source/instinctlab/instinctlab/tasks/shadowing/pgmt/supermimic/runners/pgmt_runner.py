@@ -614,9 +614,10 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             dist.broadcast_object_list(needs_initial, src=0, device=self.device)
         if needs_initial[0]:
             self.save(initial)
-        if len(self.replay_buffer) < self.options.collection.initial_steps:
+        initial_steps = getattr(self, "refill_steps", self.options.collection.initial_steps)
+        if len(self.replay_buffer) < initial_steps:
             self._before_iteration(False)
-            self.collect(self.options.collection.initial_steps)
+            self.collect(initial_steps)
 
     def _phases(self):
         phases = [] if self.warmup_complete else [("warmup", self.options.collection.warmup_iterations)]

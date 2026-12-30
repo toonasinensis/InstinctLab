@@ -13,6 +13,44 @@ SCRIPTS = Path(__file__).resolve().parents[4] / "scripts" / "pgmt"
 
 
 class TemporalCliTest(unittest.TestCase):
+    def test_hoi_preflight_chain(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            checkpoint = root / "model_50000.pt"
+            checkpoint.touch()
+            command = [
+                sys.executable,
+                str(SCRIPTS / "d0_matrix.py"),
+                "T6-ONLINE",
+                "--stage",
+                "preflight",
+                "--seed",
+                "42",
+                "--hoi",
+                "r1",
+                "--hoi-from",
+                str(checkpoint),
+                "--logroot",
+                str(root / "dry"),
+            ]
+            first, second = [shlex.split(s) for s in subprocess.check_output(command, text=True).splitlines()]
+            for cmd, stop in ((first, "50060"), (second, "50090")):
+                self.assertIn("--nproc-per-node=4", cmd)
+                self.assertEqual(cmd[cmd.index("--num_envs") + 1], "4096")
+                self.assertEqual(cmd[cmd.index("--max_iterations") + 1], stop)
+                self.assertIn("agent.hoi_preflight=true", cmd)
+                self.assertFalse(any(x.startswith("agent.flat_warmup_updates=") for x in cmd))
+            self.assertIn("agent.hoi_migrate=true", first)
+            self.assertNotIn("agent.hoi_migrate=true", second)
+            self.assertEqual(second[second.index("--checkpoint") + 1], "model_50060.pt")
+            self.assertEqual(
+                Path(second[second.index("--load_run") + 1]), Path(first[first.index("--logroot") + 1]) / "train"
+            )
+            self.assertNotEqual(first[first.index("--logroot") + 1], second[second.index("--logroot") + 1])
+            self.assertFalse((root / "dry").exists())
+
     def test_released_recipes(self):
         recipes = {"T1-EMA": 32, "T6-ONLINE": 48, "T6-EMA": 48, "T4-ONLINE": 52}
         for recipe, frames in recipes.items():

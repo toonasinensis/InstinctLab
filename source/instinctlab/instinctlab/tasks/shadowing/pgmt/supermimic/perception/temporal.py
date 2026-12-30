@@ -26,10 +26,10 @@ LAGS = {
 class TemporalEncoder(nn.Module):
     """Per-exposure input is the last five noisy controller samples, oldest first."""
 
-    def __init__(self, mode, cnn):
+    def __init__(self, mode, cnn, *, depth_mode="v2", blur=True):
         super().__init__()
         self.cnn = cnn
-        self.pre = DepthInput()
+        self.pre = DepthInput(depth_mode=depth_mode, blur=blur)
         self.mode = mode
         nprop = {"tmin": 32, "tpose": 6}.get(mode, 465)
         self.prop = mlp(nprop, (128,), 32) if mode not in ("t0", "t2", "t3", "t5") else None
@@ -116,10 +116,10 @@ class TemporalEncoder(nn.Module):
 
 
 class TemporalModel(nn.Module):
-    def __init__(self, mode):
+    def __init__(self, mode, *, depth_mode="v2", blur=True):
         super().__init__()
         base = Representation(ln=True)
-        self.encoder = TemporalEncoder(mode, base.encoder)
+        self.encoder = TemporalEncoder(mode, base.encoder, depth_mode=depth_mode, blur=blur)
         self.decoder = base.decoder
 
     def forward(self, raw, prop, valid, episode=None):

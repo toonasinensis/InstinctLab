@@ -62,9 +62,11 @@ class D0Config:
 class DepthInput(nn.Module):
     """Z16 with device scale in metres. Replay stores the bounded mm range in signed shorts."""
 
-    def __init__(self, legacy=False):
+    def __init__(self, legacy=False, *, depth_mode="v2", blur=True):
         super().__init__()
         self.legacy = legacy
+        self.depth_mode = depth_mode
+        self.blur = blur
         taps = torch.arange(-1, 2).float().square().mul(-0.5).softmax(0)
         self.register_buffer("kernel", torch.outer(taps, taps)[None, None])
 
@@ -75,9 +77,14 @@ class DepthInput(nn.Module):
         if raw.ndim != 3 or raw.shape[1:] != shape:
             raise ValueError(f"Expected [N,{shape[0]},{shape[1]}] optical depth")
         d = raw.float()[:, None] * scale
-        d = torch.where((d > 0) & torch.isfinite(d), d.clamp_max(2.5), 2.5)
-        blurred = F.conv2d(F.pad(d, (1,) * 4, mode="reflect"), self.kernel)
-        return blurred * 0.4 - 0.5
+        if self.depth_mode == "near":
+            # Local holes map to near. Temporal validity is checked on the unfilled frame.
+            d = torch.nan_to_num(d, nan=0.1).clamp(0.1, 2.5)
+        else:
+            d = torch.where((d > 0) & torch.isfinite(d), d.clamp_max(2.5), 2.5)
+        if self.blur:
+            d = F.conv2d(F.pad(d, (1,) * 4, mode="reflect"), self.kernel)
+        return d * 0.4 - 0.5
 
 
 class _DetachedLatent(nn.Module):

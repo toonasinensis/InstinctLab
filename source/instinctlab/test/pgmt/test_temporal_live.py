@@ -59,9 +59,10 @@ def test_replay():
 def test_paths():
     torch.manual_seed(42)
     n = 3
-    for mode in ("t0", "t1", "tmin", "tpose", "t4", "t6"):
-        cfg = TemporalConfig("C10LN", architecture=mode)
-        encoder = TemporalModel(mode).encoder.eval()
+    cases = [(mode, "v2") for mode in ("t0", "t1", "tmin", "tpose", "t4", "t6")]
+    for mode, depth_mode in cases + [("t1", "near"), ("t6", "near")]:
+        cfg = TemporalConfig("C10LN", architecture=mode, depth_mode=depth_mode)
+        encoder = TemporalModel(mode, depth_mode=depth_mode).encoder.eval()
         live = TemporalInference(torch.nn.Identity(), encoder, cfg)
         memory = empty_memory(cfg, n, "cpu")
         z = torch.zeros(n, 64, dtype=torch.half)
@@ -75,6 +76,9 @@ def test_paths():
         )
         for t in range(22):
             raw = torch.randint(50, 2000, (n, 32, 48), dtype=torch.int16)
+            if depth_mode == "near":
+                raw[1, :5] = 0
+                raw[2] = 2500
             if t == 5:
                 raw[0] = 0
             if t == 12:

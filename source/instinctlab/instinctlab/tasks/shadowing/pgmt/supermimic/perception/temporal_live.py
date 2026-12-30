@@ -15,9 +15,26 @@ class TemporalConfig(D0Config):
     architecture: str = "t1"
     source: str = "ema"
     frames: int = 52
+    depth_mode: str = "v2"  # Released checkpoints omit this field. New HOI jobs explicitly select near.
+    hoi: str = "disabled"
+
+    @property
+    def blur(self):
+        return self.hoi == "disabled"
 
     def __post_init__(self):
         super().__post_init__()
+        if self.hoi != "disabled":
+            from .hoi_depth import MASK_RATE
+
+            if self.hoi not in MASK_RATE or (self.depth_mode, self.architecture, self.source) != (
+                "near",
+                "t6",
+                "online",
+            ):
+                raise ValueError("HOI requires a known arm with near and T6-Online")
+        if self.depth_mode not in ("near", "v2"):
+            raise ValueError(f"Unknown temporal depth mode: {self.depth_mode}")
         if self.variant != "C10LN" or self.architecture not in (
             "t0",
             "t1",
@@ -104,6 +121,8 @@ class TemporalInference(D0Inference):
             raw = raw[:, 2:-2, 8:-8]
         if raw.dtype != torch.int16 or scale != 0.001:
             mm = raw.float() * (1000 * scale)
+            if self.cfg.depth_mode == "near":
+                mm = torch.nan_to_num(mm, nan=0.0, posinf=2500.0, neginf=0.0)
             raw = torch.where(torch.isfinite(mm), mm.clamp(0, 2500).round(), 0).short()
         prop = unpack_terms(history[:, :930], (3, 3, 29, 29, 29), 10)[:, -5:]
         self.held[ids], self.memory[ids] = advance(self.cfg, self.encoder, raw, prop, self.memory[ids], self.held[ids])
@@ -140,7 +159,8 @@ class TemporalInference(D0Inference):
     @classmethod
     def load(cls, policy, saved, device, native, weights):
         cfg = TemporalConfig(**saved["supermimic"]["contract"]["depth"])
-        encoder = TemporalModel(cfg.architecture).encoder.to(device).eval().requires_grad_(False)
+        model = TemporalModel(cfg.architecture, depth_mode=cfg.depth_mode, blur=cfg.blur)
+        encoder = model.encoder.to(device).eval().requires_grad_(False)
         if weights == "online":
             state = {
                 k.removeprefix("encoder."): v for k, v in saved["depth"]["online"].items() if k.startswith("encoder.")
@@ -158,6 +178,8 @@ class TemporalInference(D0Inference):
                 c.robot.joint_names,
                 c.terrain.mesh,
                 device,
+                depth_mode=cfg.depth_mode,
+                exclude_mount=cfg.hoi != "disabled",
             )
         return cls(policy, encoder, cfg, native, renderer).eval()
 
