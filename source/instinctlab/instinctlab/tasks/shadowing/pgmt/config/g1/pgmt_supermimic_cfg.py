@@ -190,6 +190,7 @@ class Height187SamplingCfg(G1PGMTSuperMimicCfg):
                         execution[name] = value
                         explicit.add(key)
 
+        compact_replay = self.execution_profile == "p2_cluster4_24g"
         self.execution_profile = _PROFILE_ALIASES.get(self.execution_profile, self.execution_profile)
         if self.execution_profile not in ("base", "p1", "p2a"):
             raise ValueError(f"Unknown Height187 execution_profile {self.execution_profile}")
@@ -202,7 +203,8 @@ class Height187SamplingCfg(G1PGMTSuperMimicCfg):
             foot_patch = self.supermimic["dynamics"]["foot_patch"]
             # A10/A50 predict a visual latent in a separate joint transition.
             # Its trunk and foot input do not use the physical-only rollout path.
-            depth_variant = getattr(self, "depth", {}).get("variant", "")
+            depth = getattr(self, "depth", {})
+            depth_variant = depth.get("variant", "")
             joint_wm = depth_variant.startswith("A")
             for name, value in dict(
                 compact_references=True,
@@ -230,6 +232,23 @@ class Height187SamplingCfg(G1PGMTSuperMimicCfg):
             default("reuse_wm_weights", mixed_wm and not joint_wm)
             default("fused_frozen_wm", execution["reuse_wm_weights"])
             if self.execution_profile == "p2a":
+                # Limit temporal defaults to the measured encoder, source and camera history.
+                temporal = (depth.get("architecture"), depth.get("source"), depth.get("frames")) in {
+                    ("t1", "ema", 32),
+                    ("t4", "online", 52),
+                    ("t6", "online", 48),
+                }
+                if resume_path is None and (not depth or temporal):
+                    if "agent.compact_foot_field" not in explicit:
+                        self.compact_foot_field = foot_patch
+                    if (compact_replay or temporal) and "agent.deduplicate_replay" not in explicit:
+                        last = env_cfg.observations.policy.last_action
+                        self.deduplicate_replay = (
+                            not self.store_replay_diagnostics
+                            and last.noise is None
+                            and last.clip is None
+                            and last.scale is None
+                        )
                 if "env.scene.motion_reference.motion_buffers.LAFAN.load_chunk_frames" not in explicit:
                     env_cfg.scene.motion_reference.motion_buffers["LAFAN"].load_chunk_frames = 65536
                 default("skip_terminal_history", True)

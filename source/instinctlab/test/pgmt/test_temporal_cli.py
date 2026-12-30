@@ -22,6 +22,12 @@ class TemporalCliTest(unittest.TestCase):
         self.assertEqual(args(), args("--execution-profile", "p2a"))
         self.assertIn("agent.execution_profile=p2a", args())
         self.assertIn("agent.single_stream_survival=true", args("--single-stream"))
+        for profile in ("p2a", "p2_cluster1_48g", "p2_cluster4_24g"):
+            self.assertFalse(
+                any(x.startswith("agent.single_stream_survival=") for x in args("--execution-profile", profile))
+            )
+        for profile in ("base", "p1", "cluster4_24g"):
+            self.assertIn("agent.single_stream_survival=true", args("--execution-profile", profile))
         resume = ["--resume-preflight", "old/train/model_60.pt"]
         resumed = args(*resume)
         self.assertIn("--resume", resumed)
@@ -80,6 +86,7 @@ class TemporalCliTest(unittest.TestCase):
                 self.assertIn(f"agent.depth.architecture={mode}", args)
                 self.assertIn(f"agent.depth.frames={frames}", args)
                 self.assertIn(f"agent.depth.source={source}", args)
+                self.assertEqual("agent.single_stream_survival=true" in args, recipe == "T6-EMA")
 
     def test_capture_accepts_protocol_weight_selection(self):
         cli = "instinctlab.tasks.shadowing.pgmt.supermimic.evaluation.protocol.__main__"

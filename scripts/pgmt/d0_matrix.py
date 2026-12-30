@@ -236,7 +236,12 @@ def main():
         cmd.append("agent.supermimic.execution.wm_recompute=false")
     if args.fp32_foot or not args.resume_preflight:
         cmd.append(f"agent.compact_foot_field={str(not args.fp32_foot).lower()}")
-    if args.single_stream is not None or not args.resume_preflight:
+    use_profile_stream = args.experiment in ("T1-EMA", "T4-ONLINE", "T6-ONLINE") and profile in (
+        "p2a",
+        "p2_cluster1_48g",
+        "p2_cluster4_24g",
+    )
+    if args.single_stream is not None or (not args.resume_preflight and not use_profile_stream):
         cmd.append(f"agent.single_stream_survival={str(args.single_stream is not False).lower()}")
     if args.deduplicate_replay is not None:
         cmd.append(f"agent.deduplicate_replay={str(args.deduplicate_replay).lower()}")

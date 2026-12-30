@@ -12,6 +12,25 @@ from instinctlab.utils.instinct_rl_cli import resolve_train_cfg
 
 
 class DepthExecutionTests(unittest.TestCase):
+    def test_temporal_memory_defaults(self):
+        task = "Instinct-PGMT-SuperMimicD0Temporal-G1-Newton-v0"
+        for architecture, source, frames in (("t1", "ema", 32), ("t4", "online", 52), ("t6", "online", 48)):
+            flags = [
+                f"agent.depth.architecture={architecture}",
+                f"agent.depth.source={source}",
+                f"agent.depth.frames={frames}",
+            ]
+            for profile in ("base", "p1", "p2a", "p2_cluster1_48g", "p2_cluster4_24g"):
+                _, cfg = resolve_train_cfg(task, flags + [f"agent.execution_profile={profile}"])
+                self.assertEqual(cfg.compact_foot_field, profile.startswith("p2"))
+                self.assertEqual(cfg.deduplicate_replay, profile.startswith("p2"))
+                self.assertFalse(cfg.single_stream_survival)
+            for option in ("agent.store_replay_diagnostics=true", "env.observations.policy.last_action.scale=0.5"):
+                _, cfg = resolve_train_cfg(task, flags + [option])
+                self.assertFalse(cfg.deduplicate_replay)
+        _, control = resolve_train_cfg(task, ["agent.depth.architecture=t6", "agent.depth.frames=48"])
+        self.assertFalse(control.deduplicate_replay)
+
     def test_replay_and_survival_switches_do_not_change_temporal_budgets(self):
         task = "Instinct-PGMT-SuperMimicD0Temporal-G1-Newton-v0"
         for architecture, source, frames in (("t1", "ema", 32), ("t4", "online", 52), ("t6", "online", 48)):

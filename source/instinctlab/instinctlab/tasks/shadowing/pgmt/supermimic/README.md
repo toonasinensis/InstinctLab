@@ -212,7 +212,18 @@ sampling and optimizer budgets. P2-A also batches motion reads, caches spawn
 bounds and overlaps start selection with an already captured world-model update.
 Depth joins that update before the camera grouping collective. It never reuses
 Height187 scan features for actor input.
-Start on idle cards. On a memory-constrained worker add
+Fresh Height187 P2-A runs use the Depth launcher's compact 1 cm foot raster.
+It stores WM ground heights in 0.25 mm units. The actor scan and Newton terrain
+keep their original representation. Use `agent.compact_foot_field=false` for
+the FP32 raster. Keep the original raster when resuming.
+
+On 48 GB cards use `p2a` or `p2_cluster1_48g`. On 24 GB cards add
+`agent.execution_profile=p2_cluster4_24g` to also enable replay deduplication
+for standard Height187 observations. Both retain 500 steps per environment
+and concurrent survival replay. See the [temporal Depth defaults](TEMPORAL_DEPTH.md#execution-profiles)
+for T1-EMA, T4-ONLINE and T6-ONLINE.
+
+Start on idle cards. If memory is still tight, add
 `agent.supermimic.execution.actor_recompute=true` first, then
 `agent.supermimic.execution.wm_recompute=true` if needed. Larger motion banks,
 extra replay diagnostics and other workloads can change peak device memory.

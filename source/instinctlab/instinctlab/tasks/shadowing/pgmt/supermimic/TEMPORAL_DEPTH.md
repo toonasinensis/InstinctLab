@@ -68,10 +68,29 @@ start cold on resume.
 
 New runs default to `p2a` on both clusters. Select `--execution-profile p1`
 for P0 and P1 only. To reproduce the release settings with WM recomputation
-use `--execution-profile base`. All three retain the compact foot raster and
-single-stream survival by default. The [old cluster names](README.md#height187-and-d0-execution-options)
+use `--execution-profile base`. All three retain the compact foot raster.
+The [old cluster names](README.md#height187-and-d0-execution-options)
 still work. The launcher keeps the original directory name for `base` and
 appends the selected profile for optimized runs.
+
+Fresh P2-A runs of T1-EMA (32 frames), T4-ONLINE (52 frames) and T6-ONLINE
+(48 frames) share the previous action with the raw last-action observation
+and keep only the reward history needed for logging. The replay still holds
+500 steps per environment. Full replay diagnostics or a transformed last-action
+observation disable automatic deduplication.
+Survival runs on an auxiliary CUDA stream alongside the actor. This overlap
+uses some of the memory saved by deduplication. Other Depth recipes and
+the `base` and `p1` launcher profiles keep single-stream survival.
+
+| P2-A comparison | Extra launcher options |
+| --- | --- |
+| Previous P2-A launch settings | `--no-deduplicate-replay --single-stream` |
+| Replay deduplication only | `--deduplicate-replay --single-stream` |
+| Concurrent survival only | `--no-deduplicate-replay --no-single-stream` |
+| Both | `--deduplicate-replay --no-single-stream` |
+
+Use a different log root for each comparison. The stream and replay switches
+do not change the run directory name.
 
 ```sh
 python scripts/pgmt/d0_matrix.py T1-EMA --stage preflight --seed 42 --logroot "$PGMT_OUTPUT_ROOT"
@@ -79,7 +98,7 @@ python scripts/pgmt/d0_matrix.py T6-ONLINE --stage preflight --seed 42 --logroot
 ```
 
 With `--resume-preflight /path/to/train/model_60.pt`, omit the profile to
-inherit the saved execution flags and foot raster. The launcher uses a
+inherit the saved execution flags, replay mode, survival stream and foot raster. The launcher uses a
 separate `-resume` output directory. Keep the checkpoint's `params` directory.
 
 Append `--execute` to train. The original frame capacities, 10 Hz camera,

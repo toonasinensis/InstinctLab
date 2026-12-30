@@ -22,6 +22,32 @@ class ResumeExecutionTests(unittest.TestCase):
         params.mkdir(exist_ok=True)
         (params / "agent.yaml").write_text(yaml.safe_dump(settings))
 
+    def test_height_memory_defaults_only_for_fresh_p2a(self):
+        for profile in ("p2a", "p2_cluster1_48g", "p2_cluster4_24g", "p1", "base"):
+            _, cfg = resolve_train_cfg(self.height, ["agent.execution_profile=" + profile])
+            enabled = profile.startswith("p2")
+            self.assertEqual(cfg.compact_foot_field, enabled)
+            self.assertEqual(cfg.deduplicate_replay, profile == "p2_cluster4_24g")
+            self.assertFalse(cfg.single_stream_survival)
+            self.assertEqual(cfg.supermimic["collection"]["replay_steps"], 500)
+        small = "agent.execution_profile=p2_cluster4_24g"
+        _, cfg = resolve_train_cfg(
+            self.height, [small, "agent.compact_foot_field=false", "agent.deduplicate_replay=false"]
+        )
+        self.assertFalse(cfg.compact_foot_field or cfg.deduplicate_replay)
+        _, cfg = resolve_train_cfg(self.height, [small, "agent.store_replay_diagnostics=true"])
+        self.assertFalse(cfg.deduplicate_replay)
+        _, cfg = resolve_train_cfg(self.height, [small, "env.observations.policy.last_action.scale=0.5"])
+        self.assertFalse(cfg.deduplicate_replay)
+        _, cfg = resolve_train_cfg(self.depth, [small])
+        self.assertFalse(cfg.compact_foot_field or cfg.single_stream_survival or cfg.deduplicate_replay)
+        self.save_agent(execution_profile="p2a", supermimic={"execution": {}})
+        _, cfg = resolve_train_cfg(self.height, [], resume_path=self.checkpoint)
+        self.assertFalse(cfg.compact_foot_field or cfg.single_stream_survival or cfg.deduplicate_replay)
+        self.save_agent(execution_profile="p2a", supermimic={"execution": {}}, deduplicate_replay=True)
+        _, cfg = resolve_train_cfg(self.height, [], resume_path=self.checkpoint)
+        self.assertTrue(cfg.deduplicate_replay)
+
     def test_temporal_resume_keeps_old_single_stream_and_replay(self):
         self.save_agent(
             execution_profile="p2a", supermimic={"execution": {}}, compact_foot_field=True, single_stream_survival=True
