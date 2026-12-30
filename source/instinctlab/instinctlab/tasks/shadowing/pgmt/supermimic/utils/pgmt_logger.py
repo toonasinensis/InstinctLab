@@ -20,6 +20,7 @@ class PGMTLogger(Logger):
         self.env, self.native, self.command = env, env.unwrapped, mdp.command
         self.rewards, self.foot_rewards, self.analytic_foot = mdp.rewards, foot_rewards, analytic_foot
         self.log_root, self.writer, self.stream = log_root, None, None
+        self.recent_rewards = None
         self.term_groups = dict(
             base19=tuple(self.rewards.terms), contact4=tuple("contact/" + key for key in foot_rewards.names)
         )
@@ -93,10 +94,15 @@ class PGMTLogger(Logger):
 
     def metrics(self, replay, last_steps, imagined_means):
         rows = replay.rows(torch.arange(len(replay) - last_steps, len(replay), device=self.device))
-        rewards = [replay.data[key][rows] for key in ("native_reward", "native_foot_reward")]
-        if self.analytic_foot is not None:
-            rewards.append(replay.data["native_analytic_reward"][rows])
-        result = self.reward_metrics("RealReward", torch.cat(rewards, -1).mean((0, 1)))
+        if self.recent_rewards is not None:
+            # The transition observer already concatenated these terms in the same order.
+            rewards = torch.stack(list(self.recent_rewards)[-last_steps:])
+        else:
+            parts = [replay.data[key][rows] for key in ("native_reward", "native_foot_reward")]
+            if self.analytic_foot is not None:
+                parts.append(replay.data["native_analytic_reward"][rows])
+            rewards = torch.cat(parts, -1)
+        result = self.reward_metrics("RealReward", rewards.mean((0, 1)))
         result.update(self.reward_metrics("ImaginedReward", imagined_means))
         result.update(self.episode_rewards.take())
         result["Contact/scale"] = float(self.foot_rewards.scale)

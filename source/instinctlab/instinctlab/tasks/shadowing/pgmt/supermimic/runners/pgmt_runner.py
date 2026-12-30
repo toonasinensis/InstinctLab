@@ -1,9 +1,11 @@
 """IsaacLab/Newton task specialization of the copied SuperMimic runner."""
 
 import copy
+import math
 import os
 import torch
 import torch.distributed as dist
+from collections import deque
 from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
@@ -145,6 +147,9 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
                 if hasattr(update, "synchronize_on_replay"):
                     update.synchronize_on_replay = False
         self.replay_buffer.store_diagnostics = train_cfg.get("store_replay_diagnostics", True)
+        if train_cfg.get("deduplicate_replay") and not self.replay_buffer.store_diagnostics:
+            self.replay_buffer.deduplicate = True
+            self.logger.recent_rewards = deque(maxlen=math.ceil(self.options.collection.steps_per_update))
         self.ids = torch.arange(env.num_envs, device=self.device)
         self.delayed = (
             self.validation_type(self.world_model_learner, self.rank)
@@ -429,6 +434,8 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             dt,
             compact=self.options.execution.compact_references and not self.replay_buffer.store_diagnostics,
         )
+        if self.replay_buffer.deduplicate:
+            self.logger.recent_rewards.append(terms)
         self.logger.episode_rewards.add(terms, self.env.unwrapped.reset_buf.bool())
         sampler = self.command.return_sampler
         if sampler is not None:

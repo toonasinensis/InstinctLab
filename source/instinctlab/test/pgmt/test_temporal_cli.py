@@ -21,12 +21,21 @@ class TemporalCliTest(unittest.TestCase):
 
         self.assertEqual(args(), args("--execution-profile", "p2a"))
         self.assertIn("agent.execution_profile=p2a", args())
+        self.assertIn("agent.single_stream_survival=true", args("--single-stream"))
         resume = ["--resume-preflight", "old/train/model_60.pt"]
         resumed = args(*resume)
         self.assertIn("--resume", resumed)
-        for field in ("execution_profile", "supermimic.execution", "single_stream_survival", "compact_foot_field"):
+        for field in (
+            "execution_profile",
+            "supermimic.execution",
+            "single_stream_survival",
+            "compact_foot_field",
+            "deduplicate_replay",
+        ):
             self.assertFalse(any(x.startswith(f"agent.{field}") for x in resumed))
-        custom = args(*resume, "--fp32-foot", "--no-single-stream", "--no-recompute")
+        custom = args(*resume, "--fp32-foot", "--no-single-stream", "--no-recompute", "--deduplicate-replay")
+        self.assertIn("agent.deduplicate_replay=true", custom)
+        self.assertIn("agent.deduplicate_replay=false", args("--no-deduplicate-replay"))
         self.assertIn("agent.single_stream_survival=false", custom)
         self.assertIn("agent.compact_foot_field=false", custom)
         self.assertIn("agent.supermimic.execution.wm_recompute=false", custom)

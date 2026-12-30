@@ -164,6 +164,7 @@ class Height187SamplingCfg(G1PGMTSuperMimicCfg):
 
     compact_foot_field: bool = False
     single_stream_survival: bool = False
+    deduplicate_replay: bool = False
     sampling_recipe: str = "gpu6"
     execution_profile: str = "p2a"
     supermimic: dict = asdict(height187_recipe(window_clip_grouping="direction"))
@@ -178,7 +179,7 @@ class Height187SamplingCfg(G1PGMTSuperMimicCfg):
         execution = self.supermimic["execution"]
         if resume_path is not None:
             profile, saved, agent = _saved_execution(resume_path)
-            for key in ("compact_foot_field", "single_stream_survival"):
+            for key in ("compact_foot_field", "single_stream_survival", "deduplicate_replay"):
                 if key in agent and f"agent.{key}" not in explicit:
                     setattr(self, key, agent[key])
             if "agent.execution_profile" not in explicit:

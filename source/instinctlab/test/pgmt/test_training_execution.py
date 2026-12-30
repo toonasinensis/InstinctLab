@@ -15,6 +15,74 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.utils.pgmt_mdp import PGMTMDP, 
 
 
 class TrainingExecutionTests(unittest.TestCase):
+    def test_recent_rewards_match_detailed_replay_after_wrap(self):
+        from collections import deque
+
+        from instinctlab.tasks.shadowing.pgmt.supermimic.utils.pgmt_logger import PGMTLogger
+
+        replay = PGMTReplayBuffer(5, 2)
+        recent = deque(maxlen=3)
+        xyz = torch.zeros(4, 3)
+        logger = SimpleNamespace(
+            device="cpu",
+            native=SimpleNamespace(scene=SimpleNamespace(env_origins=xyz), extras={}),
+            command=SimpleNamespace(
+                robot_anchor_pos_w=xyz,
+                cfg=SimpleNamespace(off_platform_half_width=1.0),
+                terrain=SimpleNamespace(level=xyz[:, 0], column_names=[]),
+            ),
+            episode_rewards=SimpleNamespace(take=dict),
+            foot_rewards=SimpleNamespace(scale=1.0),
+            reward_metrics=lambda label, values: {label: values.tolist()},
+            analytic_foot=True,
+        )
+        for step in range(11):
+            terms = torch.arange(100).reshape(4, 25).float() * (step + 0.1)
+            recent.append(terms)
+            replay.insert(
+                dict(
+                    state=xyz,
+                    done=torch.zeros(4, dtype=torch.bool),
+                    native_reward=terms[:, :19],
+                    native_foot_reward=terms[:, 19:23],
+                    native_analytic_reward=terms[:, 23:],
+                )
+            )
+            if step >= 2:
+                steps = 2 + step % 2
+                logger.recent_rewards = None
+                expected = PGMTLogger.metrics(logger, replay, steps, terms[0])
+                logger.recent_rewards = recent
+                self.assertEqual(PGMTLogger.metrics(logger, replay, steps, terms[0]), expected)
+
+    def test_deduplication_preserves_sequences_across_resets_and_wrap(self):
+        ids = torch.arange(4)
+        dense, compact = PGMTReplayBuffer(5, 3), PGMTReplayBuffer(5, 3)
+        dense.store_diagnostics = compact.store_diagnostics = False
+        compact.deduplicate = True
+        for step in range(12):
+            history = torch.arange(72).reshape(4, 3, 6).float() + step
+            record = dict(
+                state=history[:, -1],
+                next_state=history[:, -1] + 1,
+                episode_step=(ids + step) % 4,
+                done=(ids + step) % 4 == 3,
+                history=history,
+                previous_action=history[:, -1, -2:].clone(),
+                native_reward=torch.zeros(4, 19),
+            )
+            for replay in (dense, compact):
+                replay.insert(record)
+            expected = dense.sequences(ids, len(dense), None, ages=torch.zeros_like(ids))
+            actual = compact.sequences(ids, len(compact), None, ages=torch.zeros_like(ids))
+            expected.pop("native_reward")
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        self.assertNotIn("previous_action", compact._storage.keys())
+        self.assertIn("next_state", compact._storage.keys())
+        record["previous_action"].add_(1)
+        with self.assertRaisesRegex(RuntimeError, "exact last_action"):
+            compact.insert(record)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA graph requires a GPU")
     def test_visual_graph_never_lends_its_private_pool(self):
         from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_learner_utils import CapturedUpdate

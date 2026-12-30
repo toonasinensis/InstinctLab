@@ -22,6 +22,19 @@ class ResumeExecutionTests(unittest.TestCase):
         params.mkdir(exist_ok=True)
         (params / "agent.yaml").write_text(yaml.safe_dump(settings))
 
+    def test_temporal_resume_keeps_old_single_stream_and_replay(self):
+        self.save_agent(
+            execution_profile="p2a", supermimic={"execution": {}}, compact_foot_field=True, single_stream_survival=True
+        )
+        flags = ["agent.depth.frames=32"]
+        _, cfg = resolve_train_cfg(self.depth, flags, resume_path=self.checkpoint)
+        self.assertTrue(cfg.single_stream_survival and cfg.compact_foot_field)
+        self.assertFalse(cfg.deduplicate_replay)
+        flags.extend(["agent.single_stream_survival=false", "agent.deduplicate_replay=true"])
+        _, cfg = resolve_train_cfg(self.depth, flags, resume_path=self.checkpoint)
+        self.assertFalse(cfg.single_stream_survival)
+        self.assertTrue(cfg.deduplicate_replay)
+
     def test_before_profiles_preserves_base_and_recomputation(self):
         self.save_agent(
             supermimic={"execution": {"wm_bf16": True, "actor_recompute": True, "wm_recompute": True}},

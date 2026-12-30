@@ -192,7 +192,13 @@ def main():
         "--single-stream",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Serialize sparse survival on the actor stream (default for new runs)",
+        help="Run survival on the actor stream. Use --no-single-stream to overlap it with the actor.",
+    )
+    parser.add_argument(
+        "--deduplicate-replay",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Share the last action and retain only recent reward rows without reducing replay capacity.",
     )
     args = parser.parse_args()
     if args.stage == "long" and args.seed is None:
@@ -232,6 +238,8 @@ def main():
         cmd.append(f"agent.compact_foot_field={str(not args.fp32_foot).lower()}")
     if args.single_stream is not None or not args.resume_preflight:
         cmd.append(f"agent.single_stream_survival={str(args.single_stream is not False).lower()}")
+    if args.deduplicate_replay is not None:
+        cmd.append(f"agent.deduplicate_replay={str(args.deduplicate_replay).lower()}")
     env = os.environ.copy()
     alloc = "PYTORCH_ALLOC_CONF" if "PYTORCH_ALLOC_CONF" in env else "PYTORCH_CUDA_ALLOC_CONF"
     if "expandable_segments" not in env.get(alloc, ""):

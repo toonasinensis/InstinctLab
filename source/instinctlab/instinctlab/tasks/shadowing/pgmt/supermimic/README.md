@@ -254,6 +254,9 @@ independently of the batch size, horizon and number of optimizer steps.
 - `agent.store_replay_diagnostics=false` omits historical reference windows and
   collection noise kept for debugging. Training reconstructs the reference from
   motion IDs, frame indices and placement. Enable it to inspect the raw samples.
+- `agent.deduplicate_replay=true` shares the previous action with the identical
+  last-action slice of current proprioception. Only the recent reward rows needed
+  for logging are retained. Use `false` with modified last-action observations.
 - `agent.tune_newton_mesh=true` schedules more independent mesh queries on compatible
   Newton backends before graph capture. Contact capacity and solver settings stay fixed.
 - `agent.tune_newton_contacts=true` increases parallelism for mesh contact

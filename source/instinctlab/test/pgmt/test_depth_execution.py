@@ -12,6 +12,34 @@ from instinctlab.utils.instinct_rl_cli import resolve_train_cfg
 
 
 class DepthExecutionTests(unittest.TestCase):
+    def test_replay_and_survival_switches_do_not_change_temporal_budgets(self):
+        task = "Instinct-PGMT-SuperMimicD0Temporal-G1-Newton-v0"
+        for architecture, source, frames in (("t1", "ema", 32), ("t4", "online", 52), ("t6", "online", 48)):
+            flags = [
+                f"agent.depth.architecture={architecture}",
+                f"agent.depth.source={source}",
+                f"agent.depth.frames={frames}",
+                "agent.compact_foot_field=true",
+            ]
+            _, baseline = resolve_train_cfg(task, flags + ["agent.execution_profile=base"])
+            for profile in ("p2_cluster1_48g", "p2_cluster4_24g"):
+                for deduplicate, single in ((False, True), (True, True), (False, False), (True, False)):
+                    _, cfg = resolve_train_cfg(
+                        task,
+                        flags
+                        + [
+                            f"agent.execution_profile={profile}",
+                            f"agent.deduplicate_replay={str(deduplicate).lower()}",
+                            f"agent.single_stream_survival={str(single).lower()}",
+                        ],
+                    )
+                    self.assertEqual(cfg.deduplicate_replay, deduplicate)
+                    self.assertEqual(cfg.single_stream_survival, single)
+                    self.assertEqual(cfg.depth, baseline.depth)
+                    self.assertEqual(cfg.supermimic["collection"]["replay_steps"], 500)
+                    for name in baseline.supermimic.keys() - {"execution"}:
+                        self.assertEqual(cfg.supermimic[name], baseline.supermimic[name])
+
     def test_temporal_profiles_preserve_data_and_update_budgets(self):
         task = "Instinct-PGMT-SuperMimicD0Temporal-G1-Newton-v0"
         for architecture, source, frames in (("t1", "ema", 32), ("t6", "online", 48), ("t4", "online", 52)):

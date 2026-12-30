@@ -14,10 +14,20 @@ class PGMTReplayBuffer(ReplayBuffer):
     # The runner regenerates reference targets from motion IDs, frames and placement.
     # PGMT uses previous_action for learning. prev_action is the native runner's copy.
     diagnostic_fields = frozenset(("previous_ref_velocity", "prev_action", "action_noise", "motion_time"))
+    # Consumed before replay by the reward observer and return sampler.
+    collection_fields = (
+        "native_reward",
+        "native_foot_reward",
+        "native_analytic_reward",
+        "ref_level",
+        "ref_family",
+        "next_support",
+    )
 
     def __init__(self, capacity, history_length):
         self.history_length = history_length
         self.store_diagnostics = True
+        self.deduplicate = False
         self.capacity = capacity
         self._storage = None
         self._time_major = {}
@@ -61,14 +71,28 @@ class PGMTReplayBuffer(ReplayBuffer):
                 oldest = self.histories(torch.zeros_like(ids), ids)
                 assert self.history_prefix is not None
                 self.history_prefix.copy_(oldest[:, 1:])
+        if self.deduplicate:
+            for key in self.collection_fields:
+                record.pop(key, None)
+            # Raw PGMT proprio ends in the unscaled last action, including resets.
+            previous = record.pop("previous_action")
+            width = previous.shape[-1]
+            actual = record["proprio"][:, -width:]
+            torch._assert_async(
+                (actual.view(torch.int32) == previous.view(torch.int32)).all(),
+                "Replay requires an exact last_action match. Disable deduplicate_replay for modified observations.",
+            )
         record["terminated"] = record.get("failure", record["done"])
         record["truncated"] = record["done"] & ~record["terminated"]
         if self._storage is None:
+            state = record["state"]
             schema = {key: FieldSpec(dim=tuple(value.shape[1:]), dtype=value.dtype) for key, value in record.items()}
             with torch.inference_mode(False):
-                super().__init__(schema, self.capacity, record["state"].shape[0], str(record["state"].device))
+                super().__init__(schema, self.capacity, state.shape[0], str(state.device))
                 # ReplayBuffer writes the same storage in place, including on ring wrap.
                 self._time_major = {key: value.transpose(0, 1) for key, value in self._storage.items()}
+                if self.deduplicate:
+                    self._time_major["previous_action"] = self._time_major["proprio"][..., -width:]
         super().insert(TensorDict(record, batch_size=[self.num_envs]))
         self.added = min(self.added + 1, self.size)
 
