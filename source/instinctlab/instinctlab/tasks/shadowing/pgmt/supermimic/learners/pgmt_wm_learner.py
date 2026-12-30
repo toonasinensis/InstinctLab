@@ -9,7 +9,13 @@ from tensordict import TensorDict
 from torch.nn import functional as F
 from typing import TypedDict
 
-from instinctlab.tasks.shadowing.pgmt.supermimic.distributed import DDP_CAPTURE_WARMUP, distributed_objective
+from instinctlab.tasks.shadowing.pgmt.supermimic.distributed import (
+    DDP_CAPTURE_WARMUP,
+    distributed_objective,
+    overlap_wm_bf16,
+    reduce_wm_bf16,
+    world_size,
+)
 from instinctlab.tasks.shadowing.pgmt.supermimic.learners.pgmt_learner_utils import (
     CapturedUpdate,
     compile_function,
@@ -21,7 +27,7 @@ from instinctlab.tasks.shadowing.pgmt.supermimic.learners.wm_learner import (
 from instinctlab.tasks.shadowing.pgmt.tensor_math import yaw_angle
 
 from .learner_utils import _capture_stream_and_pool
-from .pgmt_learner_utils import build_optimizers, hidden_matrices, optimize
+from .pgmt_learner_utils import CapturableMuon, build_optimizers, hidden_matrices, optimize
 
 
 class Prediction(TypedDict):
@@ -98,12 +104,25 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner, PGMTRollout):
         self.optimizer_cfg, self.execution = optimizer_cfg, execution
         super().__init__(dynamics, dynamics.representation, cfg, device=str(context.device))
         self.optimizer = self.optimizers[0]
+        if (
+            execution.wm_symmetric_muon
+            and context.is_cuda
+            and torch.cuda.get_device_capability(context.device) == (8, 9)
+        ):
+            for optimizer in self.optimizer.optimizers:
+                if isinstance(optimizer, CapturableMuon):
+                    optimizer.symmetric_products = True
         capture_stream = None
         if execution.distributed_wm_cuda_graph:
             capture_stream, _ = _capture_stream_and_pool(next(dynamics.parameters()).device)
         self.loss_forward = distributed_objective(
             dynamics, compile_function(self.loss, execution.compile != "none"), capture_stream=capture_stream
         )
+        if execution.wm_reduce_bf16 and world_size() > 1:
+            if execution.overlap_wm_buckets:
+                self.loss_forward.register_comm_hook((world_size(), []), overlap_wm_bf16)
+            else:
+                self.loss_forward.register_comm_hook(world_size(), reduce_wm_bf16)
         self.updates = 0
         self.frozen_validation = None
 
@@ -174,6 +193,15 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner, PGMTRollout):
     @torch.no_grad()
     def update_normalization(self, replay, env_ids, *, input_ema=False, freeze_inputs=False):
         model, rep = self.dynamics, self.dynamics.representation
+        if freeze_inputs and model.execution.stream_updates:
+            # A frozen input EMA alone is insufficient: the target moments
+            # have independent counters and may still need new transitions.
+            stopped = model.delta_norm.count >= model.delta_norm.max_count
+            if model.error_norm is not None:
+                stopped = stopped & (model.error_norm.count >= model.error_norm.max_count)
+            if stopped:
+                replay.added = 0
+                return 0
         ids = self.cfg.training_ids(env_ids)
         inputs, deltas, errors = [], [], []
         ages = torch.arange(len(replay) - replay.added, len(replay), device=ids.device)
@@ -189,6 +217,9 @@ class PGMTWorldModelLearner(SuperMimicWorldModelLearner, PGMTRollout):
                 data["state"][:, rep.layout.state["position"]],
                 yaw_angle(data["state"][:, rep.layout.state["rotation"]]),
             )
+            if model.execution.stream_updates:
+                # Boolean gathers would each need their own nonzero and wait.
+                valid = valid.nonzero(as_tuple=True)[0]
             if not freeze_inputs:
                 features = model.inputs(
                     data["state"], data["action"], data["previous_action"], heights, self.context[selected]

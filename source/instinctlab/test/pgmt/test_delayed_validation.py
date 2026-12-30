@@ -95,6 +95,29 @@ class TestDelayed(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No held-out"):
             learner.sample(self.replay, ids, torch.Generator(), validation=True)
 
+    def test_frozen_inputs_do_not_short_circuit_unfinished_target_moments(self):
+        learner = object.__new__(PGMTWorldModelLearner)
+        learner.dynamics, learner.context = self.model, torch.zeros(4, 2)
+        learner.cfg = WorldModelLearnerCfg(wm_holdout=False, horizon=1)
+        self.model.execution = ExecutionCfg(stream_updates=True)
+        self.model.delta_norm.max_count = 4
+        self.model.error_norm.max_count = 8
+        ids = torch.arange(4)
+        for count in (4, 8):
+            self.add()
+            self.assertEqual(learner.update_normalization(self.replay, ids, freeze_inputs=True), 0)
+            self.assertEqual(self.model.delta_norm.count, 4)
+            self.assertEqual(self.model.error_norm.count, count)
+        self.add()
+        with patch.object(self.model.terrain, "local", side_effect=AssertionError("unneeded terrain query")):
+            self.assertEqual(learner.update_normalization(self.replay, ids, freeze_inputs=True), 0)
+        self.assertEqual(self.replay.added, 0)
+        # Restoring an earlier checkpoint must re-enable unfinished moments.
+        self.model.delta_norm.count.zero_()
+        self.add()
+        learner.update_normalization(self.replay, ids, freeze_inputs=True)
+        self.assertEqual(self.model.delta_norm.count, 4)
+
     def test_snapshot_wrap_terminal_and_allreduce(self):
         for _ in range(5):
             self.add(elevation=7.0)

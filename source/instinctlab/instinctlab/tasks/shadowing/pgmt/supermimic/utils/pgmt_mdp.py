@@ -15,32 +15,34 @@ from ..layouts import TensorLayout
 from ..pgmt_sim_context import ordinary
 
 
-class _CollectionKinematics:
-    """One independent, fixed-size FK graph for real pre-reset rewards.
+class CollectionGraph:
+    """Independent, fixed-size inference graph for one collection operation.
 
     The learner graphs share a pool and replay in a fixed order. This graph
     runs a variable number of times between updates, so it owns its pool.
-    The reward code consumes all outputs before the next collection step.
+    The caller consumes all outputs before the next collection step.
     """
 
-    def __init__(self, rewards, warmup):
-        self.rewards = rewards
+    def __init__(self, fn, warmup):
+        self.fn = fn
         self.warmup = warmup
         self.graph = None
 
-    def __call__(self, state, ids):
+    def __call__(self, *inputs):
         if self.warmup > 0:
             self.warmup -= 1
-            return self.rewards.bodies(state, ids)
+            return self.fn(*inputs)
         if self.graph is None:
-            self.state, self.ids = state.clone(), ids.clone()
+            self.inputs = tuple(value.clone() for value in inputs)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                self.outputs = self.rewards.bodies(self.state, self.ids)
+                self.outputs = self.fn(*self.inputs)
             self.graph = graph
         else:
-            self.state.copy_(state)
-            self.ids.copy_(ids)
+            for target, source in zip(self.inputs, inputs, strict=True):
+                if target.shape != source.shape or target.dtype != source.dtype:
+                    raise ValueError("Collection graph inputs changed shape or dtype")
+                target.copy_(source)
         self.graph.replay()
         return self.outputs
 
@@ -50,7 +52,7 @@ class PGMTMDP:
     _collection_fk = None
 
     def capture_collection_fk(self, warmup):
-        self._collection_fk = _CollectionKinematics(self.rewards, warmup)
+        self._collection_fk = CollectionGraph(self.rewards.bodies, warmup)
 
     def __init__(self, rewards, normalizer, dynamics, history_length, reference_frames, softness):
         self.rewards, self.normalizer, self.dynamics = rewards, normalizer, dynamics
@@ -148,14 +150,21 @@ class PGMTMDP:
             family=c.terrain.family.clone(),
         )
 
-    def context(self, start, step=0):
+    def context(self, start, step=0, *, steps=None, features_only=False):
+        """Read one window or a run of overlapping windows from the same motion.
+
+        In a rollout only H+F frames are distinct. Keep the time axis strided
+        so that the H+1 policy calls can read F-frame views without a copy.
+        """
         ids, motion = start["env_id"], start["motion"]
-        frames = start["frame"][:, None] + step + torch.arange(self.reference_frames, device=ids.device)
+        width = self.reference_frames
+        count = width if steps is None else steps + width - 1
+        frames = start["frame"][:, None] + step + torch.arange(count, device=ids.device)
         lengths = self.command.label_lengths[motion, None]
-        valid = ((frames >= 0) & (frames < lengths)).all(-1)
+        valid = (frames >= 0) & (frames < lengths)
         # Real terminal windows may reach the clip end. Match the reference's final-frame padding.
         frames = torch.minimum(frames.clamp_min(0), lengths - 1)
-        # The windows are clamped above. Reuse the LAFAN bank's common
+        # The windows are clamped above. Reuse the motion bank's common
         # frame offsets instead of synchronizing to check each field again.
         rows = self.bank.joint_pos._batch_starts[motion, None] + frames
 
@@ -167,43 +176,57 @@ class PGMTMDP:
         placement = start["placement_rotation"]
         future_rotation = placement[:, None].expand_as(q)
 
-        # Body targets use only the current frame, even when the policy sees a future window.
+        def current(x):
+            return x[:, 0] if steps is None else x[:, :steps].transpose(0, 1)
+
+        def windows(x):
+            return x if steps is None else x.unfold(1, width, 1).movedim(-1, 2).transpose(0, 1)
+
+        def repeat(x):
+            return x if steps is None else x.expand(steps, *x.shape)
+
+        offset = torch.cat((start["placement_position"][:, :2], p.new_zeros(len(ids), 1)), -1)
+        rotations = quat_mul(future_rotation, q)
+        velocities = quat_apply(future_rotation, v)
+        delta_q = windows(joint - self.reference_q[ids, None]).flatten(-2)
+        delta_qd = windows(joint_velocity - self.reference_qd[ids, None]).flatten(-2)
+        result = dict(
+            ref_position=quat_apply(repeat(placement), current(p)) + offset,
+            ref_rotation=current(rotations),
+            window_rotation=windows(rotations),
+            window_velocity=windows(velocities),
+            ref_clearance=windows(p[..., 2].contiguous()),
+            reference_valid=windows(valid).all(-1),
+            level=repeat(start["level"]),
+            family=repeat(start["family"]),
+            phase=current(frames).float() / lengths[:, 0],
+        )
+        if steps is None and not features_only:
+            result["ref_joints"] = torch.cat((delta_q, delta_qd), -1)
+        else:
+            result.update(window_q=delta_q, window_qd=delta_qd)
+        if features_only:
+            # Prioritized starts only rank V(s). No reward or contact is evaluated.
+            return result
+
         def read_body(name):
-            return getattr(self.bank, name)._concatenated_tensor[rows[:, 0]].to(ids.device)
+            return getattr(self.bank, name)._concatenated_tensor[current(rows)].to(ids.device)
 
         body_q = read_body("link_quat_w")
         body_rotation = placement[:, None].expand_as(body_q)
-        offset = torch.cat((start["placement_position"][:, :2], p.new_zeros(len(ids), 1)), -1)
-        labels = self.command.label_starts[motion] + frames[:, 0]
-        return dict(
-            ref_position=quat_apply(placement, p[:, 0]) + offset,
-            ref_rotation=quat_mul(placement, q[:, 0]),
-            ref_body_position=quat_apply(body_rotation, read_body("link_pos_w") - p[:, :1]),
+        labels = self.command.label_starts[motion] + current(frames)
+        result.update(
+            ref_body_position=quat_apply(body_rotation, read_body("link_pos_w") - current(p).unsqueeze(-2)),
             ref_body_rotation=quat_mul(body_rotation, body_q),
             ref_body_velocity=quat_apply(body_rotation, read_body("link_lin_vel_w")),
             ref_body_angular=quat_apply(body_rotation, read_body("link_ang_vel_w")),
-            ref_velocity=quat_apply(placement, v[:, 0]),
-            # The full 11-frame arrays are already represented in ref_joints.
-            # Avoid retaining their underlying storage for the current frame.
-            ref_q=joint[:, 0].contiguous(),
-            ref_qd=joint_velocity[:, 0].contiguous(),
+            ref_velocity=current(velocities),
+            ref_q=current(joint).contiguous(),
+            ref_qd=current(joint_velocity).contiguous(),
             ref_contact=self.command.labels[labels].float(),
             ref_valid=self.command.label_valid[labels].float(),
-            ref_joints=torch.cat(
-                (
-                    (joint - self.reference_q[ids, None]).flatten(1),
-                    (joint_velocity - self.reference_qd[ids, None]).flatten(1),
-                ),
-                -1,
-            ),
-            window_rotation=quat_mul(future_rotation, q),
-            window_velocity=quat_apply(future_rotation, v),
-            ref_clearance=p[..., 2].contiguous(),
-            reference_valid=valid,
-            level=start["level"],
-            family=start["family"],
-            phase=frames[:, 0].float() / lengths[:, 0],
         )
+        return result
 
     def proprioception(self, state, previous_action, ids, generator=None):
         gravity = self.gravity.expand(len(state), -1)
@@ -233,9 +256,13 @@ class PGMTMDP:
             state[:, self.state_layout["position"]], yaw_angle(state[:, self.state_layout["rotation"]])
         )
         # History is already processed once per frame; never add noise to it again.
+        joints = (
+            context["ref_joints"].split(self.reference_joint_width, -1)
+            if "ref_joints" in context
+            else (context["window_q"], context["window_qd"])
+        )
         values = (
-            context["ref_joints"][:, : self.reference_joint_width],
-            context["ref_joints"][:, self.reference_joint_width :],
+            *joints,
             orientation,
             context["ref_clearance"],
             correction.flatten(1),
@@ -309,10 +336,20 @@ class PGMTMDP:
             observation[:, : self.proprio_size], tuple(self.proprio_widths.values()), self.history_length
         )
 
-    def capture_transition(self, foot_rewards, analytic_foot, ids, dt):
+    def capture_transition(self, foot_rewards, analytic_foot, ids, dt, *, compact=False):
         native = self.command.env
         command = self.command
-        terminal = {"ref_" + key: ordinary(value) for key, value in self.rewards.context().items()}
+        if compact:
+            # These labels are consumed before reset. Replay keeps level/family
+            # and regenerates all remaining targets from placement and frame.
+            terminal = dict(
+                ref_ref_contact=command.reference_contacts.float(),
+                ref_ref_valid=command.reference_contact_valid.float(),
+                ref_level=ordinary(command.terrain.level),
+                ref_family=ordinary(command.terrain.family),
+            )
+        else:
+            terminal = {"ref_" + key: ordinary(value) for key, value in self.rewards.context().items()}
         terminal.update(
             next_state=ordinary(self.rewards.state()),
             next_contact=ordinary(command.contacts.contact.float()),

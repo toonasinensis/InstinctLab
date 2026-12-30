@@ -27,25 +27,58 @@ class NewtonMotionReferenceManager(MotionReferenceManagerBase):
     # Between sensor updates and resets repeated reads of the same buffers
     # need neither a GPU mask reduction nor a host synchronization.
     _frame_current = _data_current = False
+    _unread_seconds = 0.0
 
     def _initialize_data(self):
         self._frame_current = self._data_current = False
+        self._unread_seconds = 0.0
         super()._initialize_data()
 
     def update(self, dt: float, force_recompute: bool = False):
         self._frame_current = self._data_current = False
         super().update(dt, force_recompute)
+        self._unread_seconds = 0.0 if force_recompute else self._unread_seconds + dt
 
     def _reset_data(self, env_ids: torch.Tensor):
         # PGMT also reassigns motions directly, at unchanged sensor time.
         self._frame_current = self._data_current = False
+        self._unread_seconds = 0.0
         super()._reset_data(env_ids)
+
+    def prefetch_control_step(self):
+        """Avoid two GPU nonzero operations after a full unread sensor period.
+
+        This clock is a lower bound across rows. A read, a forced update or
+        even a partial reset restarts it. Sparse and augmented reads keep the
+        original timestamp and assignment masks.
+        """
+        period = self.cfg.update_period
+        if (
+            not isinstance(period, (float, int))
+            or self._unread_seconds < max(period, 1e-5)
+            or len(self._motion_buffers) != 1
+            or self._symmetric_augmentation_conditions_met
+        ):
+            return
+        ids = self._ALL_INDICES
+        name, buffer = next(iter(self._motion_buffers.items()))
+        if self._motion_buffer_assignment[name] != slice(0, len(ids)):
+            return
+        clock = self._timestamp_torch
+        buffer.fill_motion_data(ids, clock[:, None], self.env_origins, self._reference_frame)
+        self._reference_frame_timestamp.copy_(clock)
+        self._fill_selected_frames(ids)
+        self._timestamp_last_update_torch.copy_(clock)
+        self._is_outdated_torch.fill_(False)
+        self._frame_current = self._data_current = True
+        self._unread_seconds = 0.0
 
     @property
     def reference_frame(self):
         if self._frame_current:
             return self._reference_frame
         frame = super().reference_frame
+        self._unread_seconds = 0.0
         self._frame_current = True
         return frame
 
@@ -53,6 +86,7 @@ class NewtonMotionReferenceManager(MotionReferenceManagerBase):
     def data(self):
         if not self._data_current:
             self._update_outdated_buffers()
+            self._unread_seconds = 0.0
             self._data_current = True
         return self._data
 

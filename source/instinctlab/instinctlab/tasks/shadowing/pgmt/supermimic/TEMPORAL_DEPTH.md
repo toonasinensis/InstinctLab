@@ -64,6 +64,28 @@ when launching directly. Save the full checkpoint and its `params` directory.
 Resume with the same contract and rank count. Replay and live recurrent state
 start cold on resume.
 
+## Execution profiles
+
+Omit `--execution-profile` to keep the original matrix settings, including
+world-model recomputation, compact foot heights and single-stream survival.
+For a fresh four-rank DDP run, use `p2_cluster1_48g` on cluster 1 or
+`p2_cluster4_24g` on cluster 4. The corresponding profiles without `p2_`
+enable only P0 and P1. The launcher adds the profile to the output directory.
+
+```sh
+python scripts/pgmt/d0_matrix.py T1-EMA --stage preflight --seed 42 --logroot "$PGMT_OUTPUT_ROOT" --execution-profile p2_cluster4_24g
+python scripts/pgmt/d0_matrix.py T6-ONLINE --stage preflight --seed 42 --logroot "$PGMT_OUTPUT_ROOT" --execution-profile p2_cluster1_48g
+```
+
+Append `--execute` to train. The original frame capacities, 10 Hz camera,
+encoder source, BPTT horizon and update counts are unchanged. The visual
+optimizer owns a separate graph pool. Only fixed-size actor inference is
+captured during collection, after the camera and recurrent state have advanced.
+The actor and critic use BF16 hidden layers and the world model reduces gradients
+in BF16. Rounding can change individual trajectories. Resume checkpoints with
+the same precision, depth configuration and foot raster used to create them.
+Use `--recompute` to save activation memory without reducing the training batch.
+
 ## Training boundary
 
 - At each 10 Hz exposure use the current physical observation before selecting

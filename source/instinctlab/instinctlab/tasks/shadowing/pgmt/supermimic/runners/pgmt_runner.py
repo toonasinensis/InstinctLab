@@ -5,6 +5,7 @@ import os
 import torch
 import torch.distributed as dist
 from dataclasses import asdict, replace
+from functools import partial
 from pathlib import Path
 
 from instinct_rl.modules.normalizer import EmpiricalNormalization
@@ -41,7 +42,7 @@ from ..pgmt_representation import REPRESENTATIONS
 from ..pgmt_sim_context import PGMTSimContext, ordinary
 from ..priority_starts import choose_starts, update_bins
 from ..utils.pgmt_logger import PGMTLogger
-from ..utils.pgmt_mdp import PGMTMDP
+from ..utils.pgmt_mdp import PGMTMDP, CollectionGraph
 from ..utils.pgmt_rewards import AnalyticRewards
 from ..utils.pgmt_terrain import BilinearTerrain
 from . import pgmt_checkpoint
@@ -132,6 +133,17 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             history_length=self.options.collection.history_length,
         )
         super().__init__(env, cfg, task_id="PGMT", device=self.device)
+        if self.options.execution.stream_updates and self.device.type == "cuda":
+            # The three replays and their input copies execute on the caller's
+            # stream, in order. Warmup joins it before returning as well.
+            self._stage_events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
+            for update in (
+                self.world_model_learner._captured_update,
+                self.policy_learner._actor_update,
+                self.policy_learner._critic_update,
+            ):
+                if hasattr(update, "synchronize_on_replay"):
+                    update.synchronize_on_replay = False
         self.replay_buffer.store_diagnostics = train_cfg.get("store_replay_diagnostics", True)
         self.ids = torch.arange(env.num_envs, device=self.device)
         self.delayed = (
@@ -140,11 +152,42 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             else None
         )
         self.observation, _ = env.get_observations()
+        self._fit_stream = None
+        if (
+            self.options.execution.pipeline_starts
+            and self._stage_events is not None
+            and (type(self.wm_env) is PGMTWorldModelEnv or (self.depth_actor and not self.depth.joint_reconstruction))
+        ):
+            self._fit_stream = torch.cuda.Stream(self.device)
         self.env.unwrapped.add_transition_observer(self._capture_transition)
+        if self.options.execution.overlap_collection and self.device.type == "cuda":
+            self.env.unwrapped.overlap_collection = hasattr(self.command.reference, "prefetch_control_step")
+        self._policy_only = False
+        if self.options.execution.skip_terminal_history:
+            from .terminal_checks import height187_terminal_checks, stateless_native_critic
+
+            self.env.unwrapped.terminal_checks = height187_terminal_checks(self.env.unwrapped)
+            self._policy_only = (
+                self.env.unwrapped.terminal_checks is not None
+                and self.options.execution.collect_policy_only
+                and (type(self.wm_env) is PGMTWorldModelEnv or self.depth_actor)
+                and stateless_native_critic(self.env.unwrapped)
+            )
+        if (
+            self.options.execution.cache_spawn
+            and self.command.cfg.randomize_platform_spawn
+            and self.command.cfg.spawn_root_only
+        ):
+            from ...mdp.platform_spawn import RootSpawn
+
+            self.command.root_spawn = RootSpawn(self.command.spawn_half_extents, self.command.cfg)
+        if self.options.execution.fuse_motion_reads and hasattr(self.command.motion, "frame_gathers"):
+            self.command.motion.frame_gathers = {}
         if train_cfg.get("initialize_checkpoint"):
             pgmt_checkpoint.initialize_legacy_weights(self, train_cfg["initialize_checkpoint"])
 
     policy_type = PGMTPolicy
+    depth_actor = False
     validation_type = DelayedValidation
     imagination_type = PGMTWorldModelEnv
     policy_learner_type = PGMTActorCriticPolicyLearner
@@ -261,7 +304,10 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             fine = HeightField.from_context(command.terrain, FootPatch.resolution).to(device)
             if cfg.get("compact_foot_field", False):
                 fine = CompactFootField(fine)
-            dynamics.enable_foot_patch(FootPatch(rewards.support_kinematics, fine), cfg["seed"])
+            patch = FootPatch(rewards.support_kinematics, fine)
+            if options.execution.fused_ankles:
+                patch.enable_fused_poses()
+            dynamics.enable_foot_patch(patch, cfg["seed"])
         return WorldModel(representation, dynamics, sim_context, command.reference.cfg.num_frames, env.num_actions)
 
     def _build_replay_buffer(self):
@@ -304,8 +350,12 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         if (cfg["foot_contact"]["enabled"] or analytic_foot is not None) and not options.dynamics.predict_contact:
             raise ValueError("Enabled contact rewards require the foot probability head")
         self._capture_actor = options.execution.cuda_graph or options.execution.distributed_actor_cuda_graph
+        self._collect_action = policy.collect
         if self._capture_actor and device.type == "cuda":
             mdp.capture_collection_fk(options.execution.capture_warmup)
+            # The camera and its recurrent state advance before this fixed-size graph.
+            if options.execution.capture_collection_actor and (type(actor) is CnnActor or self.depth_actor):
+                self._collect_action = CollectionGraph(policy.collect, options.execution.capture_warmup)
         self.policy, self.mdp, self.value = policy, mdp, value
         self.foot_rewards, self.analytic_foot = foot_rewards, analytic_foot
         self.wm_env = self.imagination_type(
@@ -318,6 +368,13 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             self.wm_env.actor_scan = ActorScan(
                 mdp, self.generators["scan"], compile_sample=options.execution.compile == "chain", **scan_cfg
             )
+        if options.execution.fused_actor or options.execution.cache_actor_scan:
+            if not isinstance(actor, CnnActor) or not (type(self.wm_env) is PGMTWorldModelEnv or self.depth_actor):
+                raise ValueError("Fused policy execution requires the Height187 or D0 actor and environment")
+        if options.execution.cache_actor_scan:
+            if self.wm_env.actor_scan is None or options.policy.window_clip == "exact":
+                raise ValueError("Encoded scan reuse requires a held actor scan and single-pass clipping")
+            policy.encode_scan = compile_function(actor.encode_scan, options.execution.compile != "none")
         self.policy_learner = self.policy_learner_type(
             policy,
             value,
@@ -332,7 +389,10 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         if cfg.get("single_stream_survival") and hasattr(self.policy_learner, "survival_replay"):
             self.policy_learner.survival_replay.stream = None
         if options.execution.compile != "none":
-            policy.network.action_from_inputs = compile_function(policy.network.action_from_inputs, True)
+            if options.execution.fused_actor:
+                policy.normalized_action = compile_function(policy.normalized_action, True)
+            else:
+                policy.network.action_from_inputs = compile_function(policy.network.action_from_inputs, True)
             self._compile_dynamics(dynamics)
 
     def _compile_dynamics(self, dynamics):
@@ -362,7 +422,13 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         return self.command.frame_ids.clone()
 
     def _capture_transition(self, dt):
-        self.terminal, terms = self.mdp.capture_transition(self.foot_rewards, self.analytic_foot, self.ids, dt)
+        self.terminal, terms = self.mdp.capture_transition(
+            self.foot_rewards,
+            self.analytic_foot,
+            self.ids,
+            dt,
+            compact=self.options.execution.compact_references and not self.replay_buffer.store_diagnostics,
+        )
         self.logger.episode_rewards.add(terms, self.env.unwrapped.reset_buf.bool())
         sampler = self.command.return_sampler
         if sampler is not None:
@@ -428,10 +494,14 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
             )
         state = ordinary(self.rewards.state())
         actor_obs = self.collection_actor_input(state, record)
-        action = self.policy.collect(actor_obs) + noise
+        action = self._collect_action(actor_obs) + noise
         if self.input_batch is not None and not self.inputs_frozen:
             self.input_batch.observe(self.observation, action)
-        self.observation, _, _, info = self._step_and_store(action, state, extra_fields=record)
+        native.collecting_policy_only = self._policy_only
+        try:
+            self.observation, _, _, info = self._step_and_store(action, state, extra_fields=record)
+        finally:
+            native.collecting_policy_only = False
         self._step_metrics = {key: ordinary(value) for key, value in info["step"].items()}
         # PGMT records episode rewards before reset and obtains lengths from replay.
         # The generic console logger would copy a second, unused set to the host.
@@ -530,7 +600,27 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
                 update.reset()
                 update.pool_override = replacement_pool
 
-    def _update_policy(self, train_actor):
+    def _fit_and_prepare_policy(self, train_actor):
+        stream = self._fit_stream
+        if stream is None or not train_actor or not self.world_model_learner.capture_status["wm"]:
+            return super()._fit_and_prepare_policy(train_actor)
+        # Only the already captured WM step moves to the side stream. Its
+        # shared pool cannot be reused by actor or critic until the join.
+        # Retain batches on the caller stream through the input copies.
+        batches = self._sample_wm_batches()
+        caller = torch.cuda.current_stream(self.device)
+        stream.wait_stream(caller)
+        try:
+            with torch.cuda.stream(stream):
+                wm = self.world_model_learner.update(batches)
+            # Reads replay, static terrain, current critic and separate RNGs.
+            # Never run the rollout with last iteration's dynamics.
+            prepared = self._prepare_policy_inputs(train_actor)
+        finally:
+            caller.wait_stream(stream)
+        return wm, partial(self._update_from_inputs, prepared=prepared)
+
+    def _prepare_policy_inputs(self, train_actor):
         if (
             train_actor
             and self.train_cfg.get("compact_foot_field")
@@ -551,6 +641,12 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         )
         if active:
             data, group, weight, diagnostics = choose_starts(self, data)
+        else:
+            group = weight = diagnostics = None
+        if self.depth_actor and self._fit_stream is not None:
+            # Camera grouping has its own collective and may retire the WM graph
+            # on overflow. Only the preceding replay and start selection overlap WM.
+            torch.cuda.current_stream(self.device).wait_stream(self._fit_stream)
         inputs = self.wm_env.prepare(
             data, self.generators["observation"], defer_contexts=train_actor and self._capture_actor
         )
@@ -567,6 +663,14 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         if self.priority:
             # Keep the captured input schema stable across activation.
             inputs["importance"] = weight if active else torch.ones(len(data["env_id"]), device=self.device)
+        return inputs, group, weight, diagnostics
+
+    def _update_policy(self, train_actor):
+        return self._update_from_inputs(train_actor, self._prepare_policy_inputs(train_actor))
+
+    def _update_from_inputs(self, train_actor, prepared):
+        inputs, group, weight, diagnostics = prepared
+        active = group is not None
         metrics = self.policy_learner.update(inputs, train_actor=train_actor)
         if self.priority:
             metrics["Sampling/priority_active"] = float(active)
@@ -681,6 +785,14 @@ class PGMTSuperMimicRunner(SuperMimicRunner):
         self.policy_learner.release_distributed_graphs()
         self.world_model_learner.release_distributed_graph()
         self.env.unwrapped.remove_transition_observer(self._capture_transition)
+        if self.options.execution.overlap_collection:
+            self.env.unwrapped.overlap_collection = False
+        if self.options.execution.skip_terminal_history:
+            self.env.unwrapped.terminal_checks = None
+        if self.options.execution.cache_spawn:
+            self.command.root_spawn = None
+        if self.options.execution.fuse_motion_reads and hasattr(self.command.motion, "frame_gathers"):
+            self.command.motion.frame_gathers = None
         self.logger.close()
 
     def save(self, path):

@@ -14,6 +14,44 @@ def world_size():
     return dist.get_world_size() if dist.is_initialized() else 1
 
 
+def reduce_wm_bf16(size, bucket):
+    """Average one FP32 WM bucket in BF16 on the current CUDA stream.
+
+    DDP delegates both the division and the collective to this hook. Keep the
+    cast, NCCL stream dependency and write-back inside the captured step.
+    """
+    gradients = bucket.buffer()
+    reduced = gradients.bfloat16()
+    reduced.div_(size)
+    dist.all_reduce(reduced)
+    gradients.copy_(reduced)
+    result = torch.futures.Future()
+    result.set_result(gradients)
+    return result
+
+
+def overlap_wm_bf16(state, bucket):
+    """Launch NCCL as the buckets become ready and join inside DDP backward.
+
+    Hold each staging tensor until its collective has completed. In particular,
+    do not return a completed future while DDP could still read the old FP32
+    bucket. Work.wait inserts a stream dependency under NCCL graph capture.
+    """
+    size, pending = state
+    gradients = bucket.buffer()
+    reduced = gradients.bfloat16().div_(size)
+    work = dist.all_reduce(reduced, async_op=True)
+    result = torch.futures.Future()
+    pending.append((work, reduced, gradients, result))
+    if bucket.is_last():
+        for collective, packed, original, future in pending:
+            collective.wait()
+            original.copy_(packed)
+            future.set_result(original)
+        pending.clear()
+    return result
+
+
 class TrainingObjective(nn.Module):
     def __init__(self, network, objective):
         super().__init__()

@@ -30,7 +30,8 @@ def select_motion_files(files, names):
     selected = [stem(name) for name in names]
     if not selected or len(set(selected)) != len(selected):
         raise ValueError("motion_names must be nonempty and unique, or null for all motions")
-    missing = set(selected) - {stem(name) for name in files}
+    selected = set(selected)
+    missing = selected - {stem(name) for name in files}
     if missing:
         raise ValueError(f"Motion names absent from the manifest: {sorted(missing)}")
     return [name for name in files if stem(name) in selected]

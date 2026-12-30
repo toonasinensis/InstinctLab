@@ -1,15 +1,15 @@
 """将原始 LAFAN 参考动作放置到非配对地形上，并按支撑高度整体调整参考位置；恢复功能保持关闭。"""
 
-import numpy as np
 import torch
 from contextlib import contextmanager
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 
 from isaaclab.managers import CommandTerm, CommandTermCfg
 from isaaclab.utils import configclass
 from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_from_euler_xyz, quat_inv, quat_mul, yaw_quat
 
+from .motion_chunks import contact_frames, frame_chunks
 from .platform_spawn import platform_half_extents, sample_off_platform_offsets, sample_platform_offsets
 from .terrain_contacts import TerrainContacts
 from .terrain_context import TerrainContext
@@ -54,6 +54,7 @@ def _reward_property(getter):
 
 class TerrainMotion(CommandTerm):
     _reward_cache = None
+    root_spawn = None
 
     @contextmanager
     def reward_cache(self):
@@ -193,21 +194,30 @@ class TerrainMotion(CommandTerm):
     def _load_contacts(self):
         """按动作文件名加载离线接触标签，并统一身体顺序。"""
         directory = Path(self.cfg.contact_labels_dir)
-        contacts, validity, bottom = [], [], []
-        for path in self.motion._all_motion_files:
-            label = directory / (Path(path).name + ".contacts.npz")
-            with np.load(label, allow_pickle=False) as data:
-                # 统一身体顺序；bottom 是各部位碰撞几何在源动作平地坐标中的最低高度。
-                order = [data["body_names"].tolist().index(n) for n in self.reference.cfg.link_of_interests]
-                for target, key in ((contacts, "contact"), (validity, "valid"), (bottom, "bottom")):
-                    target.append(torch.as_tensor(data[key][:, order], device=self.device))
-        # 所有动作沿帧维拼接，通过各段起始索引定位当前帧的标签。
-        self.labels = torch.cat(contacts)
-        self.label_valid = torch.cat(validity)
-        self.label_bottom = torch.cat(bottom)
         lengths = self.motion._all_motion_sequences.buffer_length.long().to(self.device)
         self.label_starts = lengths.cumsum(0) - lengths
         self.label_lengths = lengths
+        limit = getattr(self.motion.cfg, "load_chunk_frames", 0)
+        labels = [directory / (Path(p).name + ".contacts.npz") for p in self.motion._all_motion_files]
+        read = partial(contact_frames, link_names=self.reference.cfg.link_of_interests)
+        if limit:
+            sizes = lengths.tolist()
+            total = sum(sizes)
+            buffers = {}
+            for rows, fields in frame_chunks(labels, sizes, limit, read):
+                for name, array in fields.items():
+                    if name not in buffers:
+                        buffers[name] = array.new_empty((total, *array.shape[1:]), device=self.device)
+                    if array.dtype != buffers[name].dtype or array.shape != buffers[name][rows].shape:
+                        raise ValueError(f"Inconsistent contact field {name}")
+                    buffers[name][rows].copy_(array)
+            self.labels, self.label_valid, self.label_bottom = buffers["contact"], buffers["valid"], buffers["bottom"]
+            return
+        fields = {key: [] for key in ("contact", "valid", "bottom")}
+        for label in labels:
+            for name, array in read(label).items():
+                fields[name].append(torch.as_tensor(array, device=self.device))
+        self.labels, self.label_valid, self.label_bottom = (torch.cat(values) for values in fields.values())
 
     @_reward_property
     def frame_ids(self):
@@ -364,10 +374,13 @@ class TerrainMotion(CommandTerm):
     def corrected_velocity_w(self):
         return quat_apply(yaw_quat(self.anchor_quat_w), self.corrected_velocity_future_b[:, 0])
 
-    def advance(self):
+    def advance(self, *, overlap=False):
         # 每个控制步先更新地形支撑高度，再采样接触事件及实际/参考加速度，供终止和奖励使用。
-        self.terrain.update()
+        if overlap:
+            self.reference.prefetch_control_step()
+        rays = self.terrain.update(defer_check=overlap)
         self.contacts.update()
+        return rays
 
     def reset_placement(self, ids):
         """结算上一轮、采样参考片段，并将机器人放置到所分配地形块的出生位置。"""
@@ -445,34 +458,48 @@ class TerrainMotion(CommandTerm):
         self.terrain.support_z[ids] = self.env.scene.env_origins[ids, 2]
         state_quat = self.anchor_quat_w[ids]
         joint_pos = self.joint_pos[ids]
+        reset_probes = None
         if self.cfg.randomize_platform_spawn:
-            relative_xy = self.body_pos_w[ids, :, :2] - self.env.scene.env_origins[ids, None, :2]
+            columns = t.terrain_types[ids]
             if forced is not None:
                 delta = forced["spawn_xy"][ids].clone()
+            elif self.root_spawn is not None:
+                delta = self.root_spawn.central(columns)
             else:
+                relative_xy = self.body_pos_w[ids, :, :2] - self.env.scene.env_origins[ids, None, :2]
                 delta = sample_platform_offsets(
                     relative_xy[:, :0] if self.cfg.spawn_root_only else relative_xy,
-                    self.spawn_half_extents[t.terrain_types[ids]],
+                    self.spawn_half_extents[columns],
                     self.cfg.spawn_platform_margin,
                 )
             if self.cfg.off_platform_spawn_probability and forced is None:
                 outside = torch.rand(len(ids), device=self.device) < self.cfg.off_platform_spawn_probability
-                extents = self.spawn_half_extents[t.terrain_types[ids[outside]]].clamp_min(
-                    self.cfg.off_platform_half_width
-                )
-                delta[outside] = sample_off_platform_offsets(
-                    extents, self.cfg.off_platform_spawn_half_width, self.cfg.spawn_platform_margin
-                )
+                if self.root_spawn is not None:
+                    self.root_spawn.exterior(delta, columns, outside)
+                else:
+                    extents = self.spawn_half_extents[columns[outside]].clamp_min(self.cfg.off_platform_half_width)
+                    delta[outside] = sample_off_platform_offsets(
+                        extents, self.cfg.off_platform_spawn_half_width, self.cfg.spawn_platform_margin
+                    )
                 self.spawn_off_platform[ids] = outside
-                exterior = (delta.abs() > self.spawn_half_extents[t.terrain_types[ids]]).any(-1)
+                exterior = (delta.abs() > self.spawn_half_extents[columns]).any(-1)
                 self.spawn_counts[0] += len(ids)
                 self.spawn_counts[1] += exterior.sum()
             self.spawn_offsets[ids] = delta
             self.offset[ids, :2] += delta
             body_xy = self.body_pos_w[ids, :, :2]
             root_xy = self.anchor_pos_w[ids, :2]
-            root_height, _, root_valid = self.terrain.query(root_xy)
-            foot_height, _, foot_valid = self.terrain.query(body_xy[:, self.foot_indices])
+            foot_xy = body_xy[:, self.foot_indices]
+            if self.root_spawn is not None:
+                # Support and collision lift below only change Z. Keep XY
+                # for the second terrain update after writing the robot.
+                reset_probes = (root_xy, foot_xy)
+                heights, _, valid = self.terrain.query(torch.cat((foot_xy, root_xy[:, None]), 1))
+                root_height, root_valid = heights[:, -1], valid[:, -1]
+                foot_height, foot_valid = heights[:, :-1], valid[:, :-1]
+            else:
+                root_height, _, root_valid = self.terrain.query(root_xy)
+                foot_height, _, foot_valid = self.terrain.query(foot_xy)
             labels = (
                 self.reference_contacts[ids][:, self.foot_indices]
                 & self.reference_contact_valid[ids][:, self.foot_indices]
@@ -527,7 +554,7 @@ class TerrainMotion(CommandTerm):
         )
         self.robot.write_joint_state_to_sim(joint_pos, self.joint_vel[ids], env_ids=ids)
         # 重置时用已知参考脚位置查询地形，避免读取尚未刷新的旧身体缓存；同时清空接触事件历史。
-        self.terrain.update(reset_ids=ids)
+        self.terrain.update(reset_ids=ids, reset_probes=reset_probes)
         self.contacts.reset(ids)
         self.started[ids] = True
 

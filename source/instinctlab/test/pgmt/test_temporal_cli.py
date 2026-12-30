@@ -13,6 +13,29 @@ SCRIPTS = Path(__file__).resolve().parents[4] / "scripts" / "pgmt"
 
 
 class TemporalCliTest(unittest.TestCase):
+    def test_execution_profile_keeps_the_released_matrix_opt_in(self):
+        command = [sys.executable, str(SCRIPTS / "d0_matrix.py"), "T6-ONLINE", "--logroot", "runs"]
+
+        def args(*extra):
+            return shlex.split(subprocess.check_output([*command, *extra], text=True))
+
+        original = args()
+        self.assertFalse(any(x.startswith("agent.execution_profile=") for x in original))
+        self.assertIn("agent.supermimic.execution.wm_recompute=true", original)
+        for profile in ("cluster1_48g", "p2_cluster4_24g"):
+            option = ["--execution-profile", profile]
+            fast = args(*option)
+            self.assertIn(f"agent.execution_profile={profile}", fast)
+            self.assertNotEqual(fast[fast.index("--logroot") + 1], original[original.index("--logroot") + 1])
+            self.assertFalse(any(x.startswith("agent.supermimic.execution.wm_recompute=") for x in fast))
+            for flag in ("--num_envs", "--max_iterations", "--seed", "--task"):
+                self.assertEqual(original[original.index(flag) + 1], fast[fast.index(flag) + 1])
+            self.assertEqual(
+                [x for x in original if x.startswith("agent.depth.")], [x for x in fast if x.startswith("agent.depth.")]
+            )
+            for flag, value in (("--recompute", "true"), ("--no-recompute", "false")):
+                self.assertIn(f"agent.supermimic.execution.wm_recompute={value}", args(*option, flag))
+
     def test_released_recipes(self):
         recipes = {"T1-EMA": 32, "T6-ONLINE": 48, "T6-EMA": 48, "T4-ONLINE": 52}
         for recipe, frames in recipes.items():

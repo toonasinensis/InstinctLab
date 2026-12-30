@@ -133,13 +133,17 @@ class TerrainContext:
             f"PGMT terrain ray missed: refuse invalid height targets (invalid={len(failed)}): " + "; ".join(details)
         )
 
-    def update(self, reset_ids=None):
+    def validate_rays(self, points, valid, reset_ids=None):
+        if not valid.all():
+            raise self._ray_error(points, valid, reset_ids)
+
+    def update(self, reset_ids=None, *, defer_check=False, reset_probes=None):
         c, env = self.command, self.env
         xy = c.robot_anchor_pos_w[:, :2]
         if reset_ids is not None:
             # Root caches can still contain the preceding episode during a reset.
             xy = xy.clone()
-            xy[reset_ids] = c.anchor_pos_w[reset_ids, :2]
+            xy[reset_ids] = c.anchor_pos_w[reset_ids, :2] if reset_probes is None else reset_probes[0]
         terrain = env.scene.terrain
         if terrain.cfg.terrain_type == "generator":
             origins = terrain.terrain_origins
@@ -159,11 +163,21 @@ class TerrainContext:
             # PhysX articulation link caches may still describe the old episode
             # until the next forward pass. The placed reset pose is already known.
             feet = feet.clone()
-            feet[reset_ids] = c.body_pos_w[reset_ids][:, c.foot_indices]
+            if reset_probes is None:
+                feet[reset_ids] = c.body_pos_w[reset_ids][:, c.foot_indices]
+            else:
+                feet[reset_ids, :, :2] = reset_probes[1]
         points = torch.cat((feet[..., :2], xy[:, None]), 1)
         heights, normals, valid = self.query(points)
-        if not valid.all():
-            raise self._ray_error(points, valid, reset_ids)
+        deferred = defer_check and reset_ids is None
+        if deferred:
+            # Never propagate a ray miss (infinity) to the queued kernels.
+            # The environment raises with the original points before sampling
+            # or storing any transition. Resets are always checked immediately.
+            heights = heights.masked_fill(~valid, 0.0)
+            normals = normals.masked_fill(~valid[..., None], 0.0)
+        else:
+            self.validate_rays(points, valid, reset_ids)
         height, root_h = heights[:, :-1], heights[:, -1]
         self.foot_height, self.foot_normal, self.foot_valid = height, normals[:, :-1], valid[:, :-1]
         # Reference contact selects support; flight uses terrain under root (keeps reference flight clearance).
@@ -179,6 +193,8 @@ class TerrainContext:
         if reset_ids is not None:
             self.support_z[reset_ids] = target[reset_ids]
             self.off_platform_steps[reset_ids] = 0
+        if deferred:
+            return points, valid
 
     def tolerance(self, error, maximum):
         from .terrain_math import tolerance_error

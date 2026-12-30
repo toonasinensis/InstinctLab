@@ -84,3 +84,25 @@ class ActorScan:
         fresh = self.sample(self._pose(state), scan["offset"], scan["seeds"][:, step])
         refresh = (scan["start"] + step).remainder(self.period) == 0
         return torch.where(refresh[:, None], fresh, held)
+
+    def refresh_rows(self, start):
+        """Pack each refresh phase into a fixed-width gather for CUDA graphs.
+
+        topk produces distinct padding indices. Overfull phases must switch
+        the whole batch to the dense implementation before the graph runs.
+        """
+        phase = torch.arange(self.period, device=start.device)
+        mask = (start[None] + phase[:, None]).remainder(self.period) == 0
+        width = min(len(start), 128 * ((3 * len(start) + 256 * self.period - 1) // (256 * self.period)))
+        indices = mask.int().topk(width, dim=1, sorted=False).indices
+        return indices, (mask.sum(1) > width).any()
+
+    def refresh_features(self, scan, state, step, rows, previous, encode):
+        """Only fresh rows update the CNN. Gradients from all held uses add
+        back into the feature of the original exposure, including its pose.
+        """
+        ids = rows[step % self.period]
+        fresh = self.sample(self._pose(state[ids]), scan["offset"][ids], scan["seeds"][ids, step])
+        active = (scan["start"][ids] + step).remainder(self.period) == 0
+        updated = torch.where(active[:, None], encode(fresh), previous[ids])
+        return torch.index_copy(previous, 0, ids, updated)

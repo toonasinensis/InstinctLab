@@ -14,6 +14,7 @@ from .pgmt_runner import PGMTSuperMimicRunner
 
 
 class D0Runner(PGMTSuperMimicRunner):
+    depth_actor = True
     imagination_type = D0Env
     config_type = D0Config
     visual_type = VisualLearner
@@ -49,6 +50,10 @@ class D0Runner(PGMTSuperMimicRunner):
                 self.visual = self.visual_type(
                     self.depth, self.device, capture=self._capture_actor and self.device.type == "cuda"
                 )
+            if self.visual.captured_step is not None and self.options.execution.stream_updates:
+                # Each reconstruction's stats are cloned on the replay stream.
+                # The EMA and the next rollout are ordered on that same stream.
+                self.visual.captured_step.synchronize_on_replay = False
             self.generators["depth"] = torch.Generator(device=self.device).manual_seed(
                 train_cfg["seed"] + self.rank + 8137
             )

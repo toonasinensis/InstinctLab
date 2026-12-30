@@ -137,6 +137,7 @@ class Height187SamplingCfg(G1PGMTSuperMimicCfg):
     compact_foot_field: bool = False
     single_stream_survival: bool = False
     sampling_recipe: str = "gpu6"
+    execution_profile: str = "base"
     supermimic: dict = asdict(height187_recipe(window_clip_grouping="direction"))
     actor_scan_dr: dict = dict(enabled=True, period_steps=5, offset_m=0.05, noise_m=0.03)
     terrain_return_sampling: str | None = None
@@ -145,6 +146,63 @@ class Height187SamplingCfg(G1PGMTSuperMimicCfg):
     reset_lead_range_s: tuple = (1.0, 3.0)
 
     def configure_sampling(self, env_cfg, overrides):
+        if self.execution_profile != "base":
+            if self.execution_profile not in ("cluster1_48g", "cluster4_24g", "p2_cluster1_48g", "p2_cluster4_24g"):
+                raise ValueError(f"Unknown Height187 execution_profile {self.execution_profile}")
+            # Keep sampler, losses, schedules and learner budgets independent
+            # of hardware. Explicit Hydra overrides still win over the preset.
+            execution = self.supermimic["execution"]
+            explicit = {token.lstrip("+").partition("=")[0] for token in overrides}
+
+            def default(name, value):
+                if f"agent.supermimic.execution.{name}" not in explicit:
+                    execution[name] = value
+
+            foot_patch = self.supermimic["dynamics"]["foot_patch"]
+            # A10/A50 predict a visual latent in a separate joint transition.
+            # Its trunk and foot input do not use the physical-only rollout path.
+            depth_variant = getattr(self, "depth", {}).get("variant", "")
+            joint_wm = depth_variant.startswith("A")
+            for name, value in dict(
+                compact_references=True,
+                compact_clip=True,
+                stream_updates=True,
+                overlap_collection=True,
+                share_foot_fk=foot_patch and not joint_wm,
+                fused_ankles=foot_patch,
+                fused_actor=True,
+                cache_actor_scan=self.actor_scan_dr["enabled"] and self.supermimic["policy"]["window_clip"] != "exact",
+                fused_body_fk=True,
+                shared_critic_buffer=True,
+                wm_symmetric_muon=True,
+                wm_bf16=True,
+                actor_bf16=True,
+                critic_bf16=True,
+                wm_recompute=False,
+                # Both devices fit the retained actor with the shared critic
+                # buffer. Recomputing saves memory at the expense of speed.
+                actor_recompute=False,
+            ).items():
+                default(name, value)
+            mixed_wm = execution["wm_bf16"] or execution["bf16"]
+            default("wm_reduce_bf16", mixed_wm)
+            default("reuse_wm_weights", mixed_wm and not joint_wm)
+            default("fused_frozen_wm", execution["reuse_wm_weights"])
+            if self.execution_profile.startswith("p2_"):
+                if "env.scene.motion_reference.motion_buffers.LAFAN.load_chunk_frames" not in explicit:
+                    env_cfg.scene.motion_reference.motion_buffers["LAFAN"].load_chunk_frames = 65536
+                default("skip_terminal_history", True)
+                default("cache_spawn", True)
+                default("fuse_motion_reads", True)
+                default("collect_policy_only", execution["skip_terminal_history"])
+                default(
+                    "capture_collection_actor", execution["cuda_graph"] or execution["distributed_actor_cuda_graph"]
+                )
+                # Prepare policy inputs in parallel with WM compute and NCCL.
+                # On both 4090 variants, delaying the final bucket join
+                # separately did not shorten the full WM step.
+                # J10 must prepare the auxiliary encoder gradients before policy learning.
+                default("pipeline_starts", execution["stream_updates"] and depth_variant != "J10LN")
         if self.sampling_recipe not in ("jin", "gpu2", "gpu6"):
             raise ValueError(f"Unknown sampling_recipe {self.sampling_recipe}")
         if self.prioritized_starts is None:

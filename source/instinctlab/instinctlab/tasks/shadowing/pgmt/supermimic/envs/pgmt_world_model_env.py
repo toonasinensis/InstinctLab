@@ -19,6 +19,9 @@ def match_rollout(original, replay):
 
 class PGMTWorldModelEnv(MotionTrackingEnv):
     actor_scan = None
+    encoded_scan = False
+    share_foot_fk = False
+    critic_buffer = None
 
     def __init__(self, dynamics, mdp, context, replay, foot_rewards, analytic_foot, options):
         self.dynamics, self.mdp, self.xi, self.replay_buffer = dynamics, mdp, context, replay
@@ -29,10 +32,18 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         self.history_length = options.collection.history_length
         self.device = context.device
         self._num_actions = self.representation.layout.joints
+        self.share_foot_fk = self.execution.share_foot_fk
+        if self.share_foot_fk and dynamics.foot_patch is None:
+            raise ValueError("Sharing ankle transforms requires the Height187 foot patch")
         chain = options.execution.compile == "chain"
         self.features_forward = compile_function(self.features, chain)
         self.step_forward = compile_function(self.transition, chain)
-        self.bodies_forward = compile_function(self.rewards.bodies, chain)
+        bodies = self.rewards.bodies
+        if self.execution.fused_body_fk and self.device.type == "cuda":
+            from ..utils.g1_body_fk import G1BodyKinematics
+
+            bodies = G1BodyKinematics(self.rewards)
+        self.bodies_forward = compile_function(bodies, chain)
         self.rewards_forward = compile_function(self.evaluate_rewards, options.execution.compile != "none")
 
     @staticmethod
@@ -42,6 +53,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
 
     def rollout_contexts(self, data):
         batch, steps = len(data["env_id"]), self.horizon + 1
+        if self.execution.compact_references:
+            return TensorDict(self.mdp.context(self.start(data), steps=steps), batch_size=[steps, batch])
         start = TensorDict(self.start(data), batch_size=[batch]).expand(steps, batch).reshape(-1)
         offsets = torch.arange(steps, device=self.device).repeat_interleave(batch)[:, None]
         return TensorDict(self.mdp.context(start, offsets), batch_size=[steps * batch]).reshape(steps, batch)
@@ -86,6 +99,7 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         proprio_noise,
         observation_noise,
         replay=None,
+        clearance=None,
     ):
         if replay is not None:
             rows, actions, states, supports = replay
@@ -97,10 +111,14 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             observation[:, self.mdp.observation_layout["terrain"]],
             self.xi[ids],
             recompute=replay is None and self.execution.wm_recompute,
+            **({} if clearance is None else {"clearance": clearance}),
         )
         if replay is not None:
             successor = match_rollout(states[rows], successor)
-        return self.finish_transition(
+        feet = None
+        if clearance is not None:
+            feet, rotations = self.dynamics.foot_patch.poses(successor)
+        result = self.finish_transition(
             successor,
             logits,
             history,
@@ -111,7 +129,13 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             proprio_noise,
             observation_noise,
             replay_support=None if replay is None else supports[rows],
+            feet=feet,
         )
+        if feet is None:
+            return result
+        # The successor becomes the input of the next step. Reuse its ankle
+        # transforms while keeping both gradients into the shared pose.
+        return (*result, self.dynamics.foot_patch.clearance(feet, rotations))
 
     def finish_transition(
         self,
@@ -125,8 +149,12 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         proprio_noise,
         observation_noise,
         replay_support=None,
+        feet=None,
     ):
-        next_support, support_valid = self.rewards.support_from_state(successor, support, context, ids)
+        if feet is None:
+            next_support, support_valid = self.rewards.support_from_state(successor, support, context, ids)
+        else:
+            next_support, support_valid = self.rewards.support_from_feet(successor, support, context, feet[..., :2])
         if replay_support is not None:
             next_support = match_rollout(replay_support, next_support)
         history = torch.cat(
@@ -159,11 +187,15 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
         # The critic and the return targets read a detached trajectory. Only
         # the terminal bootstrap is differentiated. Store each row once and
         # keep the live feature until the next step, including the last one.
-        self.critic_features = features.new_empty(len(self.ids), len(self.contexts), features.shape[-1])
+        self.critic_features = self.critic_buffer
+        if self.critic_features is None:
+            self.critic_features = features.new_empty(len(self.ids), len(self.contexts), features.shape[-1])
         self.critic_features[:, 0].copy_(features.detach())
         self.current_features, self.states = features, [self.state]
         self.actions, self.previous_actions, self.supports, self.logits = [], [], [], []
         self._rollout_step = 0
+        self.encoded_scan = "refresh_rows" in inputs
+        self.clearance = self.dynamics.foot_patch(self.state) if self.share_foot_fk else None
         if self.actor_scan is not None:
             self.scan_inputs = inputs["scan"]
             self.held_scan = self.actor_scan.rollout(self.scan_inputs, self.state, 0, None)
@@ -187,6 +219,7 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             "state",
             "support",
             "previous_action",
+            "clearance",
             "aux_state",
             "rep_state",
             "joint_state",
@@ -209,7 +242,7 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
 
     def get_observations(self):
         actor = self.observation
-        if self.actor_scan is not None:
+        if self.actor_scan is not None and not self.encoded_scan:
             actor = self.actor_scan.observation(actor, self.held_scan)
         return TensorDict(dict(actor=actor, critic=self.current_features), batch_size=[len(self.ids)])
 
@@ -219,15 +252,25 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
 
     def _compute_commands(self):
         self._rollout_step += 1
-        if self.actor_scan is not None:
+        if self.actor_scan is not None and not self.encoded_scan:
             self.held_scan = self.actor_scan.rollout(self.scan_inputs, self.state, self._rollout_step, self.held_scan)
 
     def _step_extras(self):
         return {"deferred_rewards": True}
 
     def _wm_step(self, rep_state, aux_state, action, last_action, sim_ctx):
+        return self.record_transition(self._advance(action))
+
+    def step_actor(self, action):
+        # The PGMT loop consumes the full state in _advance. The generic
+        # auxiliary/joint/represented state copies are not used by this path.
+        self.record_transition(self._advance(action), represent=False)
+        self._compute_commands()
+        return self.get_observations()
+
+    def _advance(self, action):
         step = self._rollout_step
-        successor, history, support, action, features, observation, valid, logits = self.step_forward(
+        result = self.step_forward(
             self.state,
             self.history,
             self.support,
@@ -238,10 +281,14 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             self.ids,
             self.proprio_noise[step],
             self.observation_noise[step + 1],
+            clearance=self.clearance,
         )
-        return self.record_transition((successor, history, support, action, features, observation, valid, logits))
+        if self.clearance is not None:
+            self.clearance = result[-1]
+            result = result[:-1]
+        return result
 
-    def record_transition(self, result):
+    def record_transition(self, result, *, represent=True):
         successor, history, support, action, features, observation, valid, logits = result
         self.valid = self.valid & valid
         self.critic_features[:, len(self.states)].copy_(features.detach())
@@ -254,6 +301,8 @@ class PGMTWorldModelEnv(MotionTrackingEnv):
             self.logits.append(logits)
         self.state, self.history, self.support = successor, history, support
         self.previous_action, self.observation = action, observation
+        if not represent:
+            return
         represented = self.representation.represent(successor)
         return (
             self.representation.extract_aux_state(successor),

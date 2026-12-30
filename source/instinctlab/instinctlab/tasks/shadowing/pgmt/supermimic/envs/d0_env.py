@@ -125,7 +125,7 @@ class D0Env(PGMTWorldModelEnv):
             proposal = self.visual.predictor(pose_input(state, heights)).float()
         return torch.where((self.phase + step) % cfg.period == 0, proposal, previous)
 
-    def record_transition(self, result):
+    def record_transition(self, result, *, represent=True):
         next_z = (
             result[5][:, -65:-1]
             if self.visual.cfg.mode == "A"
@@ -136,7 +136,7 @@ class D0Env(PGMTWorldModelEnv):
         elif self.visual.cfg.mode != "D":
             next_z = next_z.detach()
         self.visual_path.append(next_z)
-        return super().record_transition(result)
+        return super().record_transition(result, represent=represent)
 
     def transition(
         self,
@@ -151,6 +151,7 @@ class D0Env(PGMTWorldModelEnv):
         proprio_noise,
         observation_noise,
         replay=None,
+        clearance=None,
     ):
         if self.visual.cfg.mode != "A":
             return super().transition(
@@ -165,7 +166,10 @@ class D0Env(PGMTWorldModelEnv):
                 proprio_noise,
                 observation_noise,
                 replay,
+                clearance=clearance,
             )
+        if clearance is not None:
+            raise ValueError("The joint depth model computes its own foot patch")
         if replay is not None:
             rows, actions, states, supports = replay
             action = match_rollout(actions[rows], action)

@@ -107,6 +107,8 @@ class FootPatch:
         device = field.heights.device
         links = torch.tensor(chains, device=device)
         self.joints = torch.tensor(ids, device=device)
+        self.axes = kinematics.axis[links]
+        self.fused_constants = None
         rotation = kinematics.rotation[links]
         x, y, z = kinematics.axis[links].unbind(-1)
         zero = torch.zeros_like(x)
@@ -127,7 +129,20 @@ class FootPatch:
         grid = torch.stack((gx, gy, torch.zeros_like(gx)), -1).reshape(-1, 3)
         self.grid = grid + grid.new_tensor((0.039, 0.0, -0.035))
 
+    def enable_fused_poses(self):
+        self.fused_constants = (
+            self.joints.int(),
+            self.rest[..., :3, 3].contiguous(),
+            self.rest[..., :3, :3].contiguous(),
+            self.axes,
+        )
+
     def poses(self, state):
+        if self.fused_constants is not None and state.is_cuda:
+            from .utils.g1_ankles import ankle_poses
+
+            pose, _ = ankle_poses(state, *self.fused_constants)
+            return pose[:, :, 0], pose[:, :, 1:]
         q = state[:, 13:][:, self.joints][..., None, None]
         transforms = self.rest + self.sine * q.sin() + self.bend * (1 - q.cos())
         hip, knee, ankle = (transforms[:, :, ::2] @ transforms[:, :, 1::2]).unbind(2)
@@ -136,7 +151,9 @@ class FootPatch:
         return world[..., 3] + state[:, None, :3], world[..., :3]
 
     def __call__(self, state):
-        position, rotation = self.poses(state)
+        return self.clearance(*self.poses(state))
+
+    def clearance(self, position, rotation):
         points = position[:, :, None] + torch.einsum("bfij,pj->bfpi", rotation, self.grid)
         # Only the lookup coordinates are stopped. The point Z and all its
         # pose derivatives remain part of the multi-step loss and actor BPTT.

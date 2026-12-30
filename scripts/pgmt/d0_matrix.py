@@ -168,6 +168,12 @@ def main():
         help="Depth Base v2.0 uses T1-EMA or T6-ONLINE. Controls are T6-EMA and T4-ONLINE.",
     )
     parser.add_argument("--stage", choices=("preflight", "short", "long"), default="preflight")
+    parser.add_argument(
+        "--execution-profile",
+        choices=("base", "cluster1_48g", "cluster4_24g", "p2_cluster1_48g", "p2_cluster4_24g"),
+        default="base",
+        help="Use the original matrix by default, or select the P0/P1 or P2-A DDP execution settings",
+    )
     parser.add_argument("--seed", type=int)
     parser.add_argument("--logroot", type=Path, required=True)
     parser.add_argument("--execute", action="store_true")
@@ -175,8 +181,8 @@ def main():
     parser.add_argument(
         "--recompute",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Recompute imagined WM activations for all six groups by default on 24 GiB cards",
+        default=None,
+        help="Override WM activation recomputation (on in the original matrix, profile default otherwise)",
     )
     parser.add_argument(
         "--fp32-foot",
@@ -199,6 +205,10 @@ def main():
         42 if args.seed is None else args.seed,
         args.logroot.absolute(),
     )
+    if args.execution_profile != "base":
+        cmd.append(f"agent.execution_profile={args.execution_profile}")
+        for option in ("--run_name", "--logroot"):
+            cmd[cmd.index(option) + 1] += "-" + args.execution_profile
     if args.resume_preflight:
         path = args.resume_preflight.resolve()
         if args.stage != "preflight" or args.experiment not in TEMPORAL or path.name != "model_60.pt":
@@ -211,8 +221,10 @@ def main():
             "--checkpoint",
             path.name,
         ]
-    if args.recompute:
+    if args.recompute or (args.recompute is None and args.execution_profile == "base"):
         cmd.append("agent.supermimic.execution.wm_recompute=true")
+    elif args.recompute is False and args.execution_profile != "base":
+        cmd.append("agent.supermimic.execution.wm_recompute=false")
     if not args.fp32_foot:
         cmd.append("agent.compact_foot_field=true")
     if args.single_stream:
